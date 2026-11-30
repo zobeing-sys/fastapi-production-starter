@@ -46,14 +46,47 @@ def verify_backend_service_token(
     ),
 ) -> None:
     settings = request.app.state.settings
+    verify_service_token_value(
+        x_service_token,
+        settings.backend_service_token,
+    )
 
-    if x_service_token is None:
+
+def verify_backend_bearer_token(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> None:
+    if authorization is None:
         raise service_authentication_error(
             "Missing service authentication token"
         )
 
-    supplied_token = x_service_token.strip()
-    expected_token = settings.backend_service_token.strip()
+    scheme, separator, token = authorization.partition(" ")
+
+    if not separator or scheme.lower() != "bearer":
+        raise service_authentication_error(
+            "Invalid service authentication scheme"
+        )
+
+    settings = request.app.state.settings
+
+    verify_service_token_value(
+        token,
+        settings.backend_service_token,
+    )
+
+
+def verify_service_token_value(
+    supplied_value: str | None,
+    expected_value: str,
+) -> None:
+    if supplied_value is None:
+        raise service_authentication_error(
+            "Missing service authentication token"
+        )
+
+    supplied_token = supplied_value.strip()
+    expected_token = expected_value.strip()
 
     if not supplied_token:
         raise service_authentication_error(
@@ -78,5 +111,5 @@ def service_authentication_error(detail: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
-        headers={"WWW-Authenticate": "ServiceToken"},
+        headers={"WWW-Authenticate": "Bearer"},
     )
