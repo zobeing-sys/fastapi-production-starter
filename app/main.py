@@ -10,10 +10,8 @@ from app.api.routes.health import router as health_router
 from app.api.routes.service import router as service_router
 from app.api.routes.tasks import router as tasks_router
 from app.core.config import Settings, get_settings
-from app.db.session import (
-    create_engine_from_settings,
-    create_session_factory,
-)
+from app.db.session import create_engine_from_settings
+from app.db.session import create_session_factory
 
 
 @asynccontextmanager
@@ -47,7 +45,7 @@ def create_app(
         engine
     )
 
-    _configure_cors(
+    configure_cors(
         application,
         current_settings,
     )
@@ -60,7 +58,7 @@ def create_app(
     return application
 
 
-def _configure_cors(
+def configure_cors(
     application: FastAPI,
     settings: Settings,
 ) -> None:
