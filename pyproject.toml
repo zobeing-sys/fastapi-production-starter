@@ -1,0 +1,60 @@
+[project]
+name = "fastapi-production-starter"
+version = "0.1.0"
+description = "A clean, secure, and deployment-ready FastAPI starter for developers who want to build and deploy Python APIs on Railway without unnecessary complexity."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+authors = [
+    { name = "TECH-NIN9" },
+]
+keywords = ["fastapi", "railway", "postgresql", "starter"]
+dependencies = [
+    "fastapi==0.143.3",
+    "uvicorn[standard]==0.54.0",
+    "pydantic-settings==2.16.0",
+    "sqlalchemy==2.1.5",
+    "psycopg[binary]==3.3.6",
+    "alembic==1.20.0",
+    "pyjwt==2.15.1",
+    "pwdlib[bcrypt]==0.3.1",
+    "email-validator==2.3.0",
+    "python-multipart==0.0.32",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "httpx==0.28.1",
+    "ruff==0.17.1",
+]
+
+[project.urls]
+Repository = "https://github.com/TECH-NIN9/fastapi-production-starter"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/conftest.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: tests that require a running PostgreSQL 16 instance",
+]

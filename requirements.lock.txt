@@ -1,0 +1,44 @@
+# Runtime lock for Python 3.12 (production image and API process).
+# Direct dependencies are pinned in pyproject.toml [project.dependencies].
+# Generated 2026-10-18 from python:3.12-slim (CPython 3.12.15, Linux x86_64)
+# with Windows-only extras recorded from CPython 3.12.10 on win_amd64.
+# Does not include pytest, Ruff, httpx, or other development-only tools.
+# The local editable package is omitted on purpose.
+# Install: python -m pip install -r requirements.lock.txt
+#          python -m pip install --no-deps -e .
+
+alembic==1.20.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+bcrypt==5.0.0
+click==8.5.0
+colorama==0.4.6; sys_platform == "win32"
+dnspython==2.9.0
+email-validator==2.3.0
+fastapi==0.143.3
+h11==0.16.0
+httptools==0.9.0
+idna==3.20
+Mako==1.4.3
+MarkupSafe==3.0.4
+opentelemetry-api==1.45.1
+psycopg==3.3.6
+psycopg-binary==3.3.6
+pwdlib==0.3.1
+pydantic==2.14.1
+pydantic-settings==2.16.0
+pydantic_core==2.50.1
+PyJWT==2.15.1
+python-dotenv==1.2.4
+python-multipart==0.0.32
+PyYAML==6.0.3
+SQLAlchemy==2.1.5
+starlette==1.8.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+tzdata==2026.5; sys_platform == "win32"
+uvicorn==0.54.0
+uvloop==0.23.0; sys_platform != "win32"
+watchfiles==1.3.0
+websockets==17.2

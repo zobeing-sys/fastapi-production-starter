@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Project scaffolding for Python 3.12: packaging metadata, pinned dependencies, environment template, and MIT license for original source.
+- Minimal FastAPI app with `GET /` and liveness endpoint `GET /health`.
+- Pydantic Settings with production security checks for JWT, CORS, SSL mode, and debug.
+- Dockerfile and Docker Compose (API + PostgreSQL 16) without running migrations on startup.
+- Tests for the implemented endpoints and settings validation.
+- Synchronous SQLAlchemy engine and session factory, with request-scoped session cleanup.
+- Controlled DATABASE_URL normalization to postgresql+psycopg and environment-specific SSL.
+- Alembic configured from application settings, with an explicit initial migration and no auto-migrate on startup.
+- Optional `POSTGRES_HOST_PORT` so Compose can publish PostgreSQL on a free host port when 5432 is already in use.
+- User model, Alembic revision `0002_create_users`, password hashing with bcrypt, and JWT auth endpoints `POST /auth/register`, `POST /auth/login`, and `GET /auth/me`.
+- Task model, Alembic revision `0003_create_tasks`, and authenticated CRUD at `/tasks` isolated by the token subject.
+- GitHub Actions CI (Ruff, explicit Alembic, pytest against PostgreSQL 16) and a runtime lock file that excludes development tools from the production image.
+- Documented Railway production variables, SSL `require` for the provider's Postgres, and explicit Alembic (no auto-migrate, no Marketplace publish).
+- Marketplace preparation docs: listing overview, unpublished template composer checklist, and README sections for Railway deploy (SSH migrate, private `DATABASE_URL`). Marketplace publication remains unauthorized.
+- Documented the intended one-click migration path as a Railway Pre-Deploy Command (`python -m alembic upgrade head`) configured in the template/dashboard, not in Dockerfile startup. `railway.toml` is not added (Config as Code is deprecated for new services). Publication remains unauthorized.
+
+### Changed
+
+- Integration tests require `TEST_DATABASE_URL` and reject the application database name `app`, local API port `5433`, non-loopback hosts, and non-PostgreSQL URL schemes (`postgresql://` and `postgresql+psycopg://` only) before creating an engine or running Alembic. CI PostgreSQL now uses database `app_test`. Starting the API still does not require `TEST_DATABASE_URL`.
+- README Current status records the latest local full suite as 95 passed against isolated `127.0.0.1:55432/app_test`, keeps remote CI on `4000a50` at 86 passed, and states that GitHub Actions has not been re-run for the current working tree.
+- README Current status documents the public repository as published. A Railway deploy of the current tree is documented as not validated. The Marketplace template remains unpublished.
+- README test instructions warn that `TEST_DATABASE_URL` must target only a disposable isolated database, because one integration test runs `alembic downgrade` to `base`.
+- Revised Marketplace and Railway docs: local tests vs previous public Railway validation vs CI workflow present vs unpublished template; private GitHub source; Compose requires `JWT_SECRET` in `.env` even to start only Postgres; listing copy without kickbacks or full-stack/AI-agent claims. Composer settings remain an untested checklist. Marketplace publication remains unauthorized. This entry does not claim a remote CI result.
+- Production Settings reject the known local/CI test JWT secret via `WEAK_JWT_SECRETS`. The same test secret remains allowed outside `production` so automated tests can keep using it. This entry does not claim that integration tests were re-run.
+- Expanded `.gitignore` and `.dockerignore` to cover local env variants, private keys, logs, database dumps, SQLite files, coverage artifacts, and editor/tooling directories. `.env.example` stays tracked.
+- README status is a single snapshot: latest non-integration run vs historical full suite, unconfirmed remote CI, previous application deploy (not the current tree), unvalidated one-click template, and private development vs planned public repository. The README no longer prints the test JWT value; production still rejects that listed secret. Package metadata (`name` and repository URL) target `TECH-NIN9/fastapi-production-starter`. Python import paths are unchanged.

@@ -1,0 +1,58 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+.envrc
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+coverage.json
+htmlcov/
+.mypy_cache/
+
+# Railway CLI local link (never commit)
+.railway/
+
+# Local private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs, dumps, backups, and local SQLite files
+*.log
+*.dump
+*.pgdump
+*.sql
+*.sqlite
+*.sqlite3
+*.bak
+*.tmp
+*.temp
+*~
+
+# Editors and OS
+.idea/
+.vscode/
+.cursor/
+*.swp
+.DS_Store
+Thumbs.db
