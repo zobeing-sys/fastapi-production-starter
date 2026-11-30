@@ -1,6 +1,5 @@
 from collections.abc import Iterator
 from hmac import compare_digest
-from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
@@ -17,14 +16,17 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
 def get_db(request: Request) -> Iterator[Session]:
-    session_factory: sessionmaker[Session] = request.app.state.session_factory
+    session_factory: sessionmaker[Session] = (
+        request.app.state.session_factory
+    )
+
     yield from session_from_factory(session_factory)
 
 
 def get_current_user(
     request: Request,
-    token: Annotated[str, Depends(oauth2_scheme)],
-    session: Annotated[Session, Depends(get_db)],
+    token: str = Depends(oauth2_scheme),
+    session: Session = Depends(get_db),
 ) -> User:
     settings: Settings = request.app.state.settings
 
@@ -43,12 +45,10 @@ def get_current_user(
 
 def verify_backend_service_token(
     request: Request,
-    x_service_token: Annotated[
-        str | None,
-        Header(alias="X-Service-Token"),
-    ] = None,
-) -> None:
-    settings: Settings = request.app.state.settings
+    x_service_token: str | None = Header(
+        default=None,
+        alias="X-Service-Token",
+    ), settings: Settings = request.app.state.settings
 
     if x_service_token is None:
         raise _service_unauthorized(
