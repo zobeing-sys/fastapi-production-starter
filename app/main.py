@@ -1,6 +1,3 @@
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -14,17 +11,6 @@ from app.db.session import create_engine_from_settings
 from app.db.session import create_session_factory
 
 
-@asynccontextmanager
-async def lifespan(
-    application: FastAPI,
-) -> AsyncIteratoryield
-
-    engine = getattr(application.state, "engine", None)
-
-    if engine is not None:
-        engine.dispose()
-
-
 def create_app(
     settings: Settings | None = None,
 ) -> FastAPI:
@@ -36,7 +22,6 @@ def create_app(
         title=current_settings.app_name,
         version=__version__,
         debug=current_settings.debug,
-        lifespan=lifespan,
     )
 
     application.state.settings = current_settings
