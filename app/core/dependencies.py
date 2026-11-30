@@ -6,7 +6,8 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
-from app.core.security import InvalidAccessTokenError, decode_access_token
+from app.core.security import InvalidAccessTokenError
+from app.core.security import decode_access_token
 from app.db.session import session_from_factory
 from app.models.user import User
 from app.services.users import get_user_by_id
@@ -15,11 +16,8 @@ from app.services.users import get_user_by_id
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
-def get_db(request: Request) -> Iterator[Session]:
-    session_factory: sessionmaker[Session] = (
-        request.app.state.session_factory
-    )
-
+def get_db(request: Request) -> Iteratorsession_factory: sessionmaker[Session]
+    session_factory = request.app.state.session_factory
     yield from session_from_factory(session_factory)
 
 
@@ -33,12 +31,12 @@ def get_current_user(
     try:
         user_id = decode_access_token(token, settings)
     except InvalidAccessTokenError:
-        raise _unauthorized() from None
+        raise unauthorized_error() from None
 
     user = get_user_by_id(session, user_id)
 
     if user is None:
-        raise _unauthorized()
+        raise unauthorized_error()
 
     return user
 
@@ -48,31 +46,30 @@ def verify_backend_service_token(
     x_service_token: str | None = Header(
         default=None,
         alias="X-Service-Token",
-    ), settings: Settings = request.app.state.settings
+    ),
+) -> None:
+    settings: Settings = request.app.state.settings
 
     if x_service_token is None:
-        raise _service_unauthorized(
+        raise service_token_error(
             "Missing service authentication token"
         )
 
     supplied_token = x_service_token.strip()
-    expected_token = settings.backend_service_token
+    expected_token = settings.backend_service_token.strip()
 
     if not supplied_token:
-        raise _service_unauthorized(
+        raise service_token_error(
             "Missing service authentication token"
         )
 
-    if not compare_digest(
-        supplied_token,
-        expected_token,
-    ):
-        raise _service_unauthorized(
+    if not compare_digest(supplied_token, expected_token):
+        raise service_token_error(
             "Invalid service authentication token"
         )
 
 
-def _unauthorized() -> HTTPException:
+def unauthorized_error() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -80,7 +77,7 @@ def _unauthorized() -> HTTPException:
     )
 
 
-def _service_unauthorized(detail: str) -> HTTPException:
+def service_token_error(detail: str) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
