@@ -17,12 +17,7 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
 def get_db(request: Request) -> Iterator[Session]:
-    """Yield a request-scoped SQLAlchemy session and always close it."""
-
-    session_factory: sessionmaker[Session] = (
-        request.app.state.session_factory
-    )
-
+    session_factory: sessionmaker[Session] = request.app.state.session_factory
     yield from session_from_factory(session_factory)
 
 
@@ -31,8 +26,6 @@ def get_current_user(
     token: Annotated[str, Depends(oauth2_scheme)],
     session: Annotated[Session, Depends(get_db)],
 ) -> User:
-    """Authenticate and return the current application user."""
-
     settings: Settings = request.app.state.settings
 
     try:
@@ -52,26 +45,10 @@ def verify_backend_service_token(
     request: Request,
     x_service_token: Annotated[
         str | None,
-        Header(
-            alias="X-Service-Token",
-            description=(
-                "Scoped service token used by the FomoCopy "
-                "Base44 control plane"
-            ),
-        ),
+        Header(alias="X-Service-Token"),
     ] = None,
 ) -> None:
-    """
-    Authenticate trusted Base44-to-backend service requests.
-
-    The expected token is loaded from the Railway environment variable
-    BACKEND_SERVICE_TOKEN.
-
-    The token must be supplied through the X-Service-Token HTTP header.
-
-    This authentication method is separate from application-user JWT
-    authentication and grants no wallet-signing or withdrawal authority.
- tings: Settings = request.app.state.settings
+    settings: Settings = request.app.state.settings
 
     if x_service_token is None:
         raise _service_unauthorized(
@@ -86,15 +63,16 @@ def verify_backend_service_token(
             "Missing service authentication token"
         )
 
-    if not compare_digest(supplied_token, expected_token):
+    if not compare_digest(
+        supplied_token,
+        expected_token,
+    ):
         raise _service_unauthorized(
             "Invalid service authentication token"
         )
 
 
 def _unauthorized() -> HTTPException:
-    """Create the standard application-user authentication error."""
-
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -103,8 +81,6 @@ def _unauthorized() -> HTTPException:
 
 
 def _service_unauthorized(detail: str) -> HTTPException:
-    """Create the Base44-to-backend service authentication error."""
-
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
