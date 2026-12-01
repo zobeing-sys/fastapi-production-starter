@@ -22,49 +22,157 @@ def utc_now_string() -> str:
 
 def database_ok(request: Request) -> bool:
     try:
-        with request.app.state.engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+        with request.app.state.engine.connect() as db:
+            db.execute(text("SELECT 1"))
         return True
     except Exception:
         return False
 
 
-def observed_connection(
-    request: Request,
-    service: str,
-) -> str:
+def nansen_status(request: Request) -> str:
     try:
-        with request.app.state.engine.connect() as connection:
-            row = connection.execute(
-                text(
-                    "SELECT state, last_checked_at "
-                    "FROM system_connections "
-                    "WHERE id = :service"
-                ),
-                {"service": service},
-            ).first()
+        with request.app.state.engine.connect() as db:
+            row = db.execute(
+                text("""
+                    SELECT state, last_checked_at
+                    FROM system_connections
+                    WHERE id = 'nansen'
+                """)
+            ).mappings().first()
 
-        if row is None or row.last_checked_at is None:
-            return "unknown"
+        if not row or not row["last_checked_at"]:
+            return "unverified"
 
-        checked_at = row.last_checked_at
+        age = (
+            datetime.now(timezone.utc)
+            - row["last_checked_at"]
+        ).total_seconds()
 
-        if checked_at.tzinfo is None:
-            checked_at = checked_at.replace(
+        if not 0 <= age <= 60:
+            return "unverified"
+
+        if row["state"] == "CONNECTED":
+            return "ok"
+
+        if row["state"] == "NOT_CONFIGURED":
+            return "not_configured"
+
+        return "error"
+
+    except Exception:
+        return "unverified"
+
+
+def websocket_evidence(request: Request) -> dict:
+    result = {
+        "connected": False,
+        "worker_id": None,
+        "heartbeat_at": None,
+        "last_message_at": None,
+        "message_count": 0,
+    }
+
+    try:
+        with request.app.state.engine.connect() as db:
+            row = db.execute(
+                text("""
+                    SELECT
+                        w.id,
+                        w.state AS worker_state,
+                        w.heartbeat_at,
+                        w.metadata,
+                        s.state AS connection_state
+                    FROM worker_registry w
+                    JOIN system_connections s
+                        ON s.id = 'hyperliquid_websocket'
+                    WHERE w.role = 'market_data'
+                      AND w.state = 'ACTIVE'
+                    ORDER BY w.heartbeat_at DESC
+                    LIMIT 1
+                """)
+            ).mappings().first()
+
+        if not row:
+            return result
+
+        metadata = (
+            row["metadata"]
+            if isinstance(row["metadata"], dict)
+            else {}
+        )
+
+        count = metadata.get("message_count", 0)
+
+        last_raw = metadata.get("last_message_at")
+
+        last_message = (
+            datetime.fromisoformat(
+                last_raw.replace("Z", "+00:00")
+            )
+            if isinstance(last_raw, str)
+            else None
+        )
+
+        heartbeat = row["heartbeat_at"]
+
+        if heartbeat and heartbeat.tzinfo is None:
+            heartbeat = heartbeat.replace(
                 tzinfo=timezone.utc
             )
 
-        age = (
-            datetime.now(timezone.utc) - checked_at
+        if last_message and last_message.tzinfo is None:
+            last_message = last_message.replace(
+                tzinfo=timezone.utc
+            )
+
+        valid_count = (
+            count
+            if isinstance(count, int)
+            and not isinstance(count, bool)
+            else 0
+        )
+
+        result.update({
+            "worker_id": row["id"],
+            "heartbeat_at": (
+                heartbeat.isoformat()
+                if heartbeat
+                else None
+            ),
+            "last_message_at": (
+                last_message.isoformat()
+                if last_message
+                else None
+            ),
+            "message_count": valid_count,
+        })
+
+        if not heartbeat or not last_message:
+            return result
+
+        current_time = datetime.now(timezone.utc)
+
+        heartbeat_age = (
+            current_time - heartbeat
         ).total_seconds()
 
-        if age < 0 or age > 60:
-            return "stale"
+        message_age = (
+            current_time - last_message
+        ).total_seconds()
 
-        return row.state
+        result["connected"] = (
+            row["worker_state"] == "ACTIVE"
+            and row["connection_state"] == "CONNECTED"
+            and metadata.get("socket_state") == "CONNECTED"
+            and valid_count > 0
+            and 0 <= heartbeat_age <= 30
+            and 0 <= message_age <= 45
+        )
 
     except Exception:
-        return "unknown"
+        return result
+
+    return result
 
 
 @router.get("/health")
@@ -99,8 +207,8 @@ def health_ready(
     started = monotonic()
 
     try:
-        with request.app.state.engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+        with request.app.state.engine.connect() as db:
+            db.execute(text("SELECT 1"))
 
             latency = max(
                 0,
@@ -109,8 +217,8 @@ def health_ready(
 
             db_status = "ok"
 
-            if inspect(connection).has_table("alembic_version"):
-                version = connection.execute(
+            if inspect(db).has_table("alembic_version"):
+                version = db.execute(
                     text(
                         "SELECT version_num "
                         "FROM alembic_version LIMIT 1"
@@ -120,6 +228,7 @@ def health_ready(
                 migrations = (
                     "applied" if version else "pending"
                 )
+
             else:
                 migrations = "not_configured"
 
@@ -150,54 +259,26 @@ def health_ready(
 
 @router.get(
     "/health/trading",
-    dependencies=[
-        Depends(verify_backend_bearer_token)
-    ],
+    dependencies=[Depends(verify_backend_bearer_token)],
 )
-def health_trading(
-    request: Request,
-) -> dict[str, str]:
+def health_trading(request: Request) -> dict[str, str]:
 
-    nansen = observed_connection(
-        request, "nansen"
-    )
-
-    websocket = observed_connection(
-        request, "hyperliquid_websocket"
-    )
+    evidence = websocket_evidence(request)
 
     return {
         "status": "ok",
         "service": SERVICE_NAME,
         "authentication": "service-token",
         "trading": "disabled",
-
         "database_status": (
-            "ok"
-            if database_ok(request)
-            else "unreachable"
+            "ok" if database_ok(request) else "unreachable"
         ),
-
-        "nansen_status": (
-            "ok"
-            if nansen == "CONNECTED"
-            else (
-                "not_configured"
-                if nansen == "NOT_CONFIGURED"
-                else "unverified"
-            )
-        ),
-
+        "nansen_status": nansen_status(request),
         "websocket_status": (
             "connected"
-            if websocket == "CONNECTED"
-            else (
-                "not_configured"
-                if websocket == "NOT_CONFIGURED"
-                else "disconnected"
-            )
+            if evidence["connected"]
+            else "disconnected"
         ),
-
         "new_risk_status": "NOT_IMPLEMENTED_YET",
         "checked_at": utc_now_string(),
     }
