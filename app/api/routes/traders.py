@@ -1,12 +1,19 @@
 """
-FomoCopy V1 - Cached Trader Discovery API.
+FomoCopy V1 - Cached Trader Discovery and Follow API.
 
-Read-only trader discovery from PostgreSQL.
+Read-only trader discovery comes from PostgreSQL.
+
+Follow records user intent only.
+
+FOLLOW != COPY
+FOLLOW != LIVE MONITORING
+FOLLOW != ASSET AUTHORIZATION
+FOLLOW != ORDER EXECUTION
 
 No Nansen API calls.
-No trading.
 No signing.
-No order execution.
+No order submission.
+No movement of funds.
 """
 
 from datetime import datetime, timezone
@@ -17,12 +24,13 @@ from fastapi import (
     Depends,
     HTTPException,
     Request,
+    status,
 )
 
 from sqlalchemy import (
-    select,
-    func,
     desc,
+    func,
+    select,
 )
 
 from app.core.dependencies import (
@@ -33,12 +41,21 @@ from app.models.trader_candidate import (
     TraderCandidate,
 )
 
+from app.models.trader_discovery_refresh import (
+    TraderDiscoveryRefresh,
+)
+
 from app.models.trader_metrics_snapshot import (
     TraderMetricsSnapshot,
 )
 
-from app.models.trader_discovery_refresh import (
-    TraderDiscoveryRefresh,
+from app.services.trader_follow import (
+    MAX_FOLLOWED_TRADERS,
+    FollowLimitReachedError,
+    TraderNotFoundError,
+    follow_trader,
+    list_followed_traders,
+    unfollow_trader,
 )
 
 
@@ -69,7 +86,9 @@ def as_utc(value):
             tzinfo=timezone.utc
         )
 
-    return value.astimezone(timezone.utc)
+    return value.astimezone(
+        timezone.utc
+    )
 
 
 def serialize_decimal(value):
@@ -94,12 +113,33 @@ def serialize_datetime(value):
     )
 
 
+def normalize_wallet(wallet):
+    if not isinstance(wallet, str):
+        return None
+
+    normalized = wallet.strip().lower()
+
+    if len(normalized) != 42:
+        return None
+
+    if not normalized.startswith("0x"):
+        return None
+
+    try:
+        int(normalized[2:], 16)
+
+    except ValueError:
+        return None
+
+    return normalized
+
+
 def get_cache_metadata(session):
     """
     Read the latest successful Nansen refresh.
 
-    Failed and skipped refreshes do not
-    make cached data fresh.
+    Failed, running and skipped refreshes do not
+    make cached trader data fresh.
     """
 
     latest = session.execute(
@@ -153,8 +193,9 @@ def get_cache_metadata(session):
 
     return {
         "cache_status": cache_status,
-        "cache_age_seconds": (
-            max(0, int(age))
+        "cache_age_seconds": max(
+            0,
+            int(age),
         ),
         "last_refresh_at": (
             serialize_datetime(refreshed_at)
@@ -164,23 +205,30 @@ def get_cache_metadata(session):
 
 def get_latest_snapshots(session):
     """
-    Return the latest snapshot per trader.
-
-    Only actual persisted records are used.
+    Return the most recent metrics snapshot
+    for each cached trader.
     """
 
-    latest_snapshot_ids = (
+    ranked_snapshot_ids = (
         select(
             TraderMetricsSnapshot.id.label(
                 "snapshot_id"
             ),
+
             func.row_number().over(
                 partition_by=(
-                    TraderMetricsSnapshot.trader_candidate_id
+                    TraderMetricsSnapshot
+                    .trader_candidate_id
                 ),
+
                 order_by=(
-                    TraderMetricsSnapshot.observed_at.desc(),
-                    TraderMetricsSnapshot.id.desc(),
+                    TraderMetricsSnapshot
+                    .observed_at
+                    .desc(),
+
+                    TraderMetricsSnapshot
+                    .id
+                    .desc(),
                 ),
             ).label("row_number"),
         )
@@ -190,12 +238,14 @@ def get_latest_snapshots(session):
     snapshots = session.execute(
         select(TraderMetricsSnapshot)
         .join(
-            latest_snapshot_ids,
+            ranked_snapshot_ids,
+
             TraderMetricsSnapshot.id
-            == latest_snapshot_ids.c.snapshot_id,
+            == ranked_snapshot_ids.c.snapshot_id,
         )
         .where(
-            latest_snapshot_ids.c.row_number == 1
+            ranked_snapshot_ids.c.row_number
+            == 1
         )
     ).scalars().all()
 
@@ -210,12 +260,12 @@ def build_trader_record(
     snapshot,
 ):
     """
-    Build a truthful cached trader record.
+    Build one truthful cached trader record.
 
-    NULL metrics remain NULL.
+    Missing values remain null.
 
-    top_positions is partial Nansen
-    enrichment, not a complete positions list.
+    top_positions is partial Nansen enrichment.
+    It is not a complete current-position inventory.
     """
 
     if snapshot is None:
@@ -223,6 +273,7 @@ def build_trader_record(
             "wallet": candidate.wallet_address,
             "label": candidate.display_label,
             "source": candidate.source,
+
             "total_pnl_usd": None,
             "realized_pnl_usd": None,
             "unrealized_pnl_usd": None,
@@ -232,6 +283,7 @@ def build_trader_record(
             "account_value_usd": None,
             "drawdown": None,
             "top_positions": None,
+
             "positions_coverage": "UNVERIFIED",
             "metrics_status": "UNAVAILABLE",
             "observed_at": None,
@@ -250,8 +302,10 @@ def build_trader_record(
             snapshot.realized_pnl_usd
         ),
 
-        "unrealized_pnl_usd": serialize_decimal(
-            snapshot.unrealized_pnl_usd
+        "unrealized_pnl_usd": (
+            serialize_decimal(
+                snapshot.unrealized_pnl_usd
+            )
         ),
 
         "roi": serialize_decimal(
@@ -264,8 +318,10 @@ def build_trader_record(
 
         "total_trades": snapshot.total_trades,
 
-        "account_value_usd": serialize_decimal(
-            snapshot.account_value_usd
+        "account_value_usd": (
+            serialize_decimal(
+                snapshot.account_value_usd
+            )
         ),
 
         "drawdown": serialize_decimal(
@@ -288,6 +344,10 @@ def build_trader_record(
     }
 
 
+# ============================================================
+# CACHED TRADER DISCOVERY
+# ============================================================
+
 @router.get(
     "/top",
     summary="Cached Hyperliquid trader leaderboard",
@@ -300,7 +360,7 @@ def get_top_traders(
 
     No external Nansen request is performed.
 
-    The number of returned traders depends
+    The current number of returned traders depends
     entirely on real persisted records.
     """
 
@@ -315,11 +375,14 @@ def get_top_traders(
         candidates = session.execute(
             select(TraderCandidate)
             .where(
-                TraderCandidate.source == "nansen"
+                TraderCandidate.source
+                == "nansen"
             )
         ).scalars().all()
 
-        snapshots = get_latest_snapshots(session)
+        snapshots = get_latest_snapshots(
+            session
+        )
 
         records = []
 
@@ -336,15 +399,22 @@ def get_top_traders(
 
             records.append(record)
 
-        # Rank only by available PnL.
-        # Missing PnL is never treated as zero.
+        # Rank available total PnL in descending order.
+        # Missing PnL is never converted to zero.
 
         records.sort(
             key=lambda item: (
                 item["total_pnl_usd"] is None,
-                -item["total_pnl_usd"]
-                if item["total_pnl_usd"] is not None
-                else 0,
+
+                (
+                    -item["total_pnl_usd"]
+                    if (
+                        item["total_pnl_usd"]
+                        is not None
+                    )
+                    else 0
+                ),
+
                 item["wallet"],
             )
         )
@@ -364,19 +434,254 @@ def get_top_traders(
             "data": records,
             "count": len(records),
             "max_results": MAX_RESULTS,
-            "ranking_metric": "total_pnl_usd",
-            "ranking_scope": "CACHED_CANDIDATES_ONLY",
-            "cache_status": cache["cache_status"],
+
+            "ranking_metric": (
+                "total_pnl_usd"
+            ),
+
+            "ranking_scope": (
+                "CACHED_CANDIDATES_ONLY"
+            ),
+
+            "cache_status": (
+                cache["cache_status"]
+            ),
+
             "cache_age_seconds": (
                 cache["cache_age_seconds"]
             ),
+
             "last_refresh_at": (
                 cache["last_refresh_at"]
             ),
+
             "source": "nansen",
             "trading": "disabled",
         }
 
+
+# ============================================================
+# MY TRADERS
+#
+# This static route must remain above /{wallet}.
+# Otherwise FastAPI could interpret "following" as a wallet.
+# ============================================================
+
+@router.get(
+    "/following",
+    summary="List currently followed traders",
+)
+def get_following_traders(
+    request: Request,
+) -> dict:
+    """
+    Return current Follow relationships.
+
+    No market monitoring is started.
+
+    No external API request is performed.
+    """
+
+    session_factory = (
+        request.app.state.session_factory
+    )
+
+    with session_factory() as session:
+
+        following = list_followed_traders(
+            session
+        )
+
+        return {
+            "data": following,
+            "count": len(following),
+
+            "max_followed": (
+                MAX_FOLLOWED_TRADERS
+            ),
+
+            "remaining_slots": max(
+                0,
+                MAX_FOLLOWED_TRADERS
+                - len(following),
+            ),
+
+            "owner": "primary",
+
+            "follow_scope": (
+                "INTENT_ONLY"
+            ),
+
+            "live_monitoring": False,
+            "copy_trading": False,
+            "asset_authorization": False,
+            "trading": "disabled",
+        }
+
+
+# ============================================================
+# FOLLOW
+# ============================================================
+
+@router.post(
+    "/{wallet}/follow",
+    summary="Follow one cached trader",
+)
+def follow_cached_trader(
+    wallet: str,
+    request: Request,
+) -> dict:
+    """
+    Follow a cached trader.
+
+    This operation records user intent only.
+
+    It does not activate:
+    - live monitoring;
+    - copy trading;
+    - asset authorization;
+    - order execution.
+    """
+
+    normalized = normalize_wallet(wallet)
+
+    if normalized is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid trader wallet address",
+        )
+
+    session_factory = (
+        request.app.state.session_factory
+    )
+
+    try:
+        with session_factory.begin() as session:
+
+            result = follow_trader(
+                session,
+                normalized,
+            )
+
+    except TraderNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Trader not found in cache",
+        ) from None
+
+    except FollowLimitReachedError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "FOLLOW_LIMIT_REACHED",
+                "message": (
+                    "Maximum of 10 followed "
+                    "traders reached"
+                ),
+                "max_followed": (
+                    MAX_FOLLOWED_TRADERS
+                ),
+                "silent_eviction": False,
+            },
+        ) from None
+
+    return {
+        **result,
+
+        "max_followed": (
+            MAX_FOLLOWED_TRADERS
+        ),
+
+        "remaining_slots": max(
+            0,
+            MAX_FOLLOWED_TRADERS
+            - result["followed_count"],
+        ),
+
+        "owner": "primary",
+
+        "follow_scope": "INTENT_ONLY",
+
+        "live_monitoring": False,
+        "copy_trading": False,
+        "asset_authorization": False,
+        "trading": "disabled",
+    }
+
+
+# ============================================================
+# UNFOLLOW
+# ============================================================
+
+@router.delete(
+    "/{wallet}/follow",
+    summary="Unfollow one cached trader",
+)
+def unfollow_cached_trader(
+    wallet: str,
+    request: Request,
+) -> dict:
+    """
+    Unfollow a cached trader.
+
+    Historical relationship data is preserved.
+    """
+
+    normalized = normalize_wallet(wallet)
+
+    if normalized is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid trader wallet address",
+        )
+
+    session_factory = (
+        request.app.state.session_factory
+    )
+
+    try:
+        with session_factory.begin() as session:
+
+            result = unfollow_trader(
+                session,
+                normalized,
+            )
+
+    except TraderNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Trader not found in cache",
+        ) from None
+
+    return {
+        **result,
+
+        "max_followed": (
+            MAX_FOLLOWED_TRADERS
+        ),
+
+        "remaining_slots": max(
+            0,
+            MAX_FOLLOWED_TRADERS
+            - result["followed_count"],
+        ),
+
+        "owner": "primary",
+
+        "follow_scope": "INTENT_ONLY",
+
+        "live_monitoring": False,
+        "copy_trading": False,
+        "asset_authorization": False,
+        "trading": "disabled",
+    }
+
+
+# ============================================================
+# CACHED TRADER PROFILE
+#
+# Keep this dynamic route after /top and /following.
+# ============================================================
 
 @router.get(
     "/{wallet}",
@@ -389,10 +694,16 @@ def get_trader_profile(
     """
     Return one cached trader profile.
 
-    No external API calls.
+    No external API request is performed.
     """
 
-    normalized = wallet.strip().lower()
+    normalized = normalize_wallet(wallet)
+
+    if normalized is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid trader wallet address",
+        )
 
     session_factory = (
         request.app.state.session_factory
@@ -417,29 +728,43 @@ def get_trader_profile(
         snapshot = session.execute(
             select(TraderMetricsSnapshot)
             .where(
-                TraderMetricsSnapshot.trader_candidate_id
+                TraderMetricsSnapshot
+                .trader_candidate_id
                 == candidate.id
             )
             .order_by(
-                TraderMetricsSnapshot.observed_at.desc(),
-                TraderMetricsSnapshot.id.desc(),
+                TraderMetricsSnapshot
+                .observed_at
+                .desc(),
+
+                TraderMetricsSnapshot
+                .id
+                .desc(),
             )
             .limit(1)
         ).scalar_one_or_none()
 
-        cache = get_cache_metadata(session)
+        cache = get_cache_metadata(
+            session
+        )
 
         return {
             "trader": build_trader_record(
                 candidate,
                 snapshot,
             ),
-            "cache_status": cache["cache_status"],
+
+            "cache_status": (
+                cache["cache_status"]
+            ),
+
             "cache_age_seconds": (
                 cache["cache_age_seconds"]
             ),
+
             "last_refresh_at": (
                 cache["last_refresh_at"]
             ),
+
             "trading": "disabled",
         }
