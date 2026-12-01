@@ -12,6 +12,7 @@ from app.models.user import User
 from app.models.trader_candidate import TraderCandidate
 from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
 from app.models.trader_discovery_refresh import TraderDiscoveryRefresh
+from app.models.trader_follow import TraderFollow
 
 
 __all__ = [
@@ -21,4 +22,5 @@ __all__ = [
     "TraderCandidate",
     "TraderMetricsSnapshot",
     "TraderDiscoveryRefresh",
+    "TraderFollow",
 ]
