@@ -31,13 +31,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 USER appuser
 
-# No HTTP port exposed.
+# No HTTP server.
 # No HTTP healthcheck.
-# No API server.
-# No trading or signing.
+# No signing or order execution.
 
-CMD [
-    "/opt/venv/bin/python",
-    "-m",
-    "app.workers.public_market_worker"
-]
+CMD ["/opt/venv/bin/python", "-m", "app.workers.public_market_worker"]
