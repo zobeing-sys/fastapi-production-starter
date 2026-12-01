@@ -5,6 +5,7 @@ from app import __version__
 
 from app.api.routes.health import router as health_router
 from app.api.routes.service import router as service_router
+from app.api.routes.traders import router as traders_router
 
 from app.core.config import Settings, get_settings
 
@@ -45,9 +46,13 @@ def create_app(
         current_settings,
     )
 
-    # FomoCopy infrastructure endpoints only.
+    # FomoCopy infrastructure endpoints.
     application.include_router(health_router)
     application.include_router(service_router)
+
+    # Read-only cached trader discovery.
+    # This route never calls Nansen directly.
+    application.include_router(traders_router)
 
     return application
 
