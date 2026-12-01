@@ -1,6 +1,6 @@
 """Create FomoCopy infrastructure tables.
 
-Revision ID: 0004_create_fomocopy_infrastructure
+Revision ID: 0004_fomocopy_infra
 Revises: 0003_create_tasks
 
 Adds the FomoCopy 2A-F2 persistence foundation.
@@ -66,7 +66,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("service_name"),
     )
     op.create_index(
         "ix_system_connections_service_name",
@@ -277,7 +276,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("worker_name"),
     )
     op.create_index(
         "ix_worker_registry_worker_name",
@@ -346,7 +344,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint("configuration_key"),
     )
     op.create_index(
         "ix_runtime_configuration_metadata_configuration_key",
