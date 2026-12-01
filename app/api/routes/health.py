@@ -6,6 +6,7 @@ from sqlalchemy import inspect, text
 
 from app import __version__
 from app.core.dependencies import verify_backend_bearer_token
+from app.services.nansen_health import get_nansen_evidence
 
 
 router = APIRouter(tags=["health"])
@@ -24,43 +25,25 @@ def database_ok(request: Request) -> bool:
     try:
         with request.app.state.engine.connect() as db:
             db.execute(text("SELECT 1"))
+
         return True
+
     except Exception:
         return False
 
 
 def nansen_status(request: Request) -> str:
-    try:
-        with request.app.state.engine.connect() as db:
-            row = db.execute(
-                text("""
-                    SELECT state, last_checked_at
-                    FROM system_connections
-                    WHERE id = 'nansen'
-                """)
-            ).mappings().first()
+    """
+    Return the latest verified Nansen authentication status.
 
-        if not row or not row["last_checked_at"]:
-            return "unverified"
+    No external API calls are performed.
+    """
 
-        age = (
-            datetime.now(timezone.utc)
-            - row["last_checked_at"]
-        ).total_seconds()
+    evidence = get_nansen_evidence(
+        request.app.state.engine
+    )
 
-        if not 0 <= age <= 60:
-            return "unverified"
-
-        if row["state"] == "CONNECTED":
-            return "ok"
-
-        if row["state"] == "NOT_CONFIGURED":
-            return "not_configured"
-
-        return "error"
-
-    except Exception:
-        return "unverified"
+    return evidence["nansen_status"]
 
 
 def websocket_evidence(request: Request) -> dict:
@@ -177,7 +160,9 @@ def websocket_evidence(request: Request) -> dict:
 
 @router.get("/health")
 def legacy_health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {
+        "status": "ok"
+    }
 
 
 @router.get("/health/live")
@@ -226,7 +211,9 @@ def health_ready(
                 ).scalar_one_or_none()
 
                 migrations = (
-                    "applied" if version else "pending"
+                    "applied"
+                    if version
+                    else "pending"
                 )
 
             else:
@@ -248,7 +235,11 @@ def health_ready(
 
     return {
         "ready": ready,
-        "status": "ready" if ready else "not_ready",
+        "status": (
+            "ready"
+            if ready
+            else "not_ready"
+        ),
         "service": SERVICE_NAME,
         "database_status": db_status,
         "database_latency_ms": latency,
@@ -259,9 +250,13 @@ def health_ready(
 
 @router.get(
     "/health/trading",
-    dependencies=[Depends(verify_backend_bearer_token)],
+    dependencies=[
+        Depends(verify_backend_bearer_token)
+    ],
 )
-def health_trading(request: Request) -> dict[str, str]:
+def health_trading(
+    request: Request,
+) -> dict[str, str]:
 
     evidence = websocket_evidence(request)
 
@@ -270,15 +265,21 @@ def health_trading(request: Request) -> dict[str, str]:
         "service": SERVICE_NAME,
         "authentication": "service-token",
         "trading": "disabled",
+
         "database_status": (
-            "ok" if database_ok(request) else "unreachable"
+            "ok"
+            if database_ok(request)
+            else "unreachable"
         ),
+
         "nansen_status": nansen_status(request),
+
         "websocket_status": (
             "connected"
             if evidence["connected"]
             else "disconnected"
         ),
+
         "new_risk_status": "NOT_IMPLEMENTED_YET",
         "checked_at": utc_now_string(),
     }
@@ -291,8 +292,10 @@ def normalize_version(version: str) -> str:
 
     for part in parts[:3]:
         digits = "".join(
-            c for c in part if c.isdigit()
+            c for c in part
+            if c.isdigit()
         )
+
         values.append(digits or "0")
 
     while len(values) < 3:
