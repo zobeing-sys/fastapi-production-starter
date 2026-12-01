@@ -14,7 +14,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 
-revision: str = "0004_create_fomocopy_infrastructure"
+revision: str = "0004_fomocopy_infra"
 down_revision: str | None = "0003_create_tasks"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
