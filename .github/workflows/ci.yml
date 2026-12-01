@@ -56,7 +56,7 @@ jobs:
           python -m pip install -r requirements-dev.lock.txt
           python -m pip install --no-deps -e .
 
-      - name: Run Ruff
+           - name: Run Ruff
         run: python -m ruff check app tests alembic
 
       - name: Apply Alembic migrations
