@@ -1,7 +1,7 @@
 """
-FomoCopy V1 - Trader Discovery
+FomoCopy V1 - Guarded Trader Discovery.
 
-Manual Nansen leaderboard refresh.
+Manual Nansen leaderboard ingestion.
 
 No automatic API calls.
 No trading.
@@ -15,7 +15,6 @@ import re
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from sqlalchemy import select, text
@@ -31,13 +30,14 @@ NANSEN_URL = (
 
 SOURCE = "nansen"
 
-COOLDOWN_HOURS = 24
+LOCK_KEY = 74021005
 
+COST_RESERVATION = 5
 MAX_DAILY_CREDITS = 10
 
-MAX_TRADERS_PER_REQUEST = 5
+COOLDOWN = timedelta(hours=24)
 
-LOCK_KEY = 74021005
+MAX_TRADERS_PER_REQUEST = 5
 
 WALLET_PATTERN = re.compile(
     r"^0x[0-9a-f]{40}$"
@@ -65,169 +65,62 @@ def decimal_or_none(value):
         return None
 
     try:
-        result = Decimal(str(value))
+        number = Decimal(str(value))
 
-        if not result.is_finite():
+        if not number.is_finite():
             return None
 
-        return result
+        return number
 
-    except (InvalidOperation, ValueError, TypeError):
+    except (
+        ValueError,
+        TypeError,
+        InvalidOperation,
+    ):
         return None
 
 
-def integer_or_none(value):
-    if value is None or isinstance(value, bool):
+def nonnegative_integer(value):
+    number = decimal_or_none(value)
+
+    if number is None:
         return None
 
-    try:
-        result = int(value)
-
-        if result < 0:
-            return None
-
-        if Decimal(str(value)) != result:
-            return None
-
-        return result
-
-    except (ValueError, TypeError, InvalidOperation):
+    if number < 0:
         return None
 
+    if number != int(number):
+        return None
 
-def metric_status(row):
-    fields = [
-        "total_pnl",
-        "realized_pnl_usd",
-        "unrealized_pnl_usd",
-        "roi",
-        "volume_usd",
-        "total_trades",
-        "account_value",
-    ]
+    result = int(number)
 
-    available = sum(
-        row.get(field) is not None
-        for field in fields
-    )
+    if result > 2147483647:
+        return None
 
-    if available == 0:
-        return "UNAVAILABLE"
-
-    if available == len(fields):
-        return "AVAILABLE"
-
-    return "PARTIAL"
+    return result
 
 
-def save_traders(session, rows, observed_at):
-    """
-    Save genuine Nansen records.
-
-    Missing metrics remain NULL.
-    """
-
-    saved = 0
-    seen = set()
-
-    for row in rows:
-
-        if not isinstance(row, dict):
-            continue
-
-        wallet = normalize_wallet(
-            row.get("trader_address")
+def parse_rows(payload):
+    if not isinstance(payload, dict):
+        raise ValueError(
+            "Invalid Nansen leaderboard payload"
         )
 
-        if wallet is None or wallet in seen:
-            continue
+    rows = payload.get("data")
 
-        seen.add(wallet)
-
-        candidate = session.execute(
-            select(TraderCandidate).where(
-                TraderCandidate.wallet_address == wallet
-            )
-        ).scalar_one_or_none()
-
-        if candidate is None:
-
-            candidate = TraderCandidate(
-                wallet_address=wallet,
-                source=SOURCE,
-                first_seen_at=observed_at,
-                last_seen_at=observed_at,
-            )
-
-            session.add(candidate)
-            session.flush()
-
-        else:
-            candidate.last_seen_at = observed_at
-
-        label = row.get("trader_address_label")
-
-        if isinstance(label, str):
-            candidate.display_label = label[:255]
-
-        positions = row.get("top_positions")
-
-        if not isinstance(positions, list):
-            positions = None
-
-        snapshot = TraderMetricsSnapshot(
-            trader_candidate_id=candidate.id,
-            source=SOURCE,
-
-            total_pnl_usd=decimal_or_none(
-                row.get("total_pnl")
-            ),
-
-            realized_pnl_usd=decimal_or_none(
-                row.get("realized_pnl_usd")
-            ),
-
-            unrealized_pnl_usd=decimal_or_none(
-                row.get("unrealized_pnl_usd")
-            ),
-
-            roi=decimal_or_none(
-                row.get("roi")
-            ),
-
-            volume_usd=decimal_or_none(
-                row.get("volume_usd")
-            ),
-
-            total_trades=integer_or_none(
-                row.get("total_trades")
-            ),
-
-            account_value_usd=decimal_or_none(
-                row.get("account_value")
-            ),
-
-            drawdown=None,
-
-            top_positions=positions,
-
-            metrics_status=metric_status(row),
-
-            observed_at=observed_at,
+    if not isinstance(rows, list):
+        raise ValueError(
+            "Nansen leaderboard data missing"
         )
 
-        session.add(snapshot)
-
-        saved += 1
-
-    return saved
+    return rows
 
 
 def fetch_leaderboard(api_key):
     """
-    One Nansen request only.
+    Execute exactly one leaderboard request.
 
-    Never called automatically.
+    Must never be called automatically.
     """
 
     today = utc_now().date()
@@ -269,7 +162,10 @@ def fetch_leaderboard(api_key):
         method="POST",
     )
 
-    with urlopen(request, timeout=30) as response:
+    with urlopen(
+        request,
+        timeout=30,
+    ) as response:
 
         if response.status != 200:
             raise RuntimeError(
@@ -279,23 +175,144 @@ def fetch_leaderboard(api_key):
         body = response.read(2_000_001)
 
         if len(body) > 2_000_000:
-            raise RuntimeError(
+            raise ValueError(
                 "Nansen response too large"
             )
 
         result = json.loads(body)
 
-    if not isinstance(result, dict):
-        raise ValueError("Invalid Nansen response")
+    return parse_rows(result)
 
-    rows = result.get("data")
 
-    if not isinstance(rows, list):
-        raise ValueError(
-            "Nansen leaderboard data missing"
+def save_traders(
+    session,
+    rows,
+    observed_at,
+):
+    """
+    Save genuine Nansen trader records.
+
+    Missing metrics remain NULL.
+    """
+
+    saved = 0
+    seen = set()
+
+    for row in rows:
+
+        if not isinstance(row, dict):
+            continue
+
+        wallet = normalize_wallet(
+            row.get("trader_address")
         )
 
-    return rows
+        if wallet is None:
+            continue
+
+        if wallet in seen:
+            continue
+
+        seen.add(wallet)
+
+        candidate = session.execute(
+            select(TraderCandidate).where(
+                TraderCandidate.wallet_address == wallet
+            )
+        ).scalar_one_or_none()
+
+        if candidate is None:
+
+            candidate = TraderCandidate(
+                wallet_address=wallet,
+                source=SOURCE,
+                first_seen_at=observed_at,
+                last_seen_at=observed_at,
+            )
+
+            session.add(candidate)
+            session.flush()
+
+        else:
+            candidate.last_seen_at = observed_at
+
+        label = row.get(
+            "trader_address_label"
+        )
+
+        if isinstance(label, str):
+            candidate.display_label = label[:255]
+
+        metrics = {
+            "total_pnl_usd": decimal_or_none(
+                row.get("total_pnl")
+            ),
+
+            "realized_pnl_usd": decimal_or_none(
+                row.get("realized_pnl_usd")
+            ),
+
+            "unrealized_pnl_usd": decimal_or_none(
+                row.get("unrealized_pnl_usd")
+            ),
+
+            "roi": decimal_or_none(
+                row.get("roi")
+            ),
+
+            "volume_usd": decimal_or_none(
+                row.get("volume_usd")
+            ),
+
+            "total_trades": nonnegative_integer(
+                row.get("total_trades")
+            ),
+
+            "account_value_usd": decimal_or_none(
+                row.get("account_value")
+            ),
+        }
+
+        if (
+            metrics["account_value_usd"] is not None
+            and metrics["account_value_usd"] < 0
+        ):
+            metrics["account_value_usd"] = None
+
+        available = sum(
+            value is not None
+            for value in metrics.values()
+        )
+
+        if available == 0:
+            metrics_status = "UNAVAILABLE"
+
+        elif available == len(metrics):
+            metrics_status = "AVAILABLE"
+
+        else:
+            metrics_status = "PARTIAL"
+
+        positions = row.get("top_positions")
+
+        if not isinstance(positions, list):
+            positions = None
+
+        snapshot = TraderMetricsSnapshot(
+            trader_candidate_id=candidate.id,
+            source=SOURCE,
+            **metrics,
+            drawdown=None,
+            top_positions=positions,
+            metrics_status=metrics_status,
+            observed_at=observed_at,
+        )
+
+        session.add(snapshot)
+
+        saved += 1
+
+    return saved
 
 
 def run_discovery_once(
@@ -305,44 +322,65 @@ def run_discovery_once(
     """
     Explicit manual refresh only.
 
-    Disabled unless configuration allows it.
+    Disabled by default.
+
+    Credit reservation protects this module only.
+    External Nansen usage must be checked separately.
     """
 
-    if os.getenv(
-        "ENABLE_NANSEN_DISCOVERY", "false"
-    ).lower() != "true":
+    enabled = os.getenv(
+        "ENABLE_NANSEN_DISCOVERY",
+        "false",
+    ).lower()
 
+    if enabled != "true":
         return {
             "result": "DISABLED",
             "records_saved": 0,
         }
 
+    confirmed = os.getenv(
+        "NANSEN_BUDGET_MANUALLY_CONFIRMED",
+        "false",
+    ).lower()
+
+    if confirmed != "true":
+        return {
+            "result": "SKIPPED_BUDGET",
+            "reason": (
+                "Manual account-wide usage "
+                "confirmation required"
+            ),
+            "records_saved": 0,
+        }
+
+    configured_cost = os.getenv(
+        "NANSEN_DISCOVERY_CREDITS_PER_CALL"
+    )
+
+    if configured_cost != str(COST_RESERVATION):
+        return {
+            "result": "SKIPPED_BUDGET",
+            "reason": (
+                "Expected cost must equal 5"
+            ),
+            "records_saved": 0,
+        }
+
+    if COST_RESERVATION > MAX_DAILY_CREDITS:
+        return {
+            "result": "SKIPPED_BUDGET",
+            "records_saved": 0,
+        }
+
     api_key = os.getenv(
-        "NANSEN_API_KEY", ""
+        "NANSEN_API_KEY",
+        "",
     ).strip()
 
     if not api_key:
         return {
             "result": "NOT_CONFIGURED",
-            "records_saved": 0,
-        }
-
-    try:
-        expected_cost = int(
-            os.getenv(
-                "NANSEN_DISCOVERY_CREDITS_PER_CALL",
-                "0",
-            )
-        )
-    except ValueError:
-        expected_cost = 0
-
-    if (
-        expected_cost <= 0
-        or expected_cost > MAX_DAILY_CREDITS
-    ):
-        return {
-            "result": "SKIPPED_BUDGET",
             "records_saved": 0,
         }
 
@@ -365,16 +403,15 @@ def run_discovery_once(
         if not acquired:
             return {
                 "result": "SKIPPED_COOLDOWN",
+                "reason": "Concurrent refresh",
                 "records_saved": 0,
             }
 
-        now = utc_now()
+        started = utc_now()
 
-        cutoff = now - timedelta(
-            hours=COOLDOWN_HOURS
-        )
+        cutoff = started - COOLDOWN
 
-        with session_factory() as session:
+        with session_factory.begin() as session:
 
             recent = session.execute(
                 select(TraderDiscoveryRefresh)
@@ -395,31 +432,32 @@ def run_discovery_once(
                         ]
                     )
                 )
-                .limit(1)
-            ).scalar_one_or_none()
+            ).scalars().all()
 
-            if recent is not None:
+            if recent:
                 return {
                     "result": "SKIPPED_COOLDOWN",
                     "records_saved": 0,
                 }
 
+            # Reserve the attempt before the HTTP call.
+            # This also protects against process restarts.
+
             refresh = TraderDiscoveryRefresh(
                 source=SOURCE,
                 status="RUNNING",
-                started_at=now,
+                started_at=started,
                 records_received=0,
                 records_saved=0,
                 credits_used=None,
             )
 
             session.add(refresh)
-            session.commit()
+            session.flush()
 
             refresh_id = refresh.id
 
         try:
-
             rows = fetch_leaderboard(api_key)
 
             with session_factory.begin() as session:
@@ -479,13 +517,18 @@ def run_discovery_once(
     finally:
 
         if acquired:
-            lock_connection.execute(
-                text(
-                    "SELECT pg_advisory_unlock(:key)"
-                ),
-                {"key": LOCK_KEY},
-            )
+            try:
+                lock_connection.execute(
+                    text(
+                        "SELECT pg_advisory_unlock(:key)"
+                    ),
+                    {"key": LOCK_KEY},
+                )
 
-            lock_connection.commit()
+                lock_connection.commit()
 
-        lock_connection.close()
+            finally:
+                lock_connection.close()
+
+        else:
+            lock_connection.close()
