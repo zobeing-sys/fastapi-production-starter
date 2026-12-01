@@ -1,0 +1,43 @@
+# FomoCopy V1 - Public Hyperliquid WebSocket Worker
+# Read-only market data. No trading or signing.
+
+FROM python:3.12-slim AS builder
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.lock.txt ./
+
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements.lock.txt
+
+
+FROM python:3.12-slim
+
+RUN useradd --create-home --uid 1000 appuser
+
+WORKDIR /app
+
+COPY --from=builder /opt/venv /opt/venv
+
+COPY app ./app
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+USER appuser
+
+# No HTTP port exposed.
+# No HTTP healthcheck.
+# No API server.
+# No trading or signing.
+
+CMD [
+    "/opt/venv/bin/python",
+    "-m",
+    "app.workers.public_market_worker"
+]
