@@ -4,8 +4,12 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import socket
+import uuid
+
 from datetime import datetime, timezone
+from time import monotonic
 
 from sqlalchemy import create_engine, text
 from websockets.asyncio.client import connect
@@ -15,88 +19,131 @@ WS_URL = "wss://api.hyperliquid.xyz/ws"
 
 WORKER_ID = "public-market-primary"
 ROLE = "market_data"
-INSTANCE_ID = socket.gethostname()
 
-LOCK_A = 74021
-LOCK_B = 1
+INSTANCE_ID = (
+    f"{socket.gethostname()}-{uuid.uuid4().hex[:12]}"
+)
+
+LOCK_KEY = 74021001
+
+HEARTBEAT_SECONDS = 10
+STALE_SECONDS = 45
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
 
-log = logging.getLogger("fomocopy-market-worker")
+log = logging.getLogger("fomocopy.market")
 
 
-def now():
+def utc_now():
     return datetime.now(timezone.utc)
 
 
-def database_engine():
+def create_database_engine():
     url = os.environ["DATABASE_URL"]
 
     if url.startswith("postgres://"):
-        url = "postgresql+psycopg://" + url[len("postgres://"):]
+        url = (
+            "postgresql+psycopg://"
+            + url[len("postgres://"):]
+        )
 
     elif url.startswith("postgresql://"):
-        url = "postgresql+psycopg://" + url[len("postgresql://"):]
+        url = (
+            "postgresql+psycopg://"
+            + url[len("postgresql://"):]
+        )
 
     return create_engine(
         url,
         pool_pre_ping=True,
-        connect_args={
-            "sslmode": os.getenv("DATABASE_SSL_MODE", "require")
-        },
     )
 
 
-def write_state(
+def publish_state(
     engine,
+    lock_connection,
+    backend_pid,
     state,
     message_count,
+    last_message,
     error=None,
-    connected=False,
 ):
-    timestamp = now()
+    current_pid = lock_connection.execute(
+        text("SELECT pg_backend_pid()")
+    ).scalar_one()
+
+    lock_connection.commit()
+
+    if current_pid != backend_pid:
+        raise RuntimeError(
+            "Database advisory-lock session lost"
+        )
+
+    timestamp = utc_now()
+
+    worker_state = (
+        "ACTIVE"
+        if state == "CONNECTED"
+        else "STANDBY"
+    )
+
+    metadata = json.dumps({
+        "message_count": message_count,
+        "last_message_at": (
+            last_message.isoformat()
+            if last_message
+            else None
+        ),
+        "socket_state": state,
+    })
+
+    if state in (
+        "DEGRADED",
+        "FAILED",
+        "UNAVAILABLE",
+    ):
+        error = (
+            error or "Market feed disconnected"
+        )[:500]
 
     with engine.begin() as db:
 
         db.execute(
             text("""
                 INSERT INTO worker_registry
-                    (
-                        id,
-                        role,
-                        instance_id,
-                        state,
-                        heartbeat_at,
-                        metadata
-                    )
+                (
+                    id,
+                    role,
+                    instance_id,
+                    state,
+                    heartbeat_at,
+                    metadata
+                )
                 VALUES
-                    (
-                        :id,
-                        :role,
-                        :instance,
-                        'ACTIVE',
-                        :ts,
-                        CAST(:meta AS jsonb)
-                    )
+                (
+                    :id,
+                    'market_data',
+                    :instance,
+                    :worker_state,
+                    :stamp,
+                    CAST(:metadata AS jsonb)
+                )
                 ON CONFLICT (id)
                 DO UPDATE SET
                     instance_id = EXCLUDED.instance_id,
-                    state = 'ACTIVE',
+                    state = EXCLUDED.state,
                     heartbeat_at = EXCLUDED.heartbeat_at,
                     metadata = EXCLUDED.metadata
             """),
             {
                 "id": WORKER_ID,
-                "role": ROLE,
                 "instance": INSTANCE_ID,
-                "ts": timestamp,
-                "meta": json.dumps({
-                    "messages": message_count,
-                    "websocket_state": state,
-                }),
+                "worker_state": worker_state,
+                "stamp": timestamp,
+                "metadata": metadata,
             },
         )
 
@@ -105,60 +152,48 @@ def write_state(
                 UPDATE system_connections
                 SET
                     state = :state,
-                    last_checked_at = :ts,
+                    last_checked_at = :stamp,
                     last_connected_at =
                         CASE
-                            WHEN :connected THEN :ts
+                            WHEN :connected
+                            THEN :stamp
                             ELSE last_connected_at
                         END,
                     last_error = :error,
-                    updated_at = :ts
+                    updated_at = :stamp
                 WHERE id = 'hyperliquid_websocket'
             """),
             {
                 "state": state,
-                "ts": timestamp,
-                "connected": connected,
+                "stamp": timestamp,
+                "connected": state == "CONNECTED",
                 "error": error,
             },
         )
 
-        db.execute(
-            text("""
-                INSERT INTO service_health
-                    (
-                        service,
-                        state,
-                        detail,
-                        checked_at
-                    )
-                VALUES
-                    (
-                        'hyperliquid_websocket',
-                        :state,
-                        CAST(:detail AS jsonb),
-                        :ts
-                    )
-            """),
-            {
-                "state": state,
-                "detail": json.dumps({
-                    "message_count": message_count,
-                    "instance_id": INSTANCE_ID,
-                }),
-                "ts": timestamp,
-            },
-        )
 
+async def monitor(
+    engine,
+    lock_connection,
+    backend_pid,
+    stop,
+):
+    message_count = 0
+    backoff = 2
 
-async def monitor(engine):
-    count = 0
-    delay = 2
+    while not stop.is_set():
 
-    while True:
+        last_message = None
 
         try:
-            write_state(engine, "CONNECTING", count)
+            publish_state(
+                engine,
+                lock_connection,
+                backend_pid,
+                "CONNECTING",
+                message_count,
+                None,
+            )
 
             async with connect(
                 WS_URL,
@@ -177,118 +212,206 @@ async def monitor(engine):
                     })
                 )
 
-                while True:
-                    frame = json.loads(
-                        await asyncio.wait_for(
+                last_write = monotonic()
+                subscribed_at = monotonic()
+
+                while not stop.is_set():
+
+                    try:
+                        raw = await asyncio.wait_for(
                             ws.recv(),
-                            timeout=35,
+                            timeout=HEARTBEAT_SECONDS,
                         )
+
+                        frame = json.loads(raw)
+
+                        if (
+                            frame.get("channel") == "allMids"
+                            and frame.get(
+                                "data", {}
+                            ).get("mids")
+                        ):
+                            message_count += 1
+                            last_message = utc_now()
+                            backoff = 2
+
+                    except asyncio.TimeoutError:
+                        pass
+
+                    age = (
+                        (
+                            utc_now() - last_message
+                        ).total_seconds()
+                        if last_message
+                        else None
                     )
 
-                    if frame.get("channel") != "allMids":
-                        continue
+                    if (
+                        age is None
+                        and monotonic() - subscribed_at
+                        > STALE_SECONDS
+                    ):
+                        raise TimeoutError(
+                            "No public market frames"
+                        )
 
-                    if not frame.get("data", {}).get("mids"):
-                        continue
+                    if (
+                        age is not None
+                        and age > STALE_SECONDS
+                    ):
+                        raise TimeoutError(
+                            "Market frames stale"
+                        )
 
-                    count += 1
+                    if (
+                        monotonic() - last_write
+                        >= HEARTBEAT_SECONDS
+                    ):
+                        state = (
+                            "CONNECTED"
+                            if (
+                                age is not None
+                                and age <= STALE_SECONDS
+                            )
+                            else "CONNECTING"
+                        )
 
-                    write_state(
-                        engine,
-                        "CONNECTED",
-                        count,
-                        connected=True,
-                    )
+                        publish_state(
+                            engine,
+                            lock_connection,
+                            backend_pid,
+                            state,
+                            message_count,
+                            last_message,
+                        )
 
-                    delay = 2
+                        last_write = monotonic()
 
         except asyncio.CancelledError:
             raise
 
         except Exception as exc:
+
             log.warning(
-                "WebSocket interrupted: %s",
+                "Market connection interrupted: %s",
                 type(exc).__name__,
             )
 
-            write_state(
+            publish_state(
                 engine,
+                lock_connection,
+                backend_pid,
                 "DEGRADED",
-                count,
+                message_count,
+                last_message,
                 error=type(exc).__name__,
             )
 
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(
+                    stop.wait(),
+                    timeout=backoff,
+                )
 
-            delay = min(delay * 2, 30)
+            except asyncio.TimeoutError:
+                pass
+
+            backoff = min(backoff * 2, 30)
 
 
 def main():
-    engine = database_engine()
-    lock_connection = engine.connect()
+    engine = create_database_engine()
+
+    lock_connection = None
     acquired = False
 
     try:
-        acquired = lock_connection.execute(
-            text(
-                "SELECT pg_try_advisory_lock(:a, :b)"
-            ),
-            {
-                "a": LOCK_A,
-                "b": LOCK_B,
-            },
+        lock_connection = engine.connect()
+
+        backend_pid = lock_connection.execute(
+            text("SELECT pg_backend_pid()")
         ).scalar_one()
+
+        acquired = bool(
+            lock_connection.execute(
+                text(
+                    "SELECT pg_try_advisory_lock(:key)"
+                ),
+                {"key": LOCK_KEY},
+            ).scalar_one()
+        )
 
         lock_connection.commit()
 
         if not acquired:
-            log.error(
-                "Another public market worker holds the lock"
-            )
-            raise SystemExit(1)
-
-        with engine.begin() as db:
-            db.execute(
-                text("""
-                    UPDATE worker_registry
-                    SET state = 'STOPPED'
-                    WHERE role = :role
-                    AND state = 'ACTIVE'
-                """),
-                {"role": ROLE},
+            raise RuntimeError(
+                "Another market-data worker holds the lock"
             )
 
-        log.info("Public market worker started")
+        stop = asyncio.Event()
 
-        asyncio.run(monitor(engine))
+        async def serve():
+            loop = asyncio.get_running_loop()
+
+            for sig in (
+                signal.SIGTERM,
+                signal.SIGINT,
+            ):
+                loop.add_signal_handler(
+                    sig,
+                    stop.set,
+                )
+
+            await monitor(
+                engine,
+                lock_connection,
+                backend_pid,
+                stop,
+            )
+
+        asyncio.run(serve())
 
     finally:
-        try:
-            if acquired:
+
+        if acquired:
+            try:
                 with engine.begin() as db:
-                    db.execute(
+
+                    result = db.execute(
                         text("""
                             UPDATE worker_registry
                             SET state = 'STOPPED'
                             WHERE id = :id
+                            AND instance_id = :instance
                         """),
-                        {"id": WORKER_ID},
+                        {
+                            "id": WORKER_ID,
+                            "instance": INSTANCE_ID,
+                        },
                     )
 
-                    db.execute(
-                        text("""
-                            UPDATE system_connections
-                            SET
-                                state = 'DEGRADED',
-                                last_error = 'Worker stopped',
-                                updated_at = now()
-                            WHERE id = 'hyperliquid_websocket'
-                        """)
-                    )
+                    if result.rowcount:
+                        db.execute(
+                            text("""
+                                UPDATE system_connections
+                                SET
+                                    state = 'DEGRADED',
+                                    last_error = 'Worker stopped',
+                                    updated_at = now()
+                                WHERE id =
+                                    'hyperliquid_websocket'
+                            """)
+                        )
 
-        finally:
+            except Exception:
+                log.exception(
+                    "Shutdown state could not be saved"
+                )
+
+        if lock_connection is not None:
             lock_connection.close()
-            engine.dispose()
+
+        engine.dispose()
 
 
 if __name__ == "__main__":
