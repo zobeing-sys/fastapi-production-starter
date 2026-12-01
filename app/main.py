@@ -2,9 +2,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
+
 from app.api.routes.health import router as health_router
 from app.api.routes.service import router as service_router
+
 from app.core.config import Settings, get_settings
+
 from app.db.session import (
     create_engine_from_settings,
     create_session_factory,
@@ -22,9 +25,12 @@ def create_app(
     )
 
     application = FastAPI(
-        title=current_settings.app_name,
+        title="FomoCopy Backend",
         version=__version__,
         debug=current_settings.debug,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
 
     application.state.settings = current_settings
