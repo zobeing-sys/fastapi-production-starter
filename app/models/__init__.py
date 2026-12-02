@@ -14,6 +14,7 @@ from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
 from app.models.trader_discovery_refresh import TraderDiscoveryRefresh
 from app.models.trader_follow import TraderFollow
 from app.models.trader_position_event import TraderPositionEvent
+from app.models.trader_position_snapshot import TraderPositionSnapshot
 
 
 __all__ = [
@@ -25,4 +26,5 @@ __all__ = [
     "TraderDiscoveryRefresh",
     "TraderFollow",
     "TraderPositionEvent",
+    "TraderPositionSnapshot",
 ]
