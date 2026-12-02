@@ -21,7 +21,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 
-revision: str = "0010_trader_position_monitor_states"
+revision: str = "0010_monitor_states"
 
 down_revision: str | None = (
     "0009_trader_position_snapshots"
