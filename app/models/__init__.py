@@ -13,6 +13,7 @@ from app.models.trader_candidate import TraderCandidate
 from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
 from app.models.trader_discovery_refresh import TraderDiscoveryRefresh
 from app.models.trader_follow import TraderFollow
+from app.models.trader_position_event import TraderPositionEvent
 
 
 __all__ = [
@@ -23,4 +24,5 @@ __all__ = [
     "TraderMetricsSnapshot",
     "TraderDiscoveryRefresh",
     "TraderFollow",
+    "TraderPositionEvent",
 ]
