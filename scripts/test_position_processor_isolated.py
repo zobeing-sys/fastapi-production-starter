@@ -1,22 +1,35 @@
 """
-FomoCopy V1 - Isolated Position Processor Concurrency Test.
+FomoCopy V1 - Isolated Concurrency Integration Test.
 
-Tests two complete concurrent PostgreSQL transactions.
+Tests:
+- Dedicated database isolation
+- PostgreSQL transaction-level locking
+- Two concurrent position processors
+- Chronological ordering
+- Stale observation rejection
+- Baseline integrity
+- Event deduplication
+- Test cleanup
 
-STRICT SAFETY:
-- Requires a dedicated test database.
-- Refuses the production database.
-- Refuses the production database host.
-- Refuses the postgres superuser.
-- Does not connect to Nansen or Hyperliquid.
-- Does not submit orders.
-- Does not move funds.
+SAFETY:
+- Never uses the production DATABASE_URL.
+- Requires an explicitly configured test database.
+- Requires a restricted database role.
+- Refuses production database names.
+- Refuses an already populated test database.
+- Creates test tables only in a dedicated test schema.
+- Cleans up only its own test schema.
 
-Never run against the FomoCopy production database.
+NO NANSEN.
+NO HYPERLIQUID REQUESTS.
+NO SIGNING.
+NO ORDER EXECUTION.
+NO FUNDS MOVEMENT.
 """
 
 import os
 import threading
+import time
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -35,11 +48,18 @@ from sqlalchemy.orm import Session
 
 from app.db.base import Base
 
-from app.models.trader_candidate import TraderCandidate
-from app.models.trader_position_event import TraderPositionEvent
+from app.models.trader_candidate import (
+    TraderCandidate,
+)
+
+from app.models.trader_position_event import (
+    TraderPositionEvent,
+)
+
 from app.models.trader_position_monitor_state import (
     TraderPositionMonitorState,
 )
+
 from app.models.trader_position_snapshot import (
     TraderPositionSnapshot,
 )
@@ -55,6 +75,8 @@ from app.services.position_snapshot_processor import (
 
 
 TEST_DATABASE_NAME = "fomocopy_concurrency_test"
+
+TEST_SCHEMA = "fomocopy_isolated_test"
 
 TEST_WALLET = (
     "0x1111111111111111111111111111111111111111"
@@ -72,44 +94,63 @@ BASE_TIME = datetime(
 
 def get_test_engine():
     """
-    Require an explicitly configured independent database.
-    Never fall back to DATABASE_URL.
+    Fail closed unless a dedicated test database
+    is explicitly configured.
     """
 
     test_url = os.getenv("TEST_DATABASE_URL")
 
     production_url = os.getenv("DATABASE_URL")
 
+    confirmation = os.getenv(
+        "ALLOW_ISOLATED_CONCURRENCY_TEST",
+        "false",
+    )
+
+    if confirmation != "true":
+        raise RuntimeError(
+            "REFUSED: isolated test not explicitly enabled"
+        )
+
     if not test_url:
         raise RuntimeError(
-            "TEST_DATABASE_URL is required. "
-            "Production database access is prohibited."
+            "REFUSED: TEST_DATABASE_URL is required"
+        )
+
+    if not production_url:
+        raise RuntimeError(
+            "REFUSED: production reference URL is required"
         )
 
     test_config = make_url(test_url)
+    production_config = make_url(production_url)
 
     if test_config.database != TEST_DATABASE_NAME:
         raise RuntimeError(
             "REFUSED: unexpected test database name"
         )
 
-    if test_config.username == "postgres":
+    if test_config.username in (
+        None,
+        "postgres",
+        "railway",
+    ):
         raise RuntimeError(
-            "REFUSED: postgres superuser is not allowed"
+            "REFUSED: dedicated restricted user required"
         )
 
-    if production_url:
-        production_config = make_url(
-            production_url
+    if (
+        test_config.host == production_config.host
+        or test_config.database == production_config.database
+    ):
+        raise RuntimeError(
+            "REFUSED: test and production endpoints overlap"
         )
 
-        if (
-            test_config.host
-            == production_config.host
-        ):
+    if test_config.port == production_config.port:
+        if test_config.host == production_config.host:
             raise RuntimeError(
-                "REFUSED: test database shares "
-                "the production database host"
+                "REFUSED: shared PostgreSQL endpoint"
             )
 
     engine = create_engine(
@@ -118,35 +159,90 @@ def get_test_engine():
         future=True,
     )
 
-    with engine.connect() as connection:
+    try:
+        with engine.connect() as connection:
 
-        database_name = connection.execute(
-            text("SELECT current_database()")
-        ).scalar_one()
+            row = connection.execute(
+                text("""
+                    SELECT
+                        current_database(),
+                        current_user,
+                        (
+                            SELECT rolsuper
+                            FROM pg_roles
+                            WHERE rolname = current_user
+                        ),
+                        (
+                            SELECT rolcreatedb
+                            FROM pg_roles
+                            WHERE rolname = current_user
+                        ),
+                        (
+                            SELECT rolcreaterole
+                            FROM pg_roles
+                            WHERE rolname = current_user
+                        )
+                """)
+            ).one()
 
-        database_user = connection.execute(
-            text("SELECT current_user")
-        ).scalar_one()
+            database_name = row[0]
+            database_user = row[1]
+            is_superuser = row[2]
+            can_create_db = row[3]
+            can_create_role = row[4]
 
-        if database_name != TEST_DATABASE_NAME:
-            raise RuntimeError(
-                "REFUSED: connected to unexpected database"
-            )
+            if database_name != TEST_DATABASE_NAME:
+                raise RuntimeError(
+                    "REFUSED: connected to unexpected database"
+                )
 
-        if database_user == "postgres":
-            raise RuntimeError(
-                "REFUSED: privileged database user"
-            )
+            if database_user != test_config.username:
+                raise RuntimeError(
+                    "REFUSED: unexpected database role"
+                )
+
+            if (
+                is_superuser
+                or can_create_db
+                or can_create_role
+            ):
+                raise RuntimeError(
+                    "REFUSED: privileged database role"
+                )
+
+            existing_schemas = connection.execute(
+                text("""
+                    SELECT schema_name
+                    FROM information_schema.schemata
+                    WHERE schema_name = :schema
+                """),
+                {"schema": TEST_SCHEMA},
+            ).all()
+
+            if existing_schemas:
+                raise RuntimeError(
+                    "REFUSED: test schema already exists"
+                )
+
+            public_tables = inspect(
+                connection
+            ).get_table_names(schema="public")
+
+            if public_tables:
+                raise RuntimeError(
+                    "REFUSED: test database is not empty"
+                )
+
+    except Exception:
+        engine.dispose()
+        raise
 
     return engine
 
 
-def make_snapshot(
-    size,
-    seconds,
-):
+def make_snapshot(size, seconds):
     """
-    Construct controlled position observations.
+    Build controlled account observations.
     """
 
     if size is None:
@@ -183,24 +279,34 @@ def get_baseline(session):
     ).scalar_one_or_none()
 
 
-def get_event_types(session):
-    events = session.execute(
+def get_events(session):
+    return session.execute(
         select(TraderPositionEvent)
         .order_by(
             TraderPositionEvent.observed_at
         )
     ).scalars().all()
 
-    return [
-        event.event_type
-        for event in events
-    ]
-
 
 def prepare_database(engine):
     """
-    Create test tables only in a verified empty test database.
+    Create only a dedicated test schema.
+
+    All mapped ORM tables are redirected to this schema.
     """
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE SCHEMA fomocopy_isolated_test"
+            )
+        )
+
+    test_engine = engine.execution_options(
+        schema_translate_map={
+            None: TEST_SCHEMA,
+        }
+    )
 
     tables = [
         TraderCandidate.__table__,
@@ -209,22 +315,12 @@ def prepare_database(engine):
         TraderPositionEvent.__table__,
     ]
 
-    existing = set(
-        inspect(engine).get_table_names()
-    )
-
-    if existing:
-        raise RuntimeError(
-            "REFUSED: test database is not empty"
-        )
-
     Base.metadata.create_all(
-        engine,
+        test_engine,
         tables=tables,
     )
 
-    with Session(engine) as session:
-
+    with Session(test_engine) as session:
         with session.begin():
 
             candidate = TraderCandidate(
@@ -235,16 +331,15 @@ def prepare_database(engine):
 
             session.add(candidate)
 
-    return tables
+    return test_engine
 
 
 def initialize_baseline(engine):
     """
-    Persist the initial controlled position.
+    Commit the initial controlled position.
     """
 
     with Session(engine) as session:
-
         with session.begin():
 
             result = process_account_snapshot(
@@ -260,23 +355,25 @@ def initialize_baseline(engine):
 
 def run_concurrent_test(engine):
     """
-    Run two complete transactions concurrently.
+    Execute two actual concurrent transactions.
 
-    Transaction A processes LONG 2 at 10:01.
-    Transaction B processes LONG 3 at 10:02.
+    A holds the trader lock.
+    B attempts processing while A is active.
 
-    B must wait until A releases its trader lock.
+    A commits first.
+    B must then read the updated baseline.
     """
 
-    lock_acquired = threading.Event()
+    a_processed = threading.Event()
+    b_started = threading.Event()
     release_a = threading.Event()
+    b_finished = threading.Event()
 
     results = {}
 
     def transaction_a():
 
         with Session(engine) as session:
-
             with session.begin():
 
                 result = process_account_snapshot(
@@ -286,23 +383,24 @@ def run_concurrent_test(engine):
 
                 results["A"] = result
 
-                lock_acquired.set()
+                a_processed.set()
 
-                if not release_a.wait(timeout=15):
+                if not release_a.wait(timeout=20):
                     raise TimeoutError(
                         "Transaction A release timeout"
                     )
 
     def transaction_b():
 
-        if not lock_acquired.wait(timeout=15):
+        if not a_processed.wait(timeout=20):
             raise TimeoutError(
-                "Transaction A did not start"
+                "Transaction A did not acquire lock"
             )
 
         with Session(engine) as session:
-
             with session.begin():
+
+                b_started.set()
 
                 result = process_account_snapshot(
                     session,
@@ -311,22 +409,34 @@ def run_concurrent_test(engine):
 
                 results["B"] = result
 
+        b_finished.set()
+
     with ThreadPoolExecutor(
         max_workers=2
     ) as executor:
 
-        future_a = executor.submit(
-            transaction_a
-        )
-
-        future_b = executor.submit(
-            transaction_b
-        )
+        future_a = executor.submit(transaction_a)
+        future_b = executor.submit(transaction_b)
 
         try:
-            # Give B an opportunity to contend
-            # for A's transaction-level lock.
-            threading.Event().wait(0.5)
+            if not a_processed.wait(timeout=20):
+                raise TimeoutError(
+                    "Transaction A did not process"
+                )
+
+            if not b_started.wait(timeout=20):
+                raise TimeoutError(
+                    "Transaction B did not start"
+                )
+
+            time.sleep(1)
+
+            assert not b_finished.is_set(), (
+                "Transaction B completed while "
+                "transaction A still held the lock"
+            )
+
+            print("CONCURRENT_LOCK_WAIT: PASS")
 
         finally:
             release_a.set()
@@ -342,28 +452,39 @@ def run_concurrent_test(engine):
         baseline = get_baseline(session)
 
         assert baseline is not None
+        assert baseline.side == "LONG"
         assert baseline.size == Decimal("3")
 
-        events = get_event_types(session)
+        events = get_events(session)
 
-        assert events == [
+        assert len(events) == 2
+
+        assert [
+            event.event_type
+            for event in events
+        ] == [
             "INCREASE",
             "INCREASE",
         ]
 
+        assert events[0].previous_size == Decimal("1")
+        assert events[0].current_size == Decimal("2")
+
+        assert events[1].previous_size == Decimal("2")
+        assert events[1].current_size == Decimal("3")
+
     print("CONCURRENT_PROCESSING: PASS")
     print("FINAL_BASELINE: LONG 3")
-    print("EVENT_SEQUENCE:", events)
+    print("EVENT_SEQUENCE: INCREASE, INCREASE")
 
 
 def test_stale_observation(engine):
     """
-    Verify that an older observation cannot overwrite
+    An older observation must not overwrite
     the latest committed baseline.
     """
 
     with Session(engine) as session:
-
         with session.begin():
 
             result = process_account_snapshot(
@@ -385,30 +506,52 @@ def test_stale_observation(engine):
         assert baseline is not None
         assert baseline.size == Decimal("3")
 
-        assert get_event_types(session) == [
-            "INCREASE",
-            "INCREASE",
-        ]
+        events = get_events(session)
+
+        assert len(events) == 2
 
     print("STALE_OBSERVATION: PASS")
     print("NO_FALSE_REDUCE: PASS")
+
+
+def cleanup_test_schema(engine):
+    """
+    Remove only the dedicated test schema.
+
+    Never drop the public schema.
+    """
+
+    with engine.begin() as connection:
+
+        connection.execute(
+            text("""
+                DROP SCHEMA IF EXISTS
+                fomocopy_isolated_test CASCADE
+            """)
+        )
 
 
 def main():
 
     engine = get_test_engine()
 
-    tables = None
+    test_engine = None
+    cleanup_required = False
 
     try:
 
-        tables = prepare_database(engine)
+        # Mark cleanup responsibility before schema creation.
+        # Cleanup also runs if table creation fails.
 
-        initialize_baseline(engine)
+        cleanup_required = True
 
-        run_concurrent_test(engine)
+        test_engine = prepare_database(engine)
 
-        test_stale_observation(engine)
+        initialize_baseline(test_engine)
+
+        run_concurrent_test(test_engine)
+
+        test_stale_observation(test_engine)
 
         print("ISOLATED_CONCURRENCY_TEST: PASS")
         print("NANSEN_CALLS: 0")
@@ -417,13 +560,17 @@ def main():
 
     finally:
 
-        # Only remove tables that this script created
-        # in the verified independent test database.
-        if tables is not None:
-            Base.metadata.drop_all(
-                engine,
-                tables=list(reversed(tables)),
-            )
+        if test_engine is not None:
+            test_engine.dispose()
+
+        if cleanup_required:
+            try:
+                cleanup_test_schema(engine)
+                print("TEST_SCHEMA_CLEANUP: PASS")
+
+            except Exception:
+                print("TEST_SCHEMA_CLEANUP: FAILED")
+                raise
 
         engine.dispose()
 
