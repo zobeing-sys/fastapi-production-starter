@@ -1,31 +1,42 @@
 """
-FomoCopy V1 - Persistent Position Snapshot Processor.
+FomoCopy V1 - Safe Position Snapshot Processor.
 
 Processes normalized public Hyperliquid account snapshots
-against a durable PostgreSQL baseline.
+against a persistent PostgreSQL baseline.
 
-FIRST OBSERVATION = BASELINE INITIALIZATION ONLY.
+SAFETY:
 
-An empty first observation is still a valid initialized
-baseline.
+- Transactional PostgreSQL lock per trader.
+- Reject stale or repeated observations.
+- Reject malformed snapshots.
+- Reject duplicate assets.
+- Preserve empty initialized baselines.
+- Persist events and baseline atomically.
+- Prevent duplicate event insertion.
 
-NO FALSE OPEN EVENTS.
 NO ORDER EXECUTION.
 NO SIGNING.
 NO COPY TRADING.
+NO FUNDS MOVEMENT.
 """
 
 import hashlib
 
 from datetime import datetime, timezone
+from decimal import Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 
 from app.models.trader_candidate import TraderCandidate
-from app.models.trader_position_event import TraderPositionEvent
+
+from app.models.trader_position_event import (
+    TraderPositionEvent,
+)
+
 from app.models.trader_position_monitor_state import (
     TraderPositionMonitorState,
 )
+
 from app.models.trader_position_snapshot import (
     TraderPositionSnapshot,
 )
@@ -43,61 +54,220 @@ from app.services.position_event_detector import (
 SOURCE = "hyperliquid"
 
 
+# ============================================================
+# TIME HELPERS
+# ============================================================
+
 def as_utc(value):
     if value is None:
         return None
 
-    if value.tzinfo is None:
-        return value.replace(
-            tzinfo=timezone.utc
+    if not isinstance(value, datetime):
+        raise ValueError(
+            "Invalid observation timestamp"
         )
 
-    return value.astimezone(
-        timezone.utc
-    )
+    if value.tzinfo is None:
+        raise ValueError(
+            "Observation timestamp must include timezone"
+        )
+
+    return value.astimezone(timezone.utc)
 
 
 def source_datetime(snapshot):
     """
-    Convert Hyperliquid source timestamp to UTC
-    when one is available.
+    Convert optional Hyperliquid source timestamp.
+
+    Returns None when the source does not supply
+    an account-state timestamp.
     """
 
     if snapshot.source_time_ms is None:
         return None
 
-    return datetime.fromtimestamp(
-        snapshot.source_time_ms / 1000,
-        tz=timezone.utc,
+    value = snapshot.source_time_ms
+
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+    ):
+        raise ValueError(
+            "Invalid source timestamp"
+        )
+
+    try:
+        return datetime.fromtimestamp(
+            value / 1000,
+            tz=timezone.utc,
+        )
+
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError(
+            "Invalid source timestamp"
+        ) from exc
+
+
+# ============================================================
+# SNAPSHOT VALIDATION
+# ============================================================
+
+def validate_snapshot(snapshot):
+    """
+    Validate the complete snapshot before any write.
+
+    An invalid or incomplete snapshot must never
+    be interpreted as a position closure.
+    """
+
+    if not isinstance(snapshot, AccountSnapshot):
+        raise ValueError(
+            "Invalid account snapshot"
+        )
+
+    if not isinstance(snapshot.wallet, str):
+        raise ValueError(
+            "Invalid wallet"
+        )
+
+    wallet = snapshot.wallet.strip().lower()
+
+    if (
+        len(wallet) != 42
+        or not wallet.startswith("0x")
+    ):
+        raise ValueError(
+            "Invalid wallet"
+        )
+
+    try:
+        int(wallet[2:], 16)
+
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid wallet"
+        ) from exc
+
+    observed_at = as_utc(
+        snapshot.observed_at
+    )
+
+    source_at = source_datetime(
+        snapshot
+    )
+
+    if not isinstance(snapshot.positions, tuple):
+        raise ValueError(
+            "Positions must be a tuple"
+        )
+
+    seen_assets = set()
+
+    for position in snapshot.positions:
+
+        asset = position.asset
+
+        if (
+            not isinstance(asset, str)
+            or not asset
+            or asset != asset.strip()
+            or len(asset) > 100
+        ):
+            raise ValueError(
+                "Invalid position asset"
+            )
+
+        if asset in seen_assets:
+            raise ValueError(
+                "Duplicate asset in account snapshot"
+            )
+
+        seen_assets.add(asset)
+
+        if position.side not in (
+            "LONG",
+            "SHORT",
+        ):
+            raise ValueError(
+                "Invalid position side"
+            )
+
+        size = position.size
+
+        if (
+            not isinstance(size, Decimal)
+            or not size.is_finite()
+            or size <= 0
+        ):
+            raise ValueError(
+                "Invalid position size"
+            )
+
+        entry_price = position.entry_price
+
+        if entry_price is not None:
+
+            if (
+                not isinstance(entry_price, Decimal)
+                or not entry_price.is_finite()
+                or entry_price <= 0
+            ):
+                raise ValueError(
+                    "Invalid entry price"
+                )
+
+    return {
+        "wallet": wallet,
+        "observed_at": observed_at,
+        "source_at": source_at,
+    }
+
+
+# ============================================================
+# POSTGRESQL TRANSACTION LOCK
+# ============================================================
+
+def lock_trader(session, trader_candidate_id):
+    """
+    Acquire a PostgreSQL transaction-level advisory lock.
+
+    The lock is scoped to the trader UUID.
+
+    It remains held until the caller's transaction
+    commits or rolls back.
+
+    The caller must use a real database transaction.
+    """
+
+    if not session.in_transaction():
+        raise RuntimeError(
+            "An active database transaction is required"
+        )
+
+    session.execute(
+        text("""
+            SELECT pg_advisory_xact_lock(
+                hashtextextended(
+                    :candidate_id,
+                    0
+                )
+            )
+        """),
+        {
+            "candidate_id": str(
+                trader_candidate_id
+            ),
+        },
     )
 
 
-def to_position_state(position):
-    if position is None:
-        return None
+# ============================================================
+# DATABASE READ HELPERS
+# ============================================================
 
-    return PositionState(
-        side=position.side,
-        size=position.size,
-        entry_price=position.entry_price,
-    )
+def get_candidate(session, wallet):
 
-
-def snapshot_row_to_state(row):
-    if row is None:
-        return None
-
-    return PositionState(
-        side=row.side,
-        size=row.size,
-        entry_price=row.entry_price,
-    )
-
-
-def get_candidate(
-    session,
-    wallet,
-):
     return session.execute(
         select(TraderCandidate)
         .where(
@@ -111,11 +281,11 @@ def get_monitor_state(
     session,
     trader_candidate_id,
 ):
+
     return session.execute(
         select(TraderPositionMonitorState)
         .where(
-            TraderPositionMonitorState
-            .trader_candidate_id
+            TraderPositionMonitorState.trader_candidate_id
             == trader_candidate_id
         )
     ).scalar_one_or_none()
@@ -125,11 +295,11 @@ def get_baseline_rows(
     session,
     trader_candidate_id,
 ):
+
     rows = session.execute(
         select(TraderPositionSnapshot)
         .where(
-            TraderPositionSnapshot
-            .trader_candidate_id
+            TraderPositionSnapshot.trader_candidate_id
             == trader_candidate_id
         )
     ).scalars().all()
@@ -140,30 +310,94 @@ def get_baseline_rows(
     }
 
 
-def current_positions_by_asset(
-    snapshot,
-):
+# ============================================================
+# POSITION CONVERSION
+# ============================================================
+
+def to_position_state(position):
+
+    if position is None:
+        return None
+
+    return PositionState(
+        side=position.side,
+        size=position.size,
+        entry_price=position.entry_price,
+    )
+
+
+def snapshot_row_to_state(row):
+
+    if row is None:
+        return None
+
+    return PositionState(
+        side=row.side,
+        size=row.size,
+        entry_price=row.entry_price,
+    )
+
+
+def current_positions_by_asset(snapshot):
+
     return {
         position.asset: position
         for position in snapshot.positions
     }
 
 
-def evidence_time(snapshot):
+# ============================================================
+# CHRONOLOGICAL PROTECTION
+# ============================================================
+
+def observation_is_stale(
+    monitor_state,
+    observed_at,
+    source_at,
+):
     """
-    Stable time used for event deduplication.
+    Reject observations that are not newer.
 
-    Prefer source time when Hyperliquid supplies it.
-    Otherwise use the observation timestamp.
+    Primary ordering:
+        observed_at
+
+    Additional ordering:
+        source timestamp when both observations
+        provide one.
+
+    A rejected observation must not update
+    the baseline or create events.
     """
 
-    source_at = source_datetime(snapshot)
+    if monitor_state is None:
+        return False
 
-    return (
-        source_at
-        or as_utc(snapshot.observed_at)
+    previous_observed = as_utc(
+        monitor_state.last_observed_at
     )
 
+    if previous_observed is not None:
+
+        if observed_at <= previous_observed:
+            return True
+
+    previous_source = as_utc(
+        monitor_state.last_source_event_at
+    )
+
+    if (
+        source_at is not None
+        and previous_source is not None
+        and source_at <= previous_source
+    ):
+        return True
+
+    return False
+
+
+# ============================================================
+# EVENT DEDUPLICATION
+# ============================================================
 
 def make_deduplication_key(
     trader_candidate_id,
@@ -172,10 +406,10 @@ def make_deduplication_key(
     event_time,
 ):
     """
-    Produce a stable event identity.
+    Deterministic event key.
 
-    Re-processing the same observation and transition
-    produces the same key.
+    Includes trader, asset, transition and
+    observation identity.
     """
 
     material = "|".join(
@@ -198,27 +432,28 @@ def make_deduplication_key(
     ).hexdigest()
 
 
+# ============================================================
+# BASELINE PERSISTENCE
+# ============================================================
+
 def replace_baseline(
     session,
     candidate,
     snapshot,
 ):
     """
-    Atomically replace the open-position baseline.
+    Replace the trader's current open-position baseline.
 
-    Only currently open positions have snapshot rows.
+    An empty position set produces zero snapshot rows.
 
-    A trader with zero open positions therefore has
-    zero TraderPositionSnapshot rows, while its separate
-    monitor state still records that the baseline has
-    been initialized.
+    The separate monitor state records whether the
+    baseline has already been initialized.
     """
 
     session.execute(
         delete(TraderPositionSnapshot)
         .where(
-            TraderPositionSnapshot
-            .trader_candidate_id
+            TraderPositionSnapshot.trader_candidate_id
             == candidate.id
         )
     )
@@ -227,42 +462,36 @@ def replace_baseline(
         snapshot
     )
 
+    observed_at = as_utc(
+        snapshot.observed_at
+    )
+
     for position in snapshot.positions:
 
         session.add(
             TraderPositionSnapshot(
                 trader_candidate_id=candidate.id,
-                wallet_address=(
-                    candidate.wallet_address
-                ),
+                wallet_address=candidate.wallet_address,
                 asset=position.asset,
                 side=position.side,
                 size=position.size,
                 entry_price=position.entry_price,
                 source=SOURCE,
                 source_event_at=source_at,
-                observed_at=as_utc(
-                    snapshot.observed_at
-                ),
+                observed_at=observed_at,
             )
         )
 
+
+# ============================================================
+# MONITOR STATE
+# ============================================================
 
 def initialize_monitor_state(
     session,
     candidate,
     snapshot,
 ):
-    """
-    Mark the trader as observed at least once.
-
-    This is required even when snapshot.positions is
-    empty.
-    """
-
-    source_at = source_datetime(
-        snapshot
-    )
 
     monitor_state = TraderPositionMonitorState(
         trader_candidate_id=candidate.id,
@@ -271,7 +500,9 @@ def initialize_monitor_state(
         last_observed_at=as_utc(
             snapshot.observed_at
         ),
-        last_source_event_at=source_at,
+        last_source_event_at=source_datetime(
+            snapshot
+        ),
     )
 
     session.add(
@@ -285,6 +516,7 @@ def update_monitor_state(
     monitor_state,
     snapshot,
 ):
+
     monitor_state.baseline_initialized = True
 
     monitor_state.last_observed_at = as_utc(
@@ -296,33 +528,51 @@ def update_monitor_state(
     )
 
 
+# ============================================================
+# MAIN PROCESSOR
+# ============================================================
+
 def process_account_snapshot(
     session,
     snapshot: AccountSnapshot,
 ):
     """
-    Process one normalized public account snapshot.
+    Process one public account snapshot.
 
-    FIRST OBSERVATION:
-
-        Persist baseline.
-        Mark baseline_initialized=True.
-        Emit ZERO lifecycle events.
-
-    SUBSEQUENT OBSERVATIONS:
-
-        Load persistent baseline.
-        Compare every affected asset.
-        Persist genuine lifecycle events.
-        Replace baseline in the same transaction.
-        Update monitoring state.
+    IMPORTANT:
 
     The caller owns the transaction.
+
+    Call this function inside:
+
+        with session_factory.begin() as session:
+            process_account_snapshot(session, snapshot)
+
+    Do not commit between processing the event
+    and updating the baseline.
     """
+
+    # ------------------------------------------------
+    # 1. VALIDATE BEFORE WRITING
+    # ------------------------------------------------
+
+    validated = validate_snapshot(
+        snapshot
+    )
+
+    wallet = validated["wallet"]
+
+    observed_at = validated["observed_at"]
+
+    source_at = validated["source_at"]
+
+    # ------------------------------------------------
+    # 2. FIND TRADER
+    # ------------------------------------------------
 
     candidate = get_candidate(
         session,
-        snapshot.wallet,
+        wallet,
     )
 
     if candidate is None:
@@ -330,18 +580,54 @@ def process_account_snapshot(
             "Trader wallet not found in candidate cache"
         )
 
+    # ------------------------------------------------
+    # 3. LOCK BEFORE READING BASELINE
+    # ------------------------------------------------
+
+    lock_trader(
+        session,
+        candidate.id,
+    )
+
+    # ------------------------------------------------
+    # 4. READ MONITOR STATE UNDER LOCK
+    # ------------------------------------------------
+
     monitor_state = get_monitor_state(
         session,
         candidate.id,
     )
 
+    # ------------------------------------------------
+    # 5. REJECT STALE OBSERVATIONS
+    # ------------------------------------------------
+
+    if observation_is_stale(
+        monitor_state,
+        observed_at,
+        source_at,
+    ):
+
+        return {
+            "initialized": False,
+            "events_created": 0,
+            "position_count": len(
+                snapshot.positions
+            ),
+            "observation_status": "REJECTED_STALE",
+        }
+
+    # ------------------------------------------------
+    # 6. CURRENT POSITIONS
+    # ------------------------------------------------
+
     current_rows = current_positions_by_asset(
         snapshot
     )
 
-    # ==================================================
-    # FIRST OBSERVATION
-    # ==================================================
+    # ------------------------------------------------
+    # 7. FIRST OBSERVATION
+    # ------------------------------------------------
 
     if (
         monitor_state is None
@@ -379,9 +665,9 @@ def process_account_snapshot(
             ),
         }
 
-    # ==================================================
-    # SUBSEQUENT OBSERVATION
-    # ==================================================
+    # ------------------------------------------------
+    # 8. LOAD PREVIOUS BASELINE
+    # ------------------------------------------------
 
     previous_rows = get_baseline_rows(
         session,
@@ -395,30 +681,23 @@ def process_account_snapshot(
 
     created = 0
 
-    source_at = source_datetime(
-        snapshot
+    event_time = (
+        source_at
+        or observed_at
     )
 
-    event_time = evidence_time(
-        snapshot
-    )
+    # ------------------------------------------------
+    # 9. DETECT POSITION CHANGES
+    # ------------------------------------------------
 
     for asset in assets:
 
-        previous_row = previous_rows.get(
-            asset
-        )
-
-        current_position = current_rows.get(
-            asset
-        )
-
         previous_state = snapshot_row_to_state(
-            previous_row
+            previous_rows.get(asset)
         )
 
         current_state = to_position_state(
-            current_position
+            current_rows.get(asset)
         )
 
         event = detect_position_event(
@@ -437,12 +716,9 @@ def process_account_snapshot(
         )
 
         existing = session.execute(
-            select(
-                TraderPositionEvent.id
-            )
+            select(TraderPositionEvent.id)
             .where(
-                TraderPositionEvent
-                .deduplication_key
+                TraderPositionEvent.deduplication_key
                 == deduplication_key
             )
         ).scalar_one_or_none()
@@ -450,44 +726,34 @@ def process_account_snapshot(
         if existing is not None:
             continue
 
+        # --------------------------------------------
+        # PERSIST EVENT
+        # --------------------------------------------
+
         session.add(
             TraderPositionEvent(
-                trader_candidate_id=(
-                    candidate.id
-                ),
-                wallet_address=(
-                    candidate.wallet_address
-                ),
+                trader_candidate_id=candidate.id,
+                wallet_address=candidate.wallet_address,
                 asset=asset,
                 event_type=event.event_type,
 
-                previous_side=(
-                    event.previous_side
-                ),
-                current_side=(
-                    event.current_side
-                ),
+                previous_side=event.previous_side,
+                current_side=event.current_side,
 
-                previous_size=(
-                    event.previous_size
-                ),
-                current_size=(
-                    event.current_size
-                ),
+                previous_size=event.previous_size,
+                current_size=event.current_size,
 
                 previous_entry_price=(
                     event.previous_entry_price
                 ),
+
                 current_entry_price=(
                     event.current_entry_price
                 ),
 
                 source=SOURCE,
                 source_event_at=source_at,
-
-                observed_at=as_utc(
-                    snapshot.observed_at
-                ),
+                observed_at=observed_at,
 
                 deduplication_key=(
                     deduplication_key
@@ -496,22 +762,14 @@ def process_account_snapshot(
                 raw_evidence={
                     "previous": (
                         {
-                            "side": (
-                                previous_state.side
-                            ),
+                            "side": previous_state.side,
                             "size": str(
                                 previous_state.size
                             ),
                             "entry_price": (
-                                str(
-                                    previous_state
-                                    .entry_price
-                                )
-                                if (
-                                    previous_state
-                                    .entry_price
-                                    is not None
-                                )
+                                str(previous_state.entry_price)
+                                if previous_state.entry_price
+                                is not None
                                 else None
                             ),
                         }
@@ -521,22 +779,14 @@ def process_account_snapshot(
 
                     "current": (
                         {
-                            "side": (
-                                current_state.side
-                            ),
+                            "side": current_state.side,
                             "size": str(
                                 current_state.size
                             ),
                             "entry_price": (
-                                str(
-                                    current_state
-                                    .entry_price
-                                )
-                                if (
-                                    current_state
-                                    .entry_price
-                                    is not None
-                                )
+                                str(current_state.entry_price)
+                                if current_state.entry_price
+                                is not None
                                 else None
                             ),
                         }
@@ -549,9 +799,9 @@ def process_account_snapshot(
 
         created += 1
 
-    # ==================================================
-    # BASELINE + MONITOR STATE UPDATE
-    # ==================================================
+    # ------------------------------------------------
+    # 10. UPDATE BASELINE IN SAME TRANSACTION
+    # ------------------------------------------------
 
     replace_baseline(
         session,
