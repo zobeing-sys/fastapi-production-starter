@@ -25,9 +25,6 @@ from app.models.asset_registry import (
 
 APPROVED_ASSETS = frozenset({"BTC", "ETH", "SOL"})
 
-INITIAL_RISK = "RISK_UNKNOWN"
-INITIAL_POLICY = "2D-v1"
-
 
 def normalize_asset_symbol(symbol: str) -> str:
     if not isinstance(symbol, str):
@@ -79,7 +76,7 @@ def get_initial_authorization(symbol: str) -> str:
 
 
 def get_initial_risk_state() -> str:
-    return INITIAL_RISK
+    return "RISK_UNKNOWN"
 
 
 def get_initial_coverage() -> dict[str, Any]:
@@ -98,7 +95,6 @@ def get_asset_by_market(
     session: Session,
     market_identifier: str,
 ) -> AssetRegistry | None:
-
     identifier = normalize_market_identifier(market_identifier)
 
     statement = select(AssetRegistry).where(
@@ -112,7 +108,6 @@ def get_assets_by_symbol(
     session: Session,
     asset_symbol: str,
 ) -> list[AssetRegistry]:
-
     symbol = normalize_asset_symbol(asset_symbol)
 
     statement = (
@@ -128,7 +123,6 @@ def validate_existing_asset(
     asset: AssetRegistry,
     expected_symbol: str,
 ) -> AssetRegistry:
-
     if asset.asset_symbol != expected_symbol:
         raise ValueError("Conflicting market identity")
 
@@ -141,7 +135,6 @@ def register_asset(
     asset_symbol: str,
     market_identifier: str,
 ) -> AssetRegistry:
-
     symbol = normalize_asset_symbol(asset_symbol)
     identifier = normalize_market_identifier(market_identifier)
 
@@ -150,20 +143,20 @@ def register_asset(
     if existing is not None:
         return validate_existing_asset(existing, symbol)
 
-    expected_authorization = get_initial_authorization(symbol)
+    expected_authorization = get_(symbol)
 
     asset = AssetRegistry(
         asset_symbol=symbol,
         market_identifier=identifier,
         market_status="UNKNOWN",
         risk_categories=[],
-        risk_policy_version=INITIAL_POLICY,
+        risk_policy_version="2D-v1",
     )
 
     if asset.authorization_state != expected_authorization:
         raise RuntimeError("Authorization initialization failed")
 
-    if asset.risk_state != INITIAL_RISK:
+    if asset.risk_state != "RISK_UNKNOWN":
         raise RuntimeError("Risk initialization failed")
 
     coverage = asset.risk_coverage
@@ -185,7 +178,7 @@ def register_asset(
     except IntegrityError:
         existing = get_asset_by_market(session, identifier)
 
-      
+        if existing is None:
             raise
 
         return validate_existing_asset(existing, symbol)
@@ -199,8 +192,8 @@ def register_observed_assets(
 ) -> listif not isinstance(observed_assets, list):
         raise ValueError("Expected a list of assets")
 
-    normalized = []
-    seen = {}
+    normalized: list[tuple[str, str]] = []
+    seen: dict[str, str] = {}
 
     for item in observed_assets:
         if not isinstance(item, dict):
@@ -219,7 +212,7 @@ def register_observed_assets(
         seen[identifier] = symbol
         normalized.append((symbol, identifier))
 
-    registered = []
+    registered: list[AssetRegistry] = []
 
     for symbol, identifier in normalized:
         asset = register_asset(
@@ -233,7 +226,6 @@ def register_observed_assets(
 
 
 def get_mainnet_eligibility(asset: AssetRegistry) -> str:
-
     authorization = asset.authorization_state
     risk = asset.risk_state
     coverage = asset.risk_coverage
@@ -264,7 +256,6 @@ def get_mainnet_eligibility(asset: AssetRegistry) -> str:
 def asset_registry_to_dict(
     asset: AssetRegistry,
 ) -> dict[str, Any]:
-
     def timestamp(value):
         return value.isoformat() if value is not None else None
 
@@ -299,7 +290,6 @@ def list_registered_assets(
     *,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise ValueError("Invalid limit")
 
