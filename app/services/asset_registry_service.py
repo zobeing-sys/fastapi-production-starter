@@ -108,6 +108,15 @@ def get_assets_by_symbol(
     symbol = normalize_asset_symbol(asset_symbol)
 
     query = (
+     ry)
+        .where(AssetRegistry.asset_symbol == symbol)
+        .order_by(AssetRegistry.market_identifier)
+    )
+
+    return list(session.execute(query).scalars().all())
+    symbol = normalize_asset_symbol(asset_symbol)
+
+    query = (
         select(AssetRegistry)
         .where(AssetRegistry.asset_symbol == symbol)
         .order_by(AssetRegistry.market_identifier)
