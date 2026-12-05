@@ -1,4 +1,10 @@
-"""FomoCopy 2D: passive asset registration, no trading execution."""
+"""
+FomoCopy V1 - Asset Registry Service
+Phase 2D/5
+
+Passive asset registration only.
+No trading, signing, or order execution.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ from app.models.asset_registry import (
     initial_authorization,
     initial_risk_coverage,
 )
+
 
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
@@ -126,6 +133,7 @@ def register_asset(
     market_identifier: str,
 ) -> AssetRegistry:
     symbol = normalize_asset_symbol(asset_symbol)
+
     identifier = normalize_market_identifier(
         market_identifier
     )
@@ -143,14 +151,14 @@ def register_asset(
         risk_policy_version="2D-v1",
     )
 
-    if asset!= get_initial_authorization(symbol):
-        raise RuntimeError("Authorization initialization failed")
+    if asset.authorization_state != get_initial_authorization(symbol):
+        raise RuntimeError("Authorization ")
 
     if asset.risk_state != get_initial_risk_state():
         raise RuntimeError("Risk initialization failed")
 
     if asset.risk_coverage != get_initial_coverage():
-        raise RuntimeError("Risk initialization failed")
+        raise RuntimeError("Risk coverage initialization failed")
 
     try:
         with session.begin_nested():
@@ -180,11 +188,11 @@ def register_observed_assets(
         if not isinstance(item, dict):
             raise ValueError("Invalid asset record")
 
-        if (
-            "asset_symbol" not in item
-            or "market_identifier" not in item
-        ):
-            raise ValueError("Missing asset identity field")
+        if "asset_symbol" not in item:
+            raise ValueError("Missing asset_symbol")
+
+        if "market_identifier" not in item:
+            raise ValueError("Missing market_identifier")
 
         symbol = normalize_asset_symbol(
             item["asset_symbol"]
@@ -212,23 +220,26 @@ def register_observed_assets(
 def get_mainnet_eligibility(
     asset: AssetRegistry,
 ) -> str:
-    if asset.authorization_state != "LIVE_AUTHORIZED":
-        if asset.authorization_state == "LIVE_ELIGIBLE":
+    authorization = asset.authorization_state
+    risk = asset.risk_state
+
+    if authorization != "LIVE_AUTHORIZED":
+        if authorization == "LIVE_ELIGIBLE":
             return "NOT_YET_AUTHORIZED"
 
         return "BLOCKED"
 
-    if asset.risk_state in (
+    if risk in (
         "RISK_CAUTION",
         "RISK_HIGH",
         "RISK_BLOCKED",
     ):
         return "BLOCKED_ASSET_RISK"
 
-    if asset.risk_state == "RISK_UNKNOWN":
+    if risk == "RISK_UNKNOWN":
         return "BLOCKED_UNKNOWN_RISK"
 
-    if asset.risk_state != "RISK_NORMAL":
+    if risk != "RISK_NORMAL":
         return "BLOCKED"
 
     coverage = asset.risk_coverage
