@@ -31,11 +31,10 @@ def normalize_asset_symbol(symbol: str) -> str:
         raise ValueError("Invalid asset symbol")
 
     symbol = symbol.strip().upper()
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
     if not symbol or len(symbol) > 100:
         raise ValueError("Invalid asset symbol")
-
-    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
     if any(char not in allowed for char in symbol):
         raise ValueError("Invalid asset symbol")
@@ -52,7 +51,7 @@ def normalize_market_identifier(identifier: str) -> str:
     if not identifier or len(identifier) > 255:
         raise ValueError("Invalid market identifier")
 
-    if any(ord(char) < 33 or ord(char) > 126 for char in identifier):
+    if any(ord(c) < 33 or ord(c) > 126 for c in identifier):
         raise ValueError("Invalid market identifier")
 
     return identifier
@@ -67,9 +66,7 @@ def get_initial_authorization(symbol: str) -> str:
         else "SHADOW_ONLY"
     )
 
-    actual = initial_authorization(symbol)
-
-    if actual != expected:
+    if initial_authorization(symbol) != expected:
         raise RuntimeError("Authorization policy mismatch")
 
     return expected
@@ -143,7 +140,7 @@ def register_asset(
     if existing is not None:
         return validate_existing_asset(existing, symbol)
 
-   expected_authorization = get_initial_authorization(symbol)
+    expected = get_initial_authorization(symbol)
 
     asset = AssetRegistry(
         asset_symbol=symbol,
@@ -153,7 +150,7 @@ def register_asset(
         risk_policy_version="2D-v1",
     )
 
-    if asset.authorization_state != expected_authorization:
+    if asset.authorization_state != expected:
         raise RuntimeError("Authorization initialization failed")
 
     if asset.risk_state != "RISK_UNKNOWN":
@@ -162,19 +159,16 @@ def register_asset(
     coverage = asset.risk_coverage
 
     if not isinstance(coverage, dict):
-        raise RuntimeError("Invalid risk coverage")
-
-    if coverage.get("status") != "RISK_COVERAGE_INCOMPLETE":
+        raise RuntimeError("Invalid risk verage.get("status") != "RISK_COVERAGE_INCOMPLETE":
         raise RuntimeError("Risk coverage initialization failed")
 
     if asset.authorization_state == "LIVE_AUTHORIZED":
-        raise RuntimeError("Automatic live authorization prohibited")
+        raise RuntimeError("Automatic authorization prohibited")
 
     try:
         with session.begin_nested():
             session.add(asset)
             session.flush()
-
     except IntegrityError:
         existing = get_asset_by_market(session, identifier)
 
@@ -189,8 +183,7 @@ def register_asset(
 def register_observed_assets(
     session: Session,
     observed_assets: list[dict[str, str]],
-) -> list[AssetRegistry]:
-    if not isinstance(observed_assets, list):
+) -> listif not isinstance(observed_assets, list):
         raise ValueError("Expected a list of assets")
 
     normalized: list[tuple[str, str]] = []
