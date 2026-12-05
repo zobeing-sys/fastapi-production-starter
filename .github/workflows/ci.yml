@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - fix/asset-registry-service
+
   pull_request:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -13,6 +17,7 @@ jobs:
   test:
     name: Ruff, migrations, and pytest
     runs-on: ubuntu-latest
+
     services:
       postgres:
         image: postgres:16
@@ -27,18 +32,23 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+
     env:
       APP_NAME: fastapi-production-starter
       ENVIRONMENT: test
       DEBUG: "false"
+
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
       DATABASE_SSL_MODE: prefer
+
       JWT_SECRET: test-secret-not-for-production-use-32
       JWT_ALGORITHM: HS256
       JWT_EXPIRE_MINUTES: "60"
+
       CORS_ORIGINS: ""
       PORT: "8000"
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -55,6 +65,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.lock.txt
           python -m pip install --no-deps -e .
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile app/services/asset_registry_service.py
+          python -m compileall -q app
+
+      - name: Import Asset Registry service
+        run: |
+          python -c "import app.services.asset_registry_service; print('ASSET_REGISTRY_IMPORT: PASS')"
 
       - name: Run Ruff
         run: python -m ruff check app tests alembic
