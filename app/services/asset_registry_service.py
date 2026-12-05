@@ -1,9 +1,4 @@
-"""
-FomoCopy 2D - Asset Registry Service.
-
-Passive asset registration.
-No trading or authorization actions.
-"""
+"""FomoCopy 2D: passive asset registration, no trading execution."""
 
 from __future__ import annotations
 
@@ -19,7 +14,6 @@ from app.models.asset_registry import (
     initial_risk_coverage,
 )
 
-
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
 
@@ -28,7 +22,6 @@ def normalize_asset_symbol(symbol: str) -> str:
         raise ValueError("Invalid asset symbol")
 
     value = symbol.strip().upper()
-
     allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
     if not value or len(value) > 100:
@@ -133,7 +126,6 @@ def register_asset(
     market_identifier: str,
 ) -> AssetRegistry:
     symbol = normalize_asset_symbol(asset_symbol)
-
     identifier = normalize_market_identifier(
         market_identifier
     )
@@ -151,17 +143,13 @@ def register_asset(
         risk_policy_version="2D-v1",
     )
 
-    expected = get_initial_authorization(symbol)
-
-    if asset.authorization_state != expected:
-        raise RuntimeError(
-            "Authorization initialization failed"
-        )
+    if asset!= get_initial_authorization(symbol):
+        raise RuntimeError("Authorization initialization failed")
 
     if asset.risk_state != get_initial_risk_state():
         raise RuntimeError("Risk initialization failed")
 
-        if asset.risk_coverage != get_initial_coverage():
+    if asset.risk_coverage != get_initial_coverage():
         raise RuntimeError("Risk initialization failed")
 
     try:
@@ -192,6 +180,12 @@ def register_observed_assets(
         if not isinstance(item, dict):
             raise ValueError("Invalid asset record")
 
+        if (
+            "asset_symbol" not in item
+            or "market_identifier" not in item
+        ):
+            raise ValueError("Missing asset identity field")
+
         symbol = normalize_asset_symbol(
             item["asset_symbol"]
         )
@@ -200,9 +194,8 @@ def register_observed_assets(
             item["market_identifier"]
         )
 
-        if identifier in seen:
-            if seen[identifier] != symbol:
-                raise ValueError("Conflicting market identity")
+        if identifier in seen and seen[identifier] != symbol:
+            raise ValueError("Conflicting market identity")
 
         seen[identifier] = symbol
 
@@ -219,26 +212,23 @@ def register_observed_assets(
 def get_mainnet_eligibility(
     asset: AssetRegistry,
 ) -> str:
-    authorization = asset.authorization_state
-    risk = asset.risk_state
-
-    if authorization != "LIVE_AUTHORIZED":
-        if authorization == "LIVE_ELIGIBLE":
+    if asset.authorization_state != "LIVE_AUTHORIZED":
+        if asset.authorization_state == "LIVE_ELIGIBLE":
             return "NOT_YET_AUTHORIZED"
 
         return "BLOCKED"
 
-    if risk in (
+    if asset.risk_state in (
         "RISK_CAUTION",
         "RISK_HIGH",
         "RISK_BLOCKED",
     ):
         return "BLOCKED_ASSET_RISK"
 
-    if risk == "RISK_UNKNOWN":
+    if asset.risk_state == "RISK_UNKNOWN":
         return "BLOCKED_UNKNOWN_RISK"
 
-    if risk != "RISK_NORMAL":
+    if asset.risk_state != "RISK_NORMAL":
         return "BLOCKED"
 
     coverage = asset.risk_coverage
@@ -262,14 +252,24 @@ def asset_registry_to_dict(
 
         return value.isoformat()
 
+    coverage = asset.risk_coverage
+
+    if not isinstance(coverage, dict):
+        raise ValueError("Invalid stored risk coverage")
+
+    categories = asset.risk_categories
+
+    if not isinstance(categories, list):
+        raise ValueError("Invalid stored risk categories")
+
     return {
         "asset_symbol": asset.asset_symbol,
         "market_identifier": asset.market_identifier,
         "market_status": asset.market_status,
         "authorization_state": asset.authorization_state,
         "risk_state": asset.risk_state,
-        "risk_coverage": asset.risk_coverage or {},
-        "risk_categories": asset.risk_categories or [],
+        "risk_coverage": coverage,
+        "risk_categories": categories,
         "first_seen_at": iso(asset.first_seen_at),
         "last_market_update_at": iso(
             asset.last_market_update_at
@@ -277,7 +277,9 @@ def asset_registry_to_dict(
         "last_risk_evaluated_at": iso(
             asset.last_risk_evaluated_at
         ),
-        "risk_recheck_at": iso(asset.risk_recheck_at),
+        "risk_recheck_at": iso(
+            asset.risk_recheck_at
+        ),
         "authorization_changed_at": iso(
             asset.authorization_changed_at
         ),
