@@ -143,7 +143,7 @@ def register_asset(
     if existing is not None:
         return validate_existing_asset(existing, symbol)
 
-    expected_authorization = get_(symbol)
+   expected_authorization = get_initial_authorization(symbol)
 
     asset = AssetRegistry(
         asset_symbol=symbol,
@@ -189,7 +189,8 @@ def register_asset(
 def register_observed_assets(
     session: Session,
     observed_assets: list[dict[str, str]],
-) -> listif not isinstance(observed_assets, list):
+) -> list[AssetRegistry]:
+    if not isinstance(observed_assets, list):
         raise ValueError("Expected a list of assets")
 
     normalized: list[tuple[str, str]] = []
