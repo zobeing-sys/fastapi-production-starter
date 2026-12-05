@@ -161,7 +161,8 @@ def register_asset(
     if asset.risk_state != get_initial_risk_state():
         raise RuntimeError("Risk initialization failed")
 
-    if asset.risk_coverage != get_initialraise RuntimeError("Risk initialization failed")
+        if asset.risk_coverage != get_initial_coverage():
+        raise RuntimeError("Risk initialization failed")
 
     try:
         with session.begin_nested():
