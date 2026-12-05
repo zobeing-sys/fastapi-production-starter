@@ -2,15 +2,8 @@
 FomoCopy V1 - Asset Registry Service
 Phase 2D/5
 
-Responsibilities:
-- Register observed assets.
-- Apply conservative initial authorization.
-- Initialize unknown risk.
-- Preserve existing authorization and risk.
-- Prevent duplicate market registration.
-- Provide read-only asset information.
+Asset registration and conservative authorization.
 
-NO NETWORK.
 NO TRADING.
 NO SIGNING.
 NO ORDER EXECUTION.
@@ -42,15 +35,8 @@ INITIAL_APPROVED_SYMBOLS = frozenset({
     "SOL",
 })
 
-ALLOWED_INITIAL_AUTHORIZATIONS = frozenset({
-    "LIVE_ELIGIBLE",
-    "SHADOW_ONLY",
-})
-
 
 def normalize_asset_symbol(symbol: str) -> str:
-    """Normalize and validate an asset symbol."""
-
     if not isinstance(symbol, str):
         raise ValueError("Asset symbol must be a string")
 
@@ -60,7 +46,7 @@ def normalize_asset_symbol(symbol: str) -> str:
         raise ValueError("Asset symbol cannot be empty")
 
     if len(normalized) > 100:
-        raise ValueError("Asset symbol exceeds maximum length")
+        raise ValueError("Asset symbol too long")
 
     for character in normalized:
         if not character.isascii():
@@ -78,47 +64,29 @@ def normalize_asset_symbol(symbol: str) -> str:
 def normalize_market_identifier(
     market_identifier: str,
 ) -> str:
-    """Validate a market identifier without changing its case."""
-
     if not isinstance(market_identifier, str):
-        raise ValueError(
-            "Market identifier must be a string"
-        )
+        raise ValueError("Invalid market identifier")
 
-    normalized = market_identifier.strip()
+    identifier = market_identifier.strip()
 
-    if not normalized:
-        raise ValueError(
-            "Market identifier cannot be empty"
-        )
+    if not identifier:
+        raise ValueError("Empty market identifier")
 
-    if len(normalized) > 255:
-        raise ValueError(
-            "Market identifier exceeds maximum length"
-        )
+    if len(identifier) > 255:
+        raise ValueError("Market identifier too long")
 
-    for character in normalized:
+    for character in identifier:
         code = ord(character)
 
         if code < 33 or code > 126:
-            raise ValueError(
-                "Invalid market identifier"
-            )
+            raise ValueError("Invalid market identifier")
 
-    return normalized
+    return identifier
 
 
 def get_initial_authorization(
     asset_symbol: str,
 ) -> str:
-    """
-    BTC, ETH and SOL start LIVE_ELIGIBLE.
-
-    All other assets start SHADOW_ONLY.
-
-    Neither state activates trading.
-    """
-
     symbol = normalize_asset_symbol(asset_symbol)
 
     authorization = initial_authorization(symbol)
@@ -134,37 +102,21 @@ def get_initial_authorization(
             "Initial authorization mismatch"
         )
 
-    if authorization not in ALLOWED_INITIAL_AUTHORIZATIONS:
-        raise RuntimeError(
-            "Unsafe initial authorization"
-        )
-
     return authorization
 
 
 def get_initial_risk_state() -> str:
-    """All newly registered assets start RISK_UNKNOWN."""
-
     return INITIAL_RISK_STATE
 
 
 def get_initial_coverage() -> dict[str, Any]:
-    """Risk coverage is incomplete at registration."""
-
     coverage = initial_risk_coverage()
 
     if not isinstance(coverage, dict):
-        raise RuntimeError(
-            "Invalid initial risk coverage"
-        )
+        raise RuntimeError("Invalid risk coverage")
 
-    if (
-        coverage.get("status")
-        != "RISK_COVERAGE_INCOMPLETE"
-    ):
-        raise RuntimeError(
-            "Unsafe initial risk coverage"
-        )
+    if coverage.get("status") != "RISK_COVERAGE_INCOMPLETE":
+        raise RuntimeError("Unsafe initial coverage")
 
     return coverage
 
@@ -173,18 +125,12 @@ def get_asset_by_market(
     session: Session,
     market_identifier: str,
 ) -> AssetRegistry | None:
-    """Retrieve an asset by its exact market identifier."""
-
     identifier = normalize_market_identifier(
         market_identifier
     )
 
-    statement = (
-        select(AssetRegistry)
-        .where(
-            AssetRegistry.market_identifier
-            == identifier
-        )
+    statement = select(AssetRegistry).where(
+        AssetRegistry.market_identifier == identifier
     )
 
     return session.execute(
@@ -196,18 +142,12 @@ def get_assets_by_symbol(
     session: Session,
     asset_symbol: str,
 ) -> list[AssetRegistry]:
-    """Retrieve registered markets sharing a symbol."""
-
     symbol = normalize_asset_symbol(asset_symbol)
 
     statement = (
         select(AssetRegistry)
-        .where(
-            AssetRegistry.asset_symbol == symbol
-        )
-        .order_by(
-            AssetRegistry.market_identifier
-        )
+        .where(AssetRegistry.asset_symbol == symbol)
+        .order_by(AssetRegistry.market_identifier)
     )
 
     return list(
@@ -219,16 +159,9 @@ def validate_existing_asset(
     asset: AssetRegistry,
     expected_symbol: str,
 ) -> AssetRegistry:
-    """
-    Prevent silent market identity changes.
-
-    Existing authorization and risk must not be reset.
-    """
-
     if asset.asset_symbol != expected_symbol:
         raise ValueError(
-            "Market identifier belongs "
-            "to a different asset symbol"
+            "Market identifier belongs to another asset"
         )
 
     return asset
@@ -241,21 +174,17 @@ def register_asset(
     market_identifier: str,
 ) -> AssetRegistry:
     """
-    Register an observed asset.
+    Register an asset without authorizing trading.
 
-    BTC / ETH / SOL -> LIVE_ELIGIBLE
-    Other assets -> SHADOW_ONLY
+    BTC, ETH, SOL -> LIVE_ELIGIBLE
+    Others -> SHADOW_ONLY
 
-    Initial risk -> RISK_UNKNOWN
-    Initial coverage -> RISK_COVERAGE_INCOMPLETE
+    All assets -> RISK_UNKNOWN
 
-    Caller owns the transaction.
-    No commit is performed here.
+    The caller owns the transaction.
     """
 
-    symbol = normalize_asset_symbol(
-        asset_symbol
-    )
+    symbol = normalize_asset_symbol(asset_symbol)
 
     identifier = normalize_market_identifier(
         market_identifier
@@ -284,8 +213,7 @@ def register_asset(
         risk_policy_version=INITIAL_POLICY_VERSION,
     )
 
-    if asset.authorization_state != expected_authorization:
-        raise RuntimeError(
+    if asset.authorization_state != expected_  raise RuntimeError(
             "Authorization initialization failed"
         )
 
@@ -298,13 +226,10 @@ def register_asset(
 
     if not isinstance(coverage, dict):
         raise RuntimeError(
-            "Invalid asset risk coverage"
+            "Invalid risk coverage"
         )
 
-    if (
-        coverage.get("status")
-        != "RISK_COVERAGE_INCOMPLETE"
-    ):
+    if coverage.get("status") != "RISK_COVERAGE_INCOMPLETE":
         raise RuntimeError(
             "Risk coverage initialization failed"
         )
@@ -314,18 +239,12 @@ def register_asset(
             "Registration cannot authorize trading"
         )
 
-    # PostgreSQL UNIQUE constraint is authoritative.
-    # A savepoint contains a concurrent insertion conflict.
-
     try:
         with session.begin_nested():
             session.add(asset)
             session.flush()
 
     except IntegrityError:
-        # Re-read after the failed savepoint.
-       rket identity is acceptable.
-
         existing = get_asset_by_market(
             session,
             identifier,
@@ -346,11 +265,12 @@ def register_observed_assets(
     session: Session,
     observed_assets: list[dict[str, str]],
 ) -> list"""
-    Register markets observed from read-only sources.
+    Register observed markets.
 
-    Following a trader never changes authorization.
+    Duplicate identities are ignored.
+    Conflicting identities are rejected.
 
-    Validate all input before writing.
+    Following a trader never authorizes assets.
     """
 
     if not isinstance(observed_assets, list):
@@ -362,7 +282,6 @@ def register_observed_assets(
     seen_markets: dict[str, str] = {}
 
     for item in observed_assets:
-
         if not isinstance(item, dict):
             raise ValueError(
                 "Invalid observed asset record"
@@ -376,22 +295,17 @@ def register_observed_assets(
             item["market_identifier"]
         )
 
-        previous_symbol = seen_markets.get(
-            identifier
-        )
+        previous_symbol = seen_markets.get(identifier)
 
         if previous_symbol is not None:
-
             if previous_symbol != symbol:
                 raise ValueError(
-                    "Conflicting asset identities "
-                    "in the same observation"
+                    "Conflicting asset identities"
                 )
 
             continue
 
         seen_markets[identifier] = symbol
-
         normalized_records.append(
             (symbol, identifier)
         )
@@ -399,7 +313,6 @@ def register_observed_assets(
     registered: list[AssetRegistry] = []
 
     for symbol, identifier in normalized_records:
-
         asset = register_asset(
             session,
             asset_symbol=symbol,
@@ -415,9 +328,9 @@ def get_mainnet_eligibility(
     asset: AssetRegistry,
 ) -> str:
     """
-    Conservative informational status only.
+    Informational status only.
 
-    Never authorizes financial execution.
+    Never enables trading.
     """
 
     authorization = asset.authorization_state
@@ -425,7 +338,6 @@ def get_mainnet_eligibility(
     coverage = asset.risk_coverage
 
     if authorization != "LIVE_AUTHORIZED":
-
         if authorization == "LIVE_ELIGIBLE":
             return "NOT_YET_AUTHORIZED"
 
@@ -447,10 +359,7 @@ def get_mainnet_eligibility(
     if not isinstance(coverage, dict):
         return "BLOCKED_INCOMPLETE_COVERAGE"
 
-    if (
-        coverage.get("status")
-        != "RISK_COVERAGE_COMPLETE"
-    ):
+    if coverage.get("status") != "RISK_COVERAGE_COMPLETE":
         return "BLOCKED_INCOMPLETE_COVERAGE"
 
     return "FOUNDATION_ONLY_TRADING_DISABLED"
@@ -459,7 +368,8 @@ def get_mainnet_eligibility(
 def asset_registry_to_dict(
     asset: AssetRegistry,
 ) -> dict[str, Any]:
-    """Serialize an asset without fabricating risk evidence."""
+    def timestamp(value):
+        return value.isoformat() if value is not None else None
 
     return {
         "asset_symbol": asset.asset_symbol,
@@ -469,38 +379,24 @@ def asset_registry_to_dict(
         "risk_state": asset.risk_state,
         "risk_coverage": asset.risk_coverage or {},
         "risk_categories": asset.risk_categories or [],
-        "first_seen_at": (
-            asset.first_seen_at.isoformat()
-            if asset.first_seen_at
-            else None
+        "first_seen_at": timestamp(asset.first_seen_at),
+        "last_market_update_at": timestamp(
+            asset.last_market_update_at
         ),
-        "last_market_update_at": (
-            asset.last_market_update_at.isoformat()
-            if asset.last_market_update_at
-            else None
+        "last_risk_evaluated_at": timestamp(
+            asset.last_risk_evaluated_at
         ),
-        "last_risk_evaluated_at": (
-            asset.last_risk_evaluated_at.isoformat()
-            if asset.last_risk_evaluated_at
-            else None
+        "risk_recheck_at": timestamp(
+            asset.risk_recheck_at
         ),
-        "risk_recheck_at": (
-            asset.risk_recheck_at.isoformat()
-            if asset.risk_recheck_at
-            else None
-        ),
-        "authorization_changed_at": (
-            asset.authorization_changed_at.isoformat()
-            if asset.authorization_changed_at
-            else None
+        "authorization_changed_at": timestamp(
+            asset.authorization_changed_at
         ),
         "authorization_changed_by": (
             asset.authorization_changed_by
         ),
         "risk_policy_version": asset.risk_policy_version,
-        "mainnet_eligibility": (
-            get_mainnet_eligibility(asset)
-        ),
+        "mainnet_eligibility": get_mainnet_eligibility(asset),
         "trading_enabled": False,
     }
 
@@ -510,17 +406,11 @@ def list_registered_assets(
     *,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """Return registered assets without modifying them."""
-
     if isinstance(limit, bool) or not isinstance(limit, int):
-        raise ValueError(
-            "Invalid asset list limit"
-        )
+        raise ValueError("Invalid limit")
 
     if limit < 1 or limit > 500:
-        raise ValueError(
-            "Asset list limit must be 1..500"
-        )
+        raise ValueError("Limit must be between 1 and 500")
 
     statement = (
         select(AssetRegistry)
