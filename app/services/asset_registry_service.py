@@ -197,7 +197,8 @@ def register_asset(
 def register_observed_assets(
     session: Session,
     observed_assets: list[dict[str, str]],
-) -> list[AssetRegistryist):
+) -> list[AssetRegistry]:
+    if not isinstance(observed_assets, list):
         raise ValueError("Expected list")
 
     seen: dict[str, str] = {}
