@@ -138,7 +138,7 @@ def event_fingerprint(
         source,
         reference,
         observed_at.astimezone(
-            timezone.utc
+           UTC
         ).isoformat(),
     ]
 
