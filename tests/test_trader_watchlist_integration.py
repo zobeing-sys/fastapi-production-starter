@@ -93,18 +93,51 @@ def create_test_traders(session, count):
 
 
 @pytest.mark.integration
-def test_watchlist_request_persists(
-    watchlist_session,
-    watchlist_owner,
+def test_watchlist_survives_new_database_session(
+    migrated_postgres,
 ):
-    session = watchlist_session
-    wallet = create_test_trader(session)
+    engine = create_engine_from_settings(migrated_postgres)
+    factory = create_session_factory(engine)
+    owner = f"durability-test-{uuid4().hex}"
+    wallet = None
 
-    result = request_monitoring(
-        session,
-        owner_id=watchlist_owner,
-        wallet=wallet,
-    )
+    try:
+        with factory.begin() as session:
+            wallet = create_test_trader(session)
+            result = request_monitoring(
+                session,
+                owner_id=owner,
+                wallet=wallet,
+            )
+            assert result["entry"]["status"] == "REQUESTED"
+
+        with factory() as session:
+            entries = get_owner_entries(session, owner)
+            assert len(entries) == 1
+            assert entries[0].status == "REQUESTED"
+            assert entries[0].slot_number == 1
+            assert entries[0].wallet_address == wallet
+
+    finally:
+        with factory.begin() as session:
+            session.execute(
+                text(
+                    "DELETE FROM trader_watchlist "
+                    "WHERE owner_id = :owner"
+                ),
+                {"owner": owner},
+            )
+
+            if wallet is not None:
+                session.execute(
+                    text(
+                        "DELETE FROM trader_candidates "
+                        "WHERE wallet_address = :wallet"
+                    ),
+                    {"wallet": wallet},
+                )
+
+        engine.dispose()
 
     assert result["changed"] is True
     assert result["entry"]["status"] == "REQUESTED"
