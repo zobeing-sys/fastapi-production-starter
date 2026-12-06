@@ -195,9 +195,7 @@ def test_warning_deduplication() -> None:
 def test_high_risk_is_not_downgraded() -> None:
     session = MagicMock()
 
-    session.execute.return_value.scalar_one_or_none.return_value = (
-        None
-    )
+    session.execute.return_value.scalar_one_or_none.return_value = None
 
     asset = SimpleNamespace(
         id="asset-1",
@@ -208,8 +206,9 @@ def test_high_risk_is_not_downgraded() -> None:
     )
 
     with patch(
-        "app.services.asset_risk_service.AssetRiskEvent"
-    ) as event_type:
+        "app.services.asset_risk_service.AssetRiskEvent.__init__",
+        return_value=None,
+    ) as constructor:
         record_risk_warning(
             session,
             asset=asset,
@@ -217,18 +216,11 @@ def test_high_risk_is_not_downgraded() -> None:
             severity="INFO",
             source="feed",
             evidence_summary="Observation",
-            observed_at=datetime(
-                2026, 12, 6, tzinfo=UTC
-            ),
+            observed_at=datetime(2026, 12, 6, tzinfo=UTC),
         )
 
     assert asset.risk_state == "RISK_HIGH"
-
-    assert (
-        event_type.call_args.kwargs["new_risk_state"]
-        == "RISK_HIGH"
-    )
-
+    assert constructor.call_args.kwargs["new_risk_state"] == "RISK_HIGH"
 
 def test_trading_not_automatically_authorized() -> None:
     asset = SimpleNamespace(
