@@ -71,10 +71,13 @@ jobs:
           python -c "import app.services.asset_registry_service"
 
       - name: Run Ruff
-       run: python -m ruff check app/services/asset_registry_service.py
+        run: |
+          python -m ruff check app/services/asset_registry_service.py
 
       - name: Apply migrations
-        run: python -m alembic upgrade head
+        run: |
+          python -m alembic upgrade head
 
       - name: Run tests
-        run: python -m pytest -v
+        run: |
+          python -m pytest -v
