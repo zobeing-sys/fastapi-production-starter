@@ -10,14 +10,15 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
 from app.models.asset_registry import (
     AssetRegistry,
     initial_authorization,
     initial_risk_coverage,
 )
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
 
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
