@@ -333,9 +333,6 @@ def test_asset_api_is_read_only(api_factory):
 
 
 def test_asset_api_route_registration():
-    application = FastAPI()
-    application.include_router(router)
-
     expected = {
         "/service/assets",
         "/service/assets/risk-events",
@@ -343,11 +340,10 @@ def test_asset_api_route_registration():
         "/service/assets/{asset_id}/risk-events",
     }
 
-    actual = set()
-
-    for route in application.routes:
-        path = getattr(route, "path", None)
-        if path is not None:
-            actual.add(path)
+    actual = {
+        route.path
+        for route in router.routes
+        if isinstance(getattr(route, "path", None), str)
+    }
 
     assert expected.issubset(actual)
