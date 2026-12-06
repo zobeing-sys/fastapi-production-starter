@@ -299,10 +299,10 @@ def request_monitoring(
                 "Monitoring request not allowed"
             )
 
-        if existing.slot_number is not None:
+               if existing.slot_number is not None:
             raise WatchlistStateConflict(
-                "Existing slot must        )
-
+                "Existing slot must be released first"
+            )
     used = {
         item.slot_number
         for item in entries
