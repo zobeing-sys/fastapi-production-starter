@@ -105,3 +105,4 @@ jobs:
       - name: Run Asset Risk PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_asset_risk_integration.py
+          python -m pytest -v tests/test_trader_watchlist_service.py
