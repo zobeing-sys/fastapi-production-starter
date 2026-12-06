@@ -1,4 +1,4 @@
-```python
+
 """FomoCopy Day-1 Watchlist Service. Monitoring only. No trading."""
 
 from __future__ import annotations
@@ -504,4 +504,4 @@ def record_monitoring_heartbeat(
         "entry": serialize_entry(entry),
         "trading": "disabled",
     }
-```
+
