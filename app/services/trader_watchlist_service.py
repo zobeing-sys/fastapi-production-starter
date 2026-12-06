@@ -398,7 +398,7 @@ def request_monitoring(
             "Maximum monitoring slots reached"
         )
 
-      now = utc_now()
+    now = utc_now()
 
     if existing is None:
         entry = TraderWatchlist(
