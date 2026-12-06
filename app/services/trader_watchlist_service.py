@@ -282,7 +282,7 @@ def request_monitoring(
         None,
     )
 
-    if existing is not None:
+       if existing is not None:
         if existing.status in RESERVED_STATES:
             return {
                 "changed": False,
@@ -299,10 +299,11 @@ def request_monitoring(
                 "Monitoring request not allowed"
             )
 
-               if existing.slot_number is not None:
+        if existing.slot_number is not None:
             raise WatchlistStateConflict(
                 "Existing slot must be released first"
             )
+
     used = {
         item.slot_number
         for item in entries
