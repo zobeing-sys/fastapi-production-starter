@@ -36,6 +36,7 @@ jobs:
       APP_NAME: fastapi-production-starter
       ENVIRONMENT: test
       DEBUG: "false"
+      BACKEND_SERVICE_TOKEN: "ci-test-token-not-for-production"
       DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
       TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
       DATABASE_SSL_MODE: prefer
