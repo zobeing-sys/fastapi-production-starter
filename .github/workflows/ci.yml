@@ -1,85 +1,290 @@
-name: CI
+"""FomoCopy 2D Asset Registry. No trading."""
 
-on:
-  push:
-    branches:
-      - main
-      - fix/asset-registry-service
+from __future__ import annotations
 
-  pull_request:
-    branches:
-      - main
+from typing import Any
 
-permissions:
-  contents: read
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-jobs:
-  test:
-    name: Ruff, migrations, and pytest
-    runs-on: ubuntu-latest
+from app.models.asset_registry import (
+    AssetRegistry,
+    initial_authorization,
+    initial_risk_coverage,
+)
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: app_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d app_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
 
-    env:
-      APP_NAME: fastapi-production-starter
-      ENVIRONMENT: test
-      DEBUG: "false"
+def normalize_asset_symbol(symbol: str) -> str:
+    if not isinstance(symbol, str):
+        raise ValueError("Invalid asset symbol")
 
-      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
-      TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/app_test
-      DATABASE_SSL_MODE: prefer
+    value = symbol.strip().upper()
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
 
-      JWT_SECRET: test-secret-not-for-production-use-32
-      JWT_ALGORITHM: HS256
-      JWT_EXPIRE_MINUTES: "60"
+    if not value or len(value) > 100:
+        raise ValueError("Invalid asset symbol")
 
-      CORS_ORIGINS: ""
-      PORT: "8000"
+    if any(c not in allowed for c in value):
+        raise ValueError("Invalid asset symbol")
 
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+    return value
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: requirements-dev.lock.txt
 
-      - name: Install locked development dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.lock.txt
-          python -m pip install --no-deps -e .
+def normalize_market_identifier(identifier: str) -> str:
+    if not isinstance(identifier, str):
+        raise ValueError("Invalid market identifier")
 
-      - name: Check Python syntax
-        run: |
-          python -m py_compile app/services/asset_registry_service.py
-          python -m compileall -q app
+    value = identifier.strip()
 
-      - name: Import Asset Registry service
-        run: |
-          python -c "import app.services.asset_registry_service; print('ASSET_REGISTRY_IMPORT: PASS')"
+    if not value or len(value) > 255:
+        raise ValueError("Invalid market identifier")
 
-      - name: Run Ruff
-        run: python -m ruff check app tests alembic
+    if any(not 33 <= ord(c) <= 126 for c in value):
+        raise ValueError("Invalid market identifier")
 
-      - name: Apply Alembic migrations
-        run: python -m alembic upgrade head
+    return value
 
-      - name: Run tests
-        run: python -m pytest -v
+
+def get_initial_authorization(symbol: str) -> str:
+    symbol = normalize_asset_symbol(symbol)
+
+    approved = {"BTC", "ETH", "SOL"}
+
+    expected = (
+        "LIVE_ELIGIBLE"
+        if symbol in approved
+        else "SHADOW_ONLY"
+    )
+
+    if initial_authorization(symbol) != expected:
+        raise RuntimeError("Authorization policy mismatch")
+
+    return expected
+
+
+def get_initial_risk_state() -> str:
+    return "RISK_UNKNOWN"
+
+
+def get_initial_coverage() -> dict[str, Any]:
+    coverage = initial_risk_coverage()
+
+    if not isinstance(coverage, dict):
+        raise RuntimeError("Invalid initial risk coverage")
+
+    if coverage.get("status") != "RISK_COVERAGE_INCOMPLETE":
+        raise RuntimeError("Invalid initial risk coverage")
+
+    return coverage
+
+
+def get_asset_by_market(
+    session: Session,
+    market_identifier: str,
+) -> AssetRegistry | None:
+    identifier = normalize_market_identifier(market_identifier)
+
+    query = select(AssetRegistry).where(
+        AssetRegistry.market_identifier == identifier
+    )
+
+    return session.execute(query).scalar_one_or_none()
+
+
+def get_assets_by_symbol(
+    session: Session,
+    asset_symbol: str,
+) -> listsymbol = normalize_asset_symbol(asset_symbol)
+
+    query = (
+        select(AssetRegistry)
+        .where(AssetRegistry.asset_symbol == symbol)
+        .order_by(AssetRegistry.market_identifier)
+    )
+
+    return list(session.execute(query).scalars().all())
+
+
+def register_asset(
+    session: Session,
+    *,
+    asset_symbol: str,
+    market_identifier: str,
+) -> AssetRegistry:
+    symbol = normalize_asset_symbol(asset_symbol)
+    identifier = normalize_market_identifier(market_identifier)
+
+    existing = get_asset_by_market(session, identifier)
+
+    if existing is not None:
+        if existing.asset_symbol != symbol:
+            raise ValueError("Conflicting market identity")
+        return existing
+
+    asset = AssetRegistry(
+        asset_symbol=symbol,
+        market_identifier=identifier,
+        market_status="UNKNOWN",
+        risk_categories=[],
+        risk_policy_version="2D-v1",
+    )
+
+    if asset.authorization_state != get_initial_authorization(symbol):
+        raise RuntimeError("Authorization initialization failed")
+
+    if asset.risk_state != "RISK_UNKNOWN":
+        raise RuntimeError("Risk initialization failed")
+
+    if asset.risk_coverage != get_initial_coverage():
+        raise RuntimeError("Risk initialization failed")
+
+    try:
+        with session.begin_nested():
+            session.add(asset)
+            session.flush()
+
+    except IntegrityError:
+        existing = get_asset_by_market(session, identifier)
+
+        if existing is None:
+            raise
+
+        if existing.asset_symbol != symbol:
+            raise ValueError("Conflicting market identity")
+
+        return existing
+
+    return asset
+
+
+def register_observed_assets(
+    session: Session,
+    observed_assets: list[dict[str, str]],
+) -> listif not isinstance(observed_assets, list):
+        raise ValueError("Expected list")
+
+    seen: dict[str, str] = {}
+
+    for item in observed_assets:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid asset record")
+
+        if "asset_symbol" not in item:
+            raise ValueError("Missing asset_symbol")
+
+        if "market_identifier" not in item:
+            raise ValueError("Missing market_identifier")
+
+        symbol = normalize_asset_symbol(item["asset_symbol"])
+        identifier = normalize_market_identifier(
+            item["market_identifier"]
+        )
+
+        if identifier in seen and seen[identifier] != symbol:
+            raise ValueError("Conflicting market identity")
+
+        seen[identifier] = symbol
+
+    return [
+        register_asset(
+            session,
+            asset_symbol=s,
+            market_identifier=m,
+        )
+        for m, s in seen.items()
+    ]
+
+
+def get_mainnet_eligibility(asset: AssetRegistry) -> str:
+    if asset.authorization_state != "LIVE_AUTHORIZED":
+        if asset.authorization_state == "LIVE_ELIGIBLE":
+            return "NOT_YET_AUTHORIZED"
+        return "BLOCKED"
+
+    if asset.risk_state in (
+        "RISK_CAUTION",
+        "RISK_HIGH",
+        "RISK_BLOCKED",
+    ):
+        return "BLOCKED_ASSET_RISK"
+
+    if asset.risk_state == "RISK_UNKNOWN":
+        return "BLOCKED_UNKNOWN_RISK"
+
+    if asset.risk_state != "RISK_NORMAL":
+        return "BLOCKED"
+
+    coverage = asset.risk_coverage
+
+    if not isinstance(coverage, dict):
+        return "BLOCKED_INCOMPLETE_COVERAGE"
+
+    if coverage.get("status") != "RISK_COVERAGE_COMPLETE":
+        return "BLOCKED_INCOMPLETE_COVERAGE"
+
+    return "FOUNDATION_ONLY_TRADING_DISABLED"
+
+
+def asset_registry_to_dict(
+    asset: AssetRegistry,
+) -> dict[str, Any]:
+    def iso(value: Any) -> str | None:
+        return value.isoformat() if value is not None else None
+
+    if not isinstance(asset.risk_coverage, dict):
+        raise ValueError("Invalid stored risk coverage")
+
+    if not isinstance(asset.risk_categories, list):
+        raise ValueError("Invalid stored risk categories")
+
+    return {
+        "asset_symbol": asset.asset_symbol,
+        "market_identifier": asset.market_identifier,
+        "market_status": asset.market_status,
+        "authorization_state": asset.authorization_state,
+        "risk_state": asset.risk_state,
+        "risk_coverage": asset.risk_coverage,
+        "risk_categories": asset.risk_categories,
+        "first_seen_at": iso(asset.first_seen_at),
+        "last_market_update_at": iso(
+            asset.last_market_update_at
+        ),
+        "last_risk_evaluated_at": iso(
+            asset.last_risk_evaluated_at
+        ),
+        "risk_recheck_at": iso(asset.risk_recheck_at),
+        "authorization_changed_at": iso(
+            asset.authorization_changed_at
+        ),
+        "authorization_changed_by": asset.authorization_changed_by,
+        "risk_policy_version": asset.risk_policy_version,
+        "mainnet_eligibility": get_mainnet_eligibility(asset),
+        "trading_enabled": False,
+    }
+
+
+def list_registered_assets(
+    session: Session,
+    *,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError("Invalid limit")
+
+    if not 1 <= limit <= 500:
+        raise ValueError("Invalid limit")
+
+    query = (
+        select(AssetRegistry)
+        .order_by(
+            AssetRegistry.asset_symbol,
+            AssetRegistry.market_identifier,
+        )
+        .limit(limit)
+    )
+
+    return [
+        asset_registry_to_dict(a)
+        for a in session.execute(query).scalars().all()
+    ]
