@@ -271,7 +271,7 @@ def request_monitoring(
                 "Existing slot must be released first"
             )
 
-    used = {
+       used = {
         entry.slot_number
         for entry in entries
         if entry.slot_number is not None
@@ -287,7 +287,7 @@ def request_monitoring(
     )
 
     if slot is None:
-        raise
+        raise WatchlistLimitReached(
             "Maximum monitoring slots reached"
         )
 
