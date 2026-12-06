@@ -1,3 +1,4 @@
+```python
 """FomoCopy Day-1 Watchlist Service. Monitoring only. No trading."""
 
 from __future__ import annotations
@@ -271,7 +272,7 @@ def request_monitoring(
                 "Existing slot must be released first"
             )
 
-       used = {
+    used = {
         entry.slot_number
         for entry in entries
         if entry.slot_number is not None
@@ -503,3 +504,4 @@ def record_monitoring_heartbeat(
         "entry": serialize_entry(entry),
         "trading": "disabled",
     }
+```
