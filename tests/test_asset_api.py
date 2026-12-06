@@ -346,6 +346,12 @@ def test_asset_api_route_registration():
     actual = {
         route.path
         for route in application.routes
+        if hasattr(route, "path")
+    }
+
+    assert expected.issubset(actual)
+        route.path
+        for route in application.routes
     }
 
     assert expected.issubset(actual)
