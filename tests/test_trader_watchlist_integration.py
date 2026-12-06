@@ -387,3 +387,138 @@ def test_monitoring_does_not_enable_trading(
     assert result["entry"]["trading_enabled"] is False
     assert result["entry"]["copy_trading_enabled"] is False
     assert result["trading"] == "disabled"
+
+
+@pytest.mark.integration
+def test_concurrent_requests_respect_ten_slot_limit(
+    migrated_postgres,
+):
+    """Two independent PostgreSQL transactions compete for one slot."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Barrier
+
+    engine = create_engine_from_settings(migrated_postgres)
+    factory = create_session_factory(engine)
+    owner = f"concurrency-test-{uuid4().hex}"
+    wallets = []
+
+    try:
+        # Seed exactly eleven unique traders and reserve nine slots before
+        # launching the competing requests.
+        setup_session = factory()
+        try:
+            wallets = create_test_traders(setup_session, 11)
+            assert len(set(wallets)) == 11
+
+            for wallet in wallets[:9]:
+                result = request_monitoring(
+                    setup_session,
+                    owner_id=owner,
+                    wallet=wallet,
+                )
+                assert result["changed"] is True
+            setup_session.commit()
+        finally:
+            setup_session.close()
+
+        barrier = Barrier(2, timeout=5)
+
+        def compete(wallet):
+            session = factory()
+            try:
+                # Bound PostgreSQL lock and statement waits so a regression
+                # cannot leave the integration test hanging indefinitely.
+                session.execute(text("SET lock_timeout = '5s'"))
+                session.execute(text("SET statement_timeout = '10s'"))
+                barrier.wait(timeout=5)
+
+                try:
+                    result = request_monitoring(
+                        session,
+                        owner_id=owner,
+                        wallet=wallet,
+                    )
+                    session.commit()
+                    return ("succeeded", result)
+                except WatchlistLimitReached:
+                    session.rollback()
+                    return ("limit_reached", None)
+            finally:
+                session.close()
+
+        executor = ThreadPoolExecutor(max_workers=2)
+        futures = [
+            executor.submit(compete, wallets[9]),
+            executor.submit(compete, wallets[10]),
+        ]
+        try:
+            done, pending = wait(futures, timeout=15)
+            assert not pending, "concurrent requests exceeded the 15s timeout"
+            outcomes = [future.result(timeout=1) for future in done]
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+
+        assert sorted(outcome[0] for outcome in outcomes) == [
+            "limit_reached",
+            "succeeded",
+        ]
+
+        verification_session = factory()
+        try:
+            status = list_watchlist(verification_session, owner)
+            entries = get_owner_entries(verification_session, owner)
+
+            assert status["reserved_slots"] == 10
+            assert status["remaining_slots"] == 0
+            assert len(entries) == 10
+
+            allocated_slots = [entry.slot_number for entry in entries]
+            assert len(set(allocated_slots)) == 10
+            assert set(allocated_slots) == set(range(1, 11))
+
+            allocated_wallets = {
+                entry.wallet_address for entry in entries
+            }
+            assert set(wallets[:9]).issubset(allocated_wallets)
+            assert len(allocated_wallets) == 10
+            assert allocated_wallets.issubset(set(wallets))
+        finally:
+            verification_session.close()
+
+    finally:
+        try:
+            with factory.begin() as cleanup_session:
+                cleanup_session.execute(
+                    text(
+                        "DELETE FROM trader_watchlist "
+                        "WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                )
+                if wallets:
+                    cleanup_session.execute(
+                        text(
+                            "DELETE FROM trader_candidates "
+                            "WHERE wallet_address = ANY(:wallets)"
+                        ),
+                        {"wallets": wallets},
+                    )
+
+            # Confirm the test-owned rows were removed from the isolated DB.
+            with factory() as verification_session:
+                remaining_watchlist = verification_session.scalar(
+                    select(func.count())
+                    .select_from(TraderWatchlist)
+                    .where(TraderWatchlist.owner_id == owner)
+                )
+                remaining_candidates = verification_session.scalar(
+                    text(
+                        "SELECT count(*) FROM trader_candidates "
+                        "WHERE wallet_address = ANY(:wallets)"
+                    ),
+                    {"wallets": wallets},
+                ) if wallets else 0
+                assert remaining_watchlist == 0
+                assert remaining_candidates == 0
+        finally:
+            engine.dispose()
