@@ -416,7 +416,7 @@ def request_monitoring(
 
         entry.status = "REQUESTED"
         entry.slot_number = available_slots[0]
-        entry     entry.activated_at = None
+       entry.activated_at = None
         entry.last_heartbeat_at = None
         entry.released_at = None
         entry.failure_reason = None
