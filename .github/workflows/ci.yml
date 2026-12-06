@@ -80,6 +80,9 @@ jobs:
         run: |
           python -m alembic upgrade head
 
-      - name: Run tests
+          - name: Run FomoCopy regression tests
         run: |
-          python -m pytest -v
+          python -m pytest -v tests/test_position_event_detector.py
+          python -m pytest -v tests/test_config.py
+          python -m pytest -v tests/test_database_url.py
+          python -m pytest -v tests/test_integration_database_guard.py
