@@ -1,3 +1,15 @@
+"""
+FomoCopy V1 - FastAPI Application.
+
+Trader discovery and follow management.
+Asset Registry and Asset Risk API.
+
+NO TRADING.
+NO SIGNING.
+NO ORDER EXECUTION.
+NO FUNDS MOVEMENT.
+"""
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -6,6 +18,7 @@ from app import __version__
 from app.api.routes.health import router as health_router
 from app.api.routes.service import router as service_router
 from app.api.routes.traders import router as traders_router
+from app.api.routes.assets import router as assets_router
 
 from app.core.config import Settings, get_settings
 
@@ -35,6 +48,7 @@ def create_app(
     )
 
     application.state.settings = current_settings
+
     application.state.engine = engine
 
     application.state.session_factory = (
@@ -46,13 +60,16 @@ def create_app(
         current_settings,
     )
 
-    # FomoCopy infrastructure endpoints.
+    # Infrastructure endpoints.
     application.include_router(health_router)
     application.include_router(service_router)
 
-    # Read-only cached trader discovery.
-    # This route never calls Nansen directly.
+    # Cached trader discovery and follow.
     application.include_router(traders_router)
+
+    # Asset Registry and Asset Risk.
+    # Authenticated, read-only endpoints.
+    application.include_router(assets_router)
 
     return application
 
