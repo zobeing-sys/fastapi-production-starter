@@ -7,6 +7,8 @@ on:
       - zobeing-sys-patch-1
       - fix/asset-registry-service
       - fix/day1-watchlist-monitoring
+      - feat/day1-position-worker
+
   pull_request:
     branches:
       - main
@@ -70,6 +72,7 @@ jobs:
           python -m py_compile app/services/asset_risk_service.py
           python -m py_compile app/models/trader_watchlist.py
           python -m py_compile app/services/trader_watchlist_service.py
+          python -m py_compile app/workers/position_monitor_worker.py
           python -m py_compile alembic/versions/0012_trader_watchlist.py
           python -m compileall -q app
 
@@ -108,7 +111,7 @@ jobs:
         run: |
           python -m pytest -v tests/test_asset_risk_integration.py
           python -m pytest -v tests/test_trader_watchlist_service.py
+
       - name: Run Watchlist PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_trader_watchlist_integration.py
-          python -m py_compile app/workers/position_monitor_worker.py
