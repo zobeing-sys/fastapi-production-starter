@@ -6,16 +6,6 @@ DAY-1 MONITORING CONTROL PLANE.
 FOLLOW != MONITORING
 MONITORING != TRADING
 
-Features:
-- Explicit monitoring requests
-- Maximum 10 reserved monitoring slots per owner
-- PostgreSQL transaction-level locking
-- Durable lifecycle states
-- No silent wallet eviction
-- Safe slot release
-- No automatic activation from Follow
-
-NO TRADING.
 NO SIGNING.
 NO ORDER EXECUTION.
 NO FUNDS MOVEMENT.
@@ -157,11 +147,10 @@ def lock_owner(
     owner_id: str,
 ) -> None:
     """
-    Serialize slot allocation for one owner.
+    Serialize watchlist changes for one owner.
 
-    PostgreSQL transaction-level advisory lock.
-
-    The caller must own the surrounding transaction.
+    Requires a PostgreSQL transaction.
+    Never commits internally.
     """
 
     session.execute(
@@ -182,7 +171,6 @@ def get_trader(
     session: Session,
     wallet: str,
 ) -> TraderCandidate:
-
     trader = session.execute(
         select(TraderCandidate).where(
             TraderCandidate.wallet_address == wallet
@@ -202,7 +190,6 @@ def get_entry(
     owner_id: str,
     trader_candidate_id: UUID,
 ) -> TraderWatchlist | None:
-
     return session.execute(
         select(TraderWatchlist)
         .where(
@@ -218,7 +205,9 @@ def get_entry(
 def get_owner_entries(
     session: Session,
     owner_id: str,
-) -> list[TraderWatchlist]:
+) -> list"""
+    Return all watchlist entries for one owner.
+    """
 
     return list(
         session.execute(
@@ -237,7 +226,6 @@ def get_owner_entries(
 def serialize_datetime(
     value: datetime | None,
 ) -> str | None:
-
     if value is None:
         return None
 
@@ -246,17 +234,16 @@ def serialize_datetime(
             tzinfo=timezone.utc
         )
 
-    return value.astimezone(
-        timezone.utc
-    ).isoformat().replace(
-        "+00:00", "Z"
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
 
 
 def serialize_entry(
     entry: TraderWatchlist,
 ) -> dict[str, Any]:
-
     return {
         "id": str(entry.id),
         "owner_id": entry.owner_id,
@@ -294,7 +281,6 @@ def list_watchlist(
     session: Session,
     owner_id: str,
 ) -> dict[str, Any]:
-
     owner = normalize_owner(owner_id)
 
     entries = get_owner_entries(
@@ -331,25 +317,20 @@ def request_monitoring(
     wallet: str,
 ) -> dict[str, Any]:
     """
-    Explicitly request monitoring.
+    Request monitoring explicitly.
 
-    Does not start a worker or subscription.
+    Does not start a subscription or worker.
 
-    The caller must use a transaction:
+    Caller must use:
 
         with session_factory.begin() as session:
             request_monitoring(...)
-
-    Never commits internally.
     """
 
     owner = normalize_owner(owner_id)
     normalized_wallet = normalize_wallet(wallet)
 
-    lock_owner(
-        session,
-        owner,
-    )
+    lock_owner(session, owner)
 
     trader = get_trader(
         session,
@@ -385,6 +366,15 @@ def request_monitoring(
         }:
             raise WatchlistInvalidTransition(
                 "Monitoring request not allowed"
+            )
+
+        if (
+            existing.status == "FAILED"
+            and existing.slot_number is not None
+        ):
+            raise WatchlistStateConflict(
+                "Failed entry requires explicit "
+                "release before a new request"
             )
 
     used_slots = {
@@ -424,6 +414,7 @@ def request_monitoring(
 
     else:
         entry = existing
+
         entry.status = "REQUESTED"
         entry.slot_number = available_slots[0]
         entry.requested_at = now
@@ -447,19 +438,19 @@ def transition_monitoring(
     *,
     owner_id: str,
     wallet: str,
-    new__reason: str | None = None,
+    new_status: str,
+    failure_reason: str | None = None,
 ) -> dict[str, Any]:
     """
-    Perform a controlled watchlist transition.
+    Apply an authorized lifecycle transition.
 
-    The caller must own the transaction.
+    The caller must be a trusted component.
 
-    ACTIVE is a lifecycle state, not trading
-    authorization.
+    ACTIVE must only be recorded after
+    actual subscription confirmation.
 
-    The caller is responsible for proving that
-    any corresponding monitoring subscription
-    has actually reached the requested state.
+    RELEASED must only be recorded after
+    actual monitoring termination.
     """
 
     owner = normalize_owner(owner_id)
@@ -470,21 +461,16 @@ def transition_monitoring(
             "Invalid watchlist state"
         )
 
-    if (
-        failure_reason is not None
-        and (
+    if failure_reason is not None:
+        if (
             not isinstance(failure_reason, str)
             or len(failure_reason) > 255
-        )
-    ):
-        raise WatchlistInvalidInput(
-            "Invalid failure reason"
-        )
+        ):
+            raise WatchlistInvalidInput(
+                "Invalid failure reason"
+            )
 
-    lock_owner(
-        session,
-        owner,
-    )
+    lock_owner(session, owner)
 
     trader = get_trader(
         session,
@@ -546,9 +532,6 @@ def transition_monitoring(
     elif new_status == "FAILED":
         entry.failure_reason = failure_reason
 
-        # Keep the slot reserved until an explicit
-        # release transition completes.
-
     elif new_status == "RELEASED":
         entry.slot_number = None
         entry.released_at = now
@@ -573,23 +556,15 @@ def release_monitoring(
     wallet: str,
 ) -> dict[str, Any]:
     """
-    Request a safe monitoring release.
+    Request monitoring termination.
 
-    Does not silently terminate a subscription.
-
-    Slot remains reserved during RELEASING.
-
-    The worker must confirm termination before
-    transitioning to RELEASED.
+    Slot stays reserved during RELEASING.
     """
 
     owner = normalize_owner(owner_id)
     normalized_wallet = normalize_wallet(wallet)
 
-    lock_owner(
-        session,
-        owner,
-    )
+    lock_owner(session, owner)
 
     trader = get_trader(
         session,
@@ -608,16 +583,10 @@ def release_monitoring(
         )
 
     if entry.status in {
-        "RELEASED",
         "AVAILABLE",
+        "RELEASED",
+        "RELEASING",
     }:
-        return {
-            "changed": False,
-            "entry": serialize_entry(entry),
-            "trading": "disabled",
-        }
-
-    if entry.status == "RELEASING":
         return {
             "changed": False,
             "entry": serialize_entry(entry),
@@ -646,12 +615,9 @@ def confirm_release(
     wallet: str,
 ) -> dict[str, Any]:
     """
-    Confirm that monitoring has stopped.
+    Confirm monitoring has actually stopped.
 
-    Must be called only after the worker has
-    actually terminated the subscription.
-
-    Releases the reserved slot.
+    Caller must be the trusted monitoring worker.
     """
 
     return transition_monitoring(
@@ -669,18 +635,13 @@ def record_monitoring_heartbeat(
     wallet: str,
 ) -> dict[str, Any]:
     """
-    Persist heartbeat for an ACTIVE monitoring entry.
-
-    Does not change monitoring authorization.
+    Persist heartbeat for an ACTIVE entry.
     """
 
     owner = normalize_owner(owner_id)
     normalized_wallet = normalize_wallet(wallet)
 
-    lock_owner(
-        session,
-        owner,
-    )
+    lock_owner(session, owner)
 
     trader = get_trader(
         session,
