@@ -223,7 +223,7 @@ def request_monitoring(
     if slot is None:
         raise WatchlistLimitReached("Maximum monitoring slots reached")
 
-    now = utc_now()
+       now = utc_now()
 
     if existing is None:
         entry = TraderWatchlist(
@@ -231,7 +231,7 @@ def request_monitoring(
             trader_candidate_id=trader.id,
             wallet_address=wallet,
             status="REQUESTED",
- slot,
+            slot_number=slot,
             requested_at=now,
             last_state_change_at=now,
         )
