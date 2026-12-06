@@ -11,7 +11,7 @@ NO FUNDS MOVEMENT.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from hashlib import sha256
 from json import dumps
 from typing import Any
@@ -22,7 +22,6 @@ from sqlalchemy.orm import Session
 
 from app.models.asset_registry import AssetRegistry
 from app.models.asset_risk_event import AssetRiskEvent
-
 
 BLOCKING = frozenset({
     "MARKET_SUSPENSION",
@@ -87,16 +86,12 @@ def evaluate_risk(
 
     if categories & BLOCKING:
         risk = "RISK_BLOCKED"
-
     elif "CRITICAL" in severities:
         risk = "RISK_BLOCKED"
-
     elif "HIGH" in severities:
         risk = "RISK_HIGH"
-
     elif "WARNING" in severities:
         risk = "RISK_CAUTION"
-
     else:
         risk = "RISK_UNKNOWN"
 
@@ -137,9 +132,7 @@ def event_fingerprint(
         category,
         source,
         reference,
-        observed_at.astimezone(
-           UTC
-        ).isoformat(),
+        observed_at.astimezone(UTC).isoformat(),
     ]
 
     encoded = dumps(
@@ -186,9 +179,7 @@ def record_risk_warning(
         )
 
     if asset.id is None:
-        raise ValueError(
-            "Persisted asset required"
-        )
+        raise ValueError("Persisted asset required")
 
     fingerprint = event_fingerprint(
         str(asset.id),
@@ -199,8 +190,7 @@ def record_risk_warning(
     )
 
     query = select(AssetRiskEvent).where(
-        AssetRiskEvent.event_fingerprint
-        == fingerprint
+        AssetRiskEvent.event_fingerprint == fingerprint
     )
 
     existing = session.execute(
@@ -211,7 +201,6 @@ def record_risk_warning(
         return existing
 
     current = asset.risk_state or "RISK_UNKNOWN"
-
     target = LEVELS[severity]
 
     if category in BLOCKING:
