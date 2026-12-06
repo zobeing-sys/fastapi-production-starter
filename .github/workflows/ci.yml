@@ -6,6 +6,7 @@ on:
       - main
       - zobeing-sys-patch-1
       - fix/asset-registry-service
+      - fix/day1-watchlist-monitoring
   pull_request:
     branches:
       - main
@@ -63,17 +64,21 @@ jobs:
           python -m pip install -r requirements-dev.lock.txt
           python -m pip install --no-deps -e .
 
-           - name: Check service imports
+      - name: Check Python syntax
         run: |
-          python -c "import app.services.asset_registry_service"
-          python -c "import app.services.asset_risk_service"
-          python -c "import app.models.trader_watchlist"
-          python -c "import app.services.trader_watchlist_service"
+          python -m py_compile app/services/asset_registry_service.py
+          python -m py_compile app/services/asset_risk_service.py
+          python -m py_compile app/models/trader_watchlist.py
+          python -m py_compile app/services/trader_watchlist_service.py
+          python -m py_compile alembic/versions/0012_trader_watchlist.py
+          python -m compileall -q app
 
       - name: Check service imports
         run: |
           python -c "import app.services.asset_registry_service"
           python -c "import app.services.asset_risk_service"
+          python -c "import app.models.trader_watchlist"
+          python -c "import app.services.trader_watchlist_service"
 
       - name: Run Ruff
         run: |
@@ -81,10 +86,12 @@ jobs:
           python -m ruff check app/services/asset_risk_service.py
           python -m ruff check app/models/trader_watchlist.py
           python -m ruff check app/services/trader_watchlist_service.py
-          
+
       - name: Apply migrations
         run: |
           python -m alembic upgrade head
+          python -m alembic current
+          python -m alembic heads
 
       - name: Run FomoCopy regression tests
         run: |
