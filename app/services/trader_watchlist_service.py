@@ -348,6 +348,7 @@ def request_monitoring(
             last_state_change_at=now,
         )
         session.add(entry)
+   
     else:
         entry = existing
         entry.status = "REQUESTED"
