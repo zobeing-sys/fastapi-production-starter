@@ -1,13 +1,4 @@
-"""
-FomoCopy V1 - Durable Trader Watchlist Service.
-
-FOLLOW != MONITORING
-MONITORING != TRADING
-
-NO SIGNING.
-NO ORDER EXECUTION.
-NO FUNDS MOVEMENT.
-"""
+"""FomoCopy Day-1 watchlist control plane. No trading or signing."""
 
 from __future__ import annotations
 
@@ -88,43 +79,35 @@ def utc_now() -> datetime:
 
 
 def normalize_owner(owner_id: str) -> str:
-    if not isinstance(owner_id, str):
+    if (
+        not isinstance(owner_id, str)
+        or not owner_id.strip()
+        or len(owner_id.strip()) > 128
+    ):
         raise WatchlistInvalidInput("Invalid owner ID")
 
-    owner = owner_id.strip()
-
-    if not owner or len(owner) > 128:
-        raise WatchlistInvalidInput("Invalid owner ID")
-
-    return owner
+    return owner_id.strip()
 
 
 def normalize_wallet(wallet: str) -> str:
     if not isinstance(wallet, str):
         raise WatchlistInvalidInput("Invalid wallet")
 
-    normalized = wallet.strip().lower()
+    wallet = wallet.strip().lower()
 
-    if len(normalized) != 42:
-        raise WatchlistInvalidInput("Invalid wallet")
-
-    if not normalized.startswith("0x"):
+    if len(wallet) != 42 or not wallet.startswith("0x"):
         raise WatchlistInvalidInput("Invalid wallet")
 
     try:
-        int(normalized[2:], 16)
+        int(wallet[2:], 16)
     except ValueError as exc:
         raise WatchlistInvalidInput("Invalid wallet") from exc
 
-    return normalized
+    return wallet
 
 
 def lock_owner(session: Session, owner_id: str) -> None:
-    """
-    Serialize owner watchlist changes using PostgreSQL.
-
-    Caller owns the transaction.
-    """
+    """Caller owns transaction; serialize slot allocation per owner."""
 
     session.execute(
         text(
@@ -142,6 +125,7 @@ def get_trader(
     session: Session,
     wallet: str,
 ) -> TraderCandidate:
+
     trader = session.execute(
         select(TraderCandidate).where(
             TraderCandidate.wallet_address == wallet
@@ -161,6 +145,7 @@ def get_entry(
     owner_id: str,
     trader_candidate_id: UUID,
 ) -> TraderWatchlist | None:
+
     return session.execute(
         select(TraderWatchlist).where(
             TraderWatchlist.owner_id == owner_id,
@@ -174,7 +159,8 @@ def get_owner_entries(
     session: Session,
     owner_id: str,
 ) -> list[TraderWatchlist]:
-    statement = (
+
+    result = session.execute(
         select(TraderWatchlist)
         .where(TraderWatchlist.owner_id == owner_id)
         .order_by(
@@ -183,28 +169,30 @@ def get_owner_entries(
         )
     )
 
-    result = session.execute(statement)
-
     return list(result.scalars().all())
 
 
 def serialize_datetime(
     value: datetime | None,
 ) -> str | None:
+
     if value is None:
         return None
 
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
 
-    return value.astimezone(UTC).isoformat().replace(
-        "+00:00", "Z"
+    return (
+        value.astimezone(UTC)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
 
 
 def serialize_entry(
     entry: TraderWatchlist,
 ) -> dict[str, Any]:
+
     return {
         "id": str(entry.id),
         "owner_id": entry.owner_id,
@@ -242,8 +230,11 @@ def list_watchlist(
     session: Session,
     owner_id: str,
 ) -> dict[str, Any]:
-    owner = normalize_owner(owner_id)
-    entries = get_owner_entries(session, owner)
+
+    entries = get_owner_entries(
+        session,
+        normalize_owner(owner_id),
+    )
 
     reserved = sum(
         entry.slot_number is not None
@@ -272,11 +263,7 @@ def request_monitoring(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """
-    Explicit monitoring request.
-
-    Does not start a worker or subscription.
-    """
+    """Explicit request only; does not start monitoring."""
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
@@ -314,28 +301,29 @@ def request_monitoring(
 
         if existing.slot_number is not None:
             raise WatchlistStateConflict(
-                "Existing slot must be released first"
-            )
+                "Existing slot must        )
 
-    used_slots = {
+    used = {
         item.slot_number
         for item in entries
         if item.slot_number is not None
     }
 
-    available = [
-        slot
-        for slot in range(1, MAX_ACTIVE_WALLETS + 1)
-        if slot not in used_slots
-    ]
+    slot = next(
+        (
+            n
+            for n in range(1, MAX_ACTIVE_WALLETS + 1)
+            if n not in used
+        ),
+        None,
+    )
 
-    if not available:
+    if slot is None:
         raise WatchlistLimitReached(
             "Maximum monitoring slots reached"
         )
 
     now = utc_now()
-    selected_slot = available[0]
 
     if existing is None:
         entry = TraderWatchlist(
@@ -343,16 +331,17 @@ def request_monitoring(
             trader_candidate_id=trader.id,
             wallet_address=wallet,
             status="REQUESTED",
-            slot_number=selected_slot,
+            slot_number=slot,
             requested_at=now,
             last_state_change_at=now,
         )
+
         session.add(entry)
-   
+
     else:
         entry = existing
         entry.status = "REQUESTED"
-        entry.slot_number = selected_slot
+        entry.slot_number = slot
         entry.requested_at = now
         entry.activated_at = None
         entry.last_heartbeat_at = None
@@ -364,7 +353,7 @@ def request_monitoring(
 
     return {
         "changed": True,
-        "(entry),
+        "entry": serialize_entry(entry),
         "trading": "disabled",
     }
 
@@ -377,12 +366,7 @@ def transition_monitoring(
     new_status: str,
     failure_reason: str | None = None,
 ) -> dict[str, Any]:
-    """
-    Controlled lifecycle transition.
-
-    Worker-controlled transitions must only be
-    called by trusted backend components.
-    """
+    """Trusted worker only for ACTIVE/RELEASED transitions."""
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
@@ -392,16 +376,13 @@ def transition_monitoring(
             "Invalid watchlist state"
         )
 
-    if failure_reason is not None:
-        if not isinstance(failure_reason, str):
-            raise WatchlistInvalidInput(
-                "Invalid failure reason"
-            )
-
-        if len(failure_reason) > 255:
-            raise WatchlistInvalidInput(
-                "Failure reason too long"
-            )
+    if failure_reason is not None and (
+        not isinstance(failure_reason, str)
+        or len(failure_reason) > 255
+    ):
+        raise WatchlistInvalidInput(
+            "Invalid failure reason"
+        )
 
     lock_owner(session, owner)
 
@@ -422,17 +403,22 @@ def transition_monitoring(
             "trading": "disabled",
         }
 
-    if new_status not in TRANSITIONS.get(previous, set()):
+    if new_status not in TRANSITIONS.get(
+        previous,
+        set(),
+    ):
         raise WatchlistInvalidTransition(
             f"Transition not allowed: "
             f"{previous} -> {new_status}"
         )
 
-    if new_status in RESERVED_STATES:
-        if entry.slot_number is None:
-            raise WatchlistStateConflict(
-                "Reserved slot required"
-            )
+    if (
+        new_status in RESERVED_STATES
+        and entry.slot_number is None
+    ):
+        raise WatchlistStateConflict(
+            "Reserved slot required"
+        )
 
     now = utc_now()
 
@@ -470,11 +456,7 @@ def release_monitoring(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """
-    Request termination.
-
-    Slot remains reserved until release confirmation.
-    """
+    """Request release; keep slot until worker confirms termination."""
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
@@ -521,11 +503,7 @@ def confirm_release(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """
-    Confirm actual monitoring termination.
-
-    Trusted worker use only.
-    """
+    """Trusted worker confirms monitoring has stopped."""
 
     return transition_monitoring(
         session,
@@ -541,9 +519,6 @@ def record_monitoring_heartbeat(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """
-    Persist heartbeat for an ACTIVE monitoring entry.
-    """
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
