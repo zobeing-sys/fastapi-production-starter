@@ -17,7 +17,6 @@ import logging
 import signal
 import socket
 import time
-
 from uuid import uuid4
 
 from sqlalchemy import select, text
@@ -28,13 +27,8 @@ from app.db.session import (
     create_session_factory,
 )
 from app.models.trader_watchlist import TraderWatchlist
-from app.services.hyperliquid_account_state import (
-    fetch_account_snapshot,
-)
-from app.services.position_snapshot_processor import (
-    process_account_snapshot,
-)
-
+from app.services.hyperliquid_account_state import fetch_account_snapshot
+from app.services.position_snapshot_processor import process_account_snapshot
 
 LOG = logging.getLogger("fomocopy.position_worker")
 
