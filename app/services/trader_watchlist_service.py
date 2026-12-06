@@ -28,13 +28,16 @@ from app.models.trader_watchlist import (
 )
 
 
-RESERVED_STATES = frozenset({
-    "REQUESTED",
-    "SUBSCRIBING",
-    "ACTIVE",
-    "DEGRADED",
-    "RELEASING",
-})
+RESERVED_STATES = frozenset(
+    {
+        "REQUESTED",
+        "SUBSCRIBING",
+        "ACTIVE",
+        "DEGRADED",
+        "RELEASING",
+    }
+)
+
 
 TRANSITIONS = {
     "AVAILABLE": {"REQUESTED"},
@@ -205,22 +208,23 @@ def get_entry(
 def get_owner_entries(
     session: Session,
     owner_id: str,
-) -> list"""
+) -> list[TraderWatchlist]:
+    """
     Return all watchlist entries for one owner.
     """
 
-    return list(
-        session.execute(
-            select(TraderWatchlist)
-            .where(
-                TraderWatchlist.owner_id == owner_id
-            )
-            .order_by(
-                TraderWatchlist.created_at,
-                TraderWatchlist.id,
-            )
-        ).scalars().all()
+    result = session.execute(
+        select(TraderWatchlist)
+        .where(
+            TraderWatchlist.owner_id == owner_id
+        )
+        .order_by(
+            TraderWatchlist.created_at,
+            TraderWatchlist.id,
+        )
     )
+
+    return list(result.scalars().all())
 
 
 def serialize_datetime(
@@ -321,10 +325,7 @@ def request_monitoring(
 
     Does not start a subscription or worker.
 
-    Caller must use:
-
-        with session_factory.begin() as session:
-            request_monitoring(...)
+    Caller must own the database transaction.
     """
 
     owner = normalize_owner(owner_id)
@@ -397,9 +398,7 @@ def request_monitoring(
             "Maximum monitoring slots reached"
         )
 
-    now = utc_now()
-
-    if existing is None:
+    now = utc_is None:
         entry = TraderWatchlist(
             owner_id=owner,
             trader_candidate_id=trader.id,
@@ -444,13 +443,11 @@ def transition_monitoring(
     """
     Apply an authorized lifecycle transition.
 
-    The caller must be a trusted component.
+    Only trusted monitoring components should
+    invoke worker-controlled transitions.
 
-    ACTIVE must only be recorded after
-    actual subscription confirmation.
-
-    RELEASED must only be recorded after
-    actual monitoring termination.
+    ACTIVE requires confirmed monitoring.
+    RELEASED requires confirmed termination.
     """
 
     owner = normalize_owner(owner_id)
@@ -558,7 +555,7 @@ def release_monitoring(
     """
     Request monitoring termination.
 
-    Slot stays reserved during RELEASING.
+    Slot remains reserved during RELEASING.
     """
 
     owner = normalize_owner(owner_id)
@@ -617,7 +614,7 @@ def confirm_release(
     """
     Confirm monitoring has actually stopped.
 
-    Caller must be the trusted monitoring worker.
+    Must be called by a trusted monitoring worker.
     """
 
     return transition_monitoring(
