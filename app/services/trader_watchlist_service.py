@@ -13,7 +13,7 @@ NO FUNDS MOVEMENT.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -100,7 +100,7 @@ class WatchlistStateConflict(WatchlistError):
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def normalize_owner(owner_id: str) -> str:
@@ -234,12 +234,10 @@ def serialize_datetime(
         return None
 
     if value.tzinfo is None:
-        value = value.replace(
-            tzinfo=timezone.utc
-        )
+        value = value.replace(tzinfo=UTC)
 
     return (
-        value.astimezone(timezone.utc)
+        value.astimezone(UTC)
         .isoformat()
         .replace("+00:00", "Z")
     )
@@ -410,13 +408,15 @@ def request_monitoring(
             requested_at=now,
             last_state_change_at=now,
         )
+
         session.add(entry)
+
     else:
         entry = existing
+
         entry.status = "REQUESTED"
         entry.slot_number = available_slots[0]
-        entry.requested_at = now
-        entry.activated_at = None
+        entry     entry.activated_at = None
         entry.last_heartbeat_at = None
         entry.released_at = None
         entry.failure_reason = None
