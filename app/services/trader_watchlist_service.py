@@ -398,7 +398,7 @@ def request_monitoring(
 
     now = utc_now()
 
-    if existing is None:
+        if existing is None:
         entry = TraderWatchlist(
             owner_id=owner,
             trader_candidate_id=trader.id,
@@ -408,15 +408,13 @@ def request_monitoring(
             requested_at=now,
             last_state_change_at=now,
         )
-
         session.add(entry)
-
     else:
         entry = existing
-
         entry.status = "REQUESTED"
         entry.slot_number = available_slots[0]
-       entry.activated_at = None
+        entry.requested_at = now
+        entry.activated_at = None
         entry.last_heartbeat_at = None
         entry.released_at = None
         entry.failure_reason = None
@@ -424,7 +422,7 @@ def request_monitoring(
 
     session.flush()
 
-    return {
+return {
         "changed": True,
         "entry": serialize_entry(entry),
         "trading": "disabled",
