@@ -343,15 +343,11 @@ def test_asset_api_route_registration():
         "/service/assets/{asset_id}/risk-events",
     }
 
-    actual = {
-        route.path
-        for route in application.routes
-        if hasattr(route, "path")
-    }
+    actual = set()
 
-    assert expected.issubset(actual)
-        route.path
-        for route in application.routes
-    }
+    for route in application.routes:
+        path = getattr(route, "path", None)
+        if path is not None:
+            actual.add(path)
 
     assert expected.issubset(actual)
