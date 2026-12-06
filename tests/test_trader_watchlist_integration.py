@@ -102,56 +102,60 @@ def test_watchlist_survives_new_database_session(
     wallet = None
 
     try:
-        with factory.begin() as session:
-            wallet = create_test_trader(session)
+        write_session = factory()
+        try:
+            wallet = create_test_trader(write_session)
             result = request_monitoring(
-                session,
+                write_session,
                 owner_id=owner,
                 wallet=wallet,
             )
+            assert result["changed"] is True
             assert result["entry"]["status"] == "REQUESTED"
+            assert result["entry"]["slot_number"] == 1
+            assert result["trading"] == "disabled"
 
-        with factory() as session:
-            entries = get_owner_entries(session, owner)
-            assert len(entries) == 1
-            assert entries[0].status == "REQUESTED"
-            assert entries[0].slot_number == 1
-            assert entries[0].wallet_address == wallet
+            write_session.commit()
+        finally:
+            write_session.close()
+
+        # Query through a new session after the writing session committed
+        # and closed, proving the record persisted in PostgreSQL.
+        verification_session = factory()
+        try:
+            stored = verification_session.execute(
+                select(TraderWatchlist).where(
+                    TraderWatchlist.owner_id == owner
+                )
+            ).scalar_one()
+
+            assert stored.status == "REQUESTED"
+            assert stored.slot_number == 1
+            assert stored.wallet_address == wallet
+        finally:
+            verification_session.close()
 
     finally:
-        with factory.begin() as session:
-            session.execute(
-                text(
-                    "DELETE FROM trader_watchlist "
-                    "WHERE owner_id = :owner"
-                ),
-                {"owner": owner},
-            )
-
-            if wallet is not None:
-                session.execute(
+        try:
+            with factory.begin() as cleanup_session:
+                cleanup_session.execute(
                     text(
-                        "DELETE FROM trader_candidates "
-                        "WHERE wallet_address = :wallet"
+                        "DELETE FROM trader_watchlist "
+                        "WHERE owner_id = :owner"
                     ),
-                    {"wallet": wallet},
+                    {"owner": owner},
                 )
 
-        engine.dispose()
-
-    assert result["changed"] is True
-    assert result["entry"]["status"] == "REQUESTED"
-    assert result["entry"]["slot_number"] == 1
-    assert result["trading"] == "disabled"
-
-    stored = session.execute(
-        select(TraderWatchlist).where(
-            TraderWatchlist.owner_id == watchlist_owner
-        )
-    ).scalar_one()
-
-    assert stored.status == "REQUESTED"
-    assert stored.slot_number == 1
+                if wallet is not None:
+                    cleanup_session.execute(
+                        text(
+                            "DELETE FROM trader_candidates "
+                            "WHERE wallet_address = :wallet"
+                        ),
+                        {"wallet": wallet},
+                    )
+        finally:
+            engine.dispose()
 
 
 @pytest.mark.integration
@@ -383,4 +387,3 @@ def test_monitoring_does_not_enable_trading(
     assert result["entry"]["trading_enabled"] is False
     assert result["entry"]["copy_trading_enabled"] is False
     assert result["trading"] == "disabled"
-   
