@@ -95,7 +95,8 @@ def get_asset_by_market(
 def get_assets_by_symbol(
     session: Session,
     asset_symbol: str,
-) -> listsymbol = normalize_asset_symbol(asset_symbol)
+) -> list[AssetRegistry]:
+    symbol = normalize_asset_symbol(asset_symbol)
 
     query = (
         select(AssetRegistry)
