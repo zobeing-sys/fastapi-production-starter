@@ -89,3 +89,4 @@ jobs:
           python -m pytest -v tests/test_config.py
           python -m pytest -v tests/test_database_url.py
           python -m pytest -v tests/test_integration_database_guard.py
+          python -m pytest -v tests/test_asset_risk_service.py
