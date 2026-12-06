@@ -1,7 +1,8 @@
 """
-FomoCopy V1 - Durable Trader Watchlist.
+FomoCopy V1 - Durable Trader Watchlist Migration.
 
-Explicit monitoring authorization and lifecycle.
+Revision ID: 0012_trader_watchlist
+Revises: 0011_asset_risk
 
 FOLLOW != MONITORING
 MONITORING != TRADING
@@ -11,69 +12,138 @@ NO ORDER EXECUTION.
 NO FUNDS MOVEMENT.
 """
 
-from __future__ import annotations
+from collections.abc import Sequence
 
-from datetime import datetime
-from uuid import UUID, uuid4
+import sqlalchemy as sa
 
-from sqlalchemy import (
-    CheckConstraint,
-    DateTime,
-    ForeignKey,
-    Index,
-    Integer,
-    String,
-    UniqueConstraint,
-    func,
-    text,
-)
-
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
-
-from sqlalchemy.orm import (
-    Mapped,
-    mapped_column,
-)
-
-from app.db.base import Base
+from alembic import op
+from sqlalchemy.dialects import postgresql
 
 
-WATCHLIST_STATES = frozenset(
-    {
-        "AVAILABLE",
-        "REQUESTED",
-        "SUBSCRIBING",
-        "ACTIVE",
-        "DEGRADED",
-        "RELEASING",
-        "RELEASED",
-        "FAILED",
-    }
-)
+revision: str = "0012_trader_watchlist"
 
-MAX_ACTIVE_WALLETS = 10
+down_revision: str | None = "0011_asset_risk"
+
+branch_labels: str | Sequence[str] | None = None
+
+depends_on: str | Sequence[str] | None = None
 
 
-class TraderWatchlist(Base):
+UUID = postgresql.UUID(as_uuid=True)
+
+TS = sa.DateTime(timezone=True)
+
+
+def upgrade() -> None:
     """
-    Durable watchlist authorization and lifecycle.
+    Create the durable trader watchlist.
 
-    FOLLOW does not activate monitoring.
-
-    Monitoring requires an explicit request.
-
-    Monitoring never authorizes trading.
+    Monitoring authorization remains separate
+    from trader following and trading.
     """
 
-    __tablename__ = "trader_watchlist"
+    op.create_table(
+        "trader_watchlist",
 
-    __table_args__ = (
-        UniqueConstraint(
+        sa.Column(
+            "id",
+            UUID,
+            primary_key=True,
+            nullable=False,
+        ),
+
+        sa.Column(
+            "owner_id",
+            sa.String(128),
+            nullable=False,
+        ),
+
+        sa.Column(
+            "trader_candidate_id",
+            UUID,
+            sa.ForeignKey(
+                "trader_candidates.id",
+                ondelete="CASCADE",
+            ),
+            nullable=False,
+        ),
+
+        sa.Column(
+            "wallet_address",
+            sa.String(42),
+            nullable=False,
+        ),
+
+        sa.Column(
+            "status",
+            sa.String(32),
+            nullable=False,
+            server_default="AVAILABLE",
+        ),
+
+        sa.Column(
+            "slot_number",
+            sa.Integer(),
+            nullable=True,
+        ),
+
+        sa.Column(
+            "requested_at",
+            TS,
+            nullable=True,
+        ),
+
+        sa.Column(
+            "activated_at",
+            TS,
+            nullable=True,
+        ),
+
+        sa.Column(
+            "last_heartbeat_at",
+            TS,
+            nullable=True,
+        ),
+
+        sa.Column(
+            "last_state_change_at",
+            TS,
+            nullable=True,
+        ),
+
+        sa.Column(
+            "released_at",
+            TS,
+            nullable=True,
+        ),
+
+        sa.Column(
+            "failure_reason",
+            sa.String(255),
+            nullable=True,
+        ),
+
+        sa.Column(
+            "created_at",
+            TS,
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
+
+        sa.Column(
+            "updated_at",
+            TS,
+            nullable=False,
+            server_default=sa.text("now()"),
+        ),
+
+        sa.UniqueConstraint(
             "owner_id",
             "trader_candidate_id",
             name="uq_trader_watchlist_owner_candidate",
         ),
-        CheckConstraint(
+
+        sa.CheckConstraint(
             "status IN ("
             "'AVAILABLE',"
             "'REQUESTED',"
@@ -86,101 +156,71 @@ class TraderWatchlist(Base):
             ")",
             name="ck_trader_watchlist_status",
         ),
-        CheckConstraint(
+
+        sa.CheckConstraint(
             "slot_number IS NULL OR "
             "(slot_number >= 1 AND slot_number <= 10)",
             name="ck_trader_watchlist_slot_range",
         ),
-        Index(
-            "uq_trader_watchlist_owner_slot",
-            "owner_id",
-            "slot_number",
-            unique=True,
-            postgresql_where=text(
-                "slot_number IS NOT NULL"
-            ),
+    )
+
+    op.create_index(
+        "ix_trader_watchlist_owner_id",
+        "trader_watchlist",
+        ["owner_id"],
+    )
+
+    op.create_index(
+        "ix_trader_watchlist_trader_candidate_id",
+        "trader_watchlist",
+        ["trader_candidate_id"],
+    )
+
+    op.create_index(
+        "ix_trader_watchlist_wallet_address",
+        "trader_watchlist",
+        ["wallet_address"],
+    )
+
+    op.create_index(
+        "uq_trader_watchlist_owner_slot",
+        "trader_watchlist",
+        ["owner_id", "slot_number"],
+        unique=True,
+        postgresql_where=sa.text(
+            "slot_number IS NOT NULL"
         ),
     )
 
-    id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        primary_key=True,
-        default=uuid4,
+
+def downgrade() -> None:
+    """
+    Remove the watchlist schema.
+
+    WARNING:
+    Downgrade deletes watchlist records.
+    """
+
+    op.drop_index(
+        "uq_trader_watchlist_owner_slot",
+        table_name="trader_watchlist",
     )
 
-    owner_id: Mapped[str] = mapped_column(
-        String(128),
-        nullable=False,
-        index=True,
+    op.drop_index(
+        "ix_trader_watchlist_wallet_address",
+        table_name="trader_watchlist",
     )
 
-    trader_candidate_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey(
-            "trader_candidates.id",
-            ondelete="CASCADE",
-        ),
-        nullable=False,
-        index=True,
+    op.drop_index(
+        "ix_trader_watchlist_trader_candidate_id",
+        table_name="trader_watchlist",
     )
 
-    wallet_address: Mapped[str] = mapped_column(
-        String(42),
-        nullable=False,
-        index=True,
+    op.drop_index(
+        "ix_trader_watchlist_owner_id",
+        table_name="trader_watchlist",
     )
 
-    status: Mapped[str] = mapped_column(
-        String(32),
-        nullable=False,
-        default="AVAILABLE",
-        server_default="AVAILABLE",
-    )
-
-    slot_number: Mapped[int | None] = mapped_column(
-        Integer,
-        nullable=True,
-    )
-
-    requested_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    activated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    last_heartbeat_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    last_state_change_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    released_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
-        nullable=True,
-    )
-
-    failure_reason: Mapped[str | None] = mapped_column(
-        String(255),
-        nullable=True,
-    )
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-    )
-
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
+    op.drop_table(
+        "trader_watchlist"
     )
