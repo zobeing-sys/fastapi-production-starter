@@ -20,7 +20,6 @@ from app.models.asset_registry import (
     initial_risk_coverage,
 )
 
-
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
 def normalize_asset_symbol(symbol: str) -> str:
