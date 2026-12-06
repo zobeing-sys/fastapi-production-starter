@@ -30,17 +30,18 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
-
-WATCHLIST_STATES = frozenset({
-    "AVAILABLE",
-    "REQUESTED",
-    "SUBSCRIBING",
-    "ACTIVE",
-    "DEGRADED",
-    "RELEASING",
-    "RELEASED",
-    "FAILED",
-})
+WATCHLIST_STATES = frozenset(
+    {
+        "AVAILABLE",
+        "REQUESTED",
+        "SUBSCRIBING",
+        "ACTIVE",
+        "DEGRADED",
+        "RELEASING",
+        "RELEASED",
+        "FAILED",
+    }
+)
 
 MAX_ACTIVE_WALLETS = 10
 
@@ -88,7 +89,7 @@ class TraderWatchlist(Base):
             "owner_id",
             "slot_number",
             unique=True,
-            postgresql_where=(
+            postgresql_where=text(
                 "slot_number IS NOT NULL"
             ),
         ),
