@@ -23,7 +23,6 @@ from app.models.asset_registry import (
 
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
-
 def normalize_asset_symbol(symbol: str) -> str:
     if not isinstance(symbol, str):
         raise ValueError("Invalid asset symbol")
