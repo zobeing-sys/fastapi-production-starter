@@ -398,7 +398,9 @@ def request_monitoring(
             "Maximum monitoring slots reached"
         )
 
-    now = utc_now()
+      now = utc_now()
+
+    if existing is None:
         entry = TraderWatchlist(
             owner_id=owner,
             trader_candidate_id=trader.id,
@@ -408,12 +410,9 @@ def request_monitoring(
             requested_at=now,
             last_state_change_at=now,
         )
-
         session.add(entry)
-
     else:
         entry = existing
-
         entry.status = "REQUESTED"
         entry.slot_number = available_slots[0]
         entry.requested_at = now
