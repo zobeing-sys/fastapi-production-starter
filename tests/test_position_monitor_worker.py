@@ -164,7 +164,12 @@ def test_hyperliquid_failure_never_persists_snapshot_or_event(
     ).Mock()
     monkeypatch.setattr(worker, "fetch_account_snapshot", lambda _wallet: (_ for _ in ()).throw(failure))
     monkeypatch.setattr(worker, "process_account_snapshot", processor)
-
+    monkeypatch.setattr(
+        worker,
+        "still_active",
+        lambda _factory, _owner, _wallet: True,
+    )
+    
     with pytest.raises(RuntimeError, match="Hyperliquid|Invalid"):
         worker.observe_one(factory, "owner", "0x" + "1" * 40)
 
