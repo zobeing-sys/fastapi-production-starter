@@ -221,7 +221,7 @@ def _heartbeat_loop(
             else:
                 last_error = None
         except Exception as exc:
-            # Fail closed: never continue processing after heartbeat/DB evidence is lost.
+           # Fail closed if heartbeat or database evidence is lost.
             LOCK_LOST.set()
             last_error = f"{type(exc).__name__}: {exc}"[:500]
             LOG.exception("Position worker heartbeat failed")
