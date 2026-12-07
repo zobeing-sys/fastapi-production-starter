@@ -36,7 +36,7 @@ WEAK_JWT_SECRETS = frozenset(
 
 MIN_PRODUCTION_JWT_SECRET_LENGTH = 32
 MIN_BACKEND_SERVICE_TOKEN_LENGTH = 32
-
+watchlist_signing_secret: str = ""
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and optional `.env`."""
