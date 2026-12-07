@@ -8,6 +8,7 @@ on:
       - fix/asset-registry-service
       - fix/day1-watchlist-monitoring
       - feat/day1-position-worker
+      - test/day1-live-snapshot-pipeline
 
   pull_request:
     branches:
@@ -73,6 +74,7 @@ jobs:
           python -m py_compile app/models/trader_watchlist.py
           python -m py_compile app/services/trader_watchlist_service.py
           python -m py_compile app/workers/position_monitor_worker.py
+          python -m py_compile tests/test_live_snapshot_pipeline.py
           python -m py_compile alembic/versions/0012_trader_watchlist.py
           python -m compileall -q app
 
@@ -91,6 +93,7 @@ jobs:
           python -m ruff check app/models/trader_watchlist.py
           python -m ruff check app/services/trader_watchlist_service.py
           python -m ruff check app/workers/position_monitor_worker.py
+          python -m ruff check tests/test_live_snapshot_pipeline.py
 
       - name: Apply migrations
         run: |
