@@ -1,11 +1,4 @@
-"""Independent passive watchdog for the position-monitor worker.
-
-Run separately from the position worker:
-    python -m app.workers.position_worker_watchdog
-
-This module performs PostgreSQL reads/writes only. It never observes trader
-positions or calls an exchange API.
-"""
+"""Durable position worker incidents, false-green protection, and audit history."""
 
 from __future__ import annotations
 
@@ -13,12 +6,17 @@ import json
 import logging
 import signal
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
+from app.services.service_incidents import (
+    global_health_evidence,
+    open_or_observe_incident,
+    resolve_verified_incidents,
+)
 from app.workers.position_monitor_worker import (
     LOCK_KEY,
     ROLE,
@@ -33,7 +31,7 @@ STOP = False
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def request_stop(_signum: int, _frame: object) -> None:
@@ -55,7 +53,7 @@ def classify_worker(row, lock_held: bool, now: datetime | None = None) -> tuple[
     if heartbeat is None:
         return "FAILED", "missing heartbeat"
     if heartbeat.tzinfo is None:
-        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+        heartbeat = heartbeat.replace(tzinfo=UTC)
     age = (now - heartbeat).total_seconds()
     if age < 0 or age > HEARTBEAT_STALE_SECONDS:
         return "DEGRADED", "stale worker heartbeat"
@@ -64,6 +62,17 @@ def classify_worker(row, lock_held: bool, now: datetime | None = None) -> tuple[
     if not lock_held:
         return "DEGRADED", "authoritative advisory lock evidence missing"
     return "CONNECTED", "worker heartbeat and advisory lock verified"
+
+
+def _failure_type(result: dict) -> str:
+    reason = result["reason"].lower()
+    if "database connectivity" in reason:
+        return "DATABASE_CONNECTIVITY_FAILURE"
+    if "stale" in reason or "missing heartbeat" in reason:
+        return "HEARTBEAT_STALE"
+    if "lock" in reason:
+        return "AUTHORITATIVE_LOCK_MISSING"
+    return "POSITION_WORKER_STOPPED"
 
 
 def inspect_worker(engine) -> dict:
@@ -97,7 +106,7 @@ def inspect_worker(engine) -> dict:
 
 
 def record_watchdog_result(engine, result: dict, latency_ms: int | None = None) -> None:
-    """Persist passive watchdog evidence using existing health tables."""
+    """Store every inspection, and deduplicate incident state separately."""
     checked_at = utc_now()
     detail = json.dumps(result)
     with engine.begin() as connection:
@@ -123,17 +132,41 @@ def record_watchdog_result(engine, result: dict, latency_ms: int | None = None) 
                 INSERT INTO service_health (service, state, latency_ms, detail, checked_at)
                 VALUES ('position_worker', :state, :latency, CAST(:detail AS jsonb), :checked_at)
             """),
-            {
-                "state": result["state"],
-                "latency": latency_ms,
-                "detail": detail,
-                "checked_at": checked_at,
-            },
+            {"state": result["state"], "latency": latency_ms,
+             "detail": detail, "checked_at": checked_at},
         )
+        if result["state"] == "CONNECTED":
+            resolve_verified_incidents(
+                connection,
+                service="position_worker",
+                evidence={**result, "verified_at": checked_at.isoformat()},
+                resolved_at=checked_at,
+            )
+        else:
+            incident_type = result.get("incident_type") or _failure_type(result)
+            open_or_observe_incident(
+                connection,
+                service="position_worker",
+                incident_type=incident_type,
+                severity="CRITICAL",
+                evidence={**result, "observed_at": checked_at.isoformat()},
+                observed_at=checked_at,
+            )
+        health = global_health_evidence(connection)
+        connection.execute(
+            text("""
+                INSERT INTO service_health (service, state, latency_ms, detail, checked_at)
+                VALUES ('backend', :state, :latency, CAST(:detail AS jsonb), :checked_at)
+            """),
+            {"state": "CONNECTED" if health["state"] == "HEALTHY" else "DEGRADED",
+             "latency": latency_ms, "detail": json.dumps(health),
+             "checked_at": checked_at},
+        )
+    return None
 
 
 def inspect_and_record(engine) -> dict:
-    """Run one bounded inspection and persist its result."""
+    """Run one bounded inspection, persisting an incident on failures."""
     started = time.monotonic()
     try:
         result = inspect_worker(engine)
@@ -141,7 +174,8 @@ def inspect_and_record(engine) -> dict:
     except Exception as exc:
         result = {
             "state": "UNAVAILABLE",
-            "reason": f"database connectivity lost: {type(exc).__name__}",
+            "reason": f"database connectivity failure: {type(exc).__name__}",
+            "incident_type": "DATABASE_CONNECTIVITY_FAILURE",
             "worker_id": WORKER_ID,
             "role": ROLE,
             "instance_id": None,
@@ -151,12 +185,14 @@ def inspect_and_record(engine) -> dict:
         }
         latency_ms = None
         LOG.exception("Watchdog database inspection failed")
-        # Can't persist this state while PostgreSQL is unreachable; retry next cycle.
+        # A failed DB cannot accept a durable incident row; retry and record on recovery.
         try:
             record_watchdog_result(engine, result, latency_ms)
         except Exception:
-            LOG.exception("Watchdog result could not be persisted")
+            LOG.exception("Watchdog result/incident could not be persisted")
         return result
+    if result["state"] != "CONNECTED":
+        result["incident_type"] = _failure_type(result)
     record_watchdog_result(engine, result, latency_ms)
     return result
 
