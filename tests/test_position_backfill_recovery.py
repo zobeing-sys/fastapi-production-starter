@@ -41,7 +41,7 @@ def test_fill_backfill_reconstructs_and_persists_checkpoint(migrated_postgres):
             ))
         current = AccountSnapshot(
             wallet=wallet,
-            positions=(PublicPosition("BTC", "LONG", Decimal("2"), Decimal("110")),),
+            positions=(PublicPosition("BTC", "LONG", Decimal("2"), Decimal("105")),),
             source_time_ms=int(current_at.timestamp() * 1000),
             observed_at=current_at,
         )
@@ -49,7 +49,7 @@ def test_fill_backfill_reconstructs_and_persists_checkpoint(migrated_postgres):
             assert start_ms < end_ms
             return [{
                 "identity": "fill-1", "asset": "BTC", "side": "B",
-                "size": Decimal("1"), "price": Decimal("110"),
+                "size": Decimal("1"), "price": Decimal("105"),
                 "timestamp": checkpoint + timedelta(minutes=2),
                 "raw": {"tid": 1},
             }]
