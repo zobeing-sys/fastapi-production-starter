@@ -112,9 +112,10 @@ jobs:
           python -m pytest -v tests/test_asset_risk_integration.py
           python -m pytest -v tests/test_trader_watchlist_service.py
 
-      - name: Run Watchlist PostgreSQL integration tests
+           - name: Run Watchlist PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_trader_watchlist_integration.py
-                - name: Run Position Worker safety tests
+
+      - name: Run Position Worker safety tests
         run: |
           python -m pytest -v tests/test_position_monitor_worker.py
