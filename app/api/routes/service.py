@@ -1,82 +1,93 @@
-from typing import Annotated
+"""Protected service health and incident management endpoints."""
 
-from fastapi import APIRouter, Depends, Request
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.api.routes.health import websocket_evidence
-
 from app.core.dependencies import (
     verify_backend_bearer_token,
     verify_backend_service_token,
 )
-
 from app.services.nansen_health import get_nansen_evidence
+from app.services.service_incidents import transition_incident
+
+router = APIRouter(prefix="/service", tags=["service"])
 
 
-router = APIRouter(
-    prefix="/service",
-    tags=["service"],
-)
-
-
-# ============================================================
-# EXISTING SERVICE HEALTH
-# ============================================================
-
-@router.get(
-    "/health",
-    summary="FomoCopy control-plane health check",
-)
+@router.get("/health", summary="FomoCopy control-plane health check")
 def service_health(
-    _: Annotated[
-        None,
-        Depends(verify_backend_service_token),
-    ],
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
 ) -> dict[str, str]:
-    """
-    Protected health endpoint for the FomoCopy
-    Base44 control plane.
+    """Protected false-green-safe Global Health response."""
+    try:
+        with request.app.state.engine.connect() as connection:
+            evidence = __import__(
+                "app.services.service_incidents", fromlist=["global_health_evidence"]
+            ).global_health_evidence(connection)
+        healthy = evidence["state"] == "HEALTHY"
+        return {
+            "status": "healthy" if healthy else "degraded",
+            "service": "fomocopy-backend",
+            "authentication": "service-token",
+            "trading": "disabled",
+            "global_health": evidence["state"],
+        }
+    except Exception:
+        return {
+            "status": "unavailable",
+            "service": "fomocopy-backend",
+            "authentication": "service-token",
+            "trading": "disabled",
+            "global_health": "UNAVAILABLE",
+        }
 
-    Requires the existing X-Service-Token authentication.
-    """
 
-    return {
-        "status": "ok",
-        "service": "fomocopy-backend",
-        "authentication": "service-token",
-        "trading": "disabled",
-    }
+@router.post("/incidents/{incident_id}/acknowledge")
+def acknowledge_incident(
+    incident_id: UUID,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_bearer_token)],
+) -> dict:
+    try:
+        return transition_incident(
+            request.app.state.engine, incident_id, "ACKNOWLEDGED",
+            actor_id="authenticated-service",
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Incident not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-# ============================================================
-# HYPERLIQUID WORKER EVIDENCE
-# ============================================================
+@router.post("/incidents/{incident_id}/requires-review")
+def incident_requires_review(
+    incident_id: UUID,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_bearer_token)],
+) -> dict:
+    try:
+        return transition_incident(
+            request.app.state.engine, incident_id, "REQUIRES_REVIEW",
+            actor_id="authenticated-service",
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Incident not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-@router.get(
-    "/worker-evidence",
-    summary="Read-only public market worker evidence",
-)
+
+@router.get("/worker-evidence")
 def worker_evidence(
     request: Request,
-    _: Annotated[
-        None,
-        Depends(verify_backend_bearer_token),
-    ],
+    _: Annotated[None, Depends(verify_backend_bearer_token)],
 ) -> dict:
-    """
-    Return persisted Hyperliquid worker evidence.
-
-    No trading or signing operations are performed.
-    """
-
     evidence = websocket_evidence(request)
-
     return {
         "worker_id": evidence["worker_id"],
-        "worker_state": (
-            "VERIFIED_ACTIVE"
-            if evidence["connected"]
-            else "UNVERIFIED"
-        ),
+        "worker_state": "VERIFIED_ACTIVE" if evidence["connected"] else "UNVERIFIED",
         "heartbeat_at": evidence["heartbeat_at"],
         "last_message_at": evidence["last_message_at"],
         "message_count": evidence["message_count"],
@@ -84,29 +95,9 @@ def worker_evidence(
     }
 
 
-# ============================================================
-# NANSEN AUTHENTICATION EVIDENCE
-# ============================================================
-
-@router.get(
-    "/nansen-evidence",
-    summary="Read-only Nansen authentication evidence",
-)
+@router.get("/nansen-evidence")
 def nansen_evidence(
     request: Request,
-    _: Annotated[
-        None,
-        Depends(verify_backend_bearer_token),
-    ],
+    _: Annotated[None, Depends(verify_backend_bearer_token)],
 ) -> dict:
-    """
-    Return persisted Nansen authentication evidence.
-
-    No external Nansen API request is performed.
-    No API key or secret is exposed.
-    No trading operation is performed.
-    """
-
-    return get_nansen_evidence(
-        request.app.state.engine
-    )
+    return get_nansen_evidence(request.app.state.engine)
