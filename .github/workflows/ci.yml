@@ -135,5 +135,8 @@ jobs:
       - name: Run Service Incident PostgreSQL tests
         run: |
           python -m pytest -v tests/test_service_incidents.py
-
+    
+      - name: Run Health Readiness tests
+        run: |
+          python -m pytest -v tests/test_health_readiness.py
 
