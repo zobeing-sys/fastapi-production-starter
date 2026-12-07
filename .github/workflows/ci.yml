@@ -107,12 +107,12 @@ jobs:
           python -m pytest -v tests/test_asset_risk_service.py
           python -m pytest -v tests/test_asset_api.py
 
-      - name: Run Asset Risk PostgreSQL integration tests
+          - name: Run Asset Risk PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_asset_risk_integration.py
           python -m pytest -v tests/test_trader_watchlist_service.py
 
-           - name: Run Watchlist PostgreSQL integration tests
+      - name: Run Watchlist PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_trader_watchlist_integration.py
 
