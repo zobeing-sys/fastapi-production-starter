@@ -597,7 +597,7 @@ def test_valid_full_close_is_detected_but_failed_reads_are_not(
         ).scalar_one()
         assert close_event.event_type == "FULL_CLOSE"
         assert close_event.previous_size == Decimal("2")
-        assert close_event.current_size is None
+        assert close_event.current_size == Decimal("0")
 
         session.commit()
         session.close()
