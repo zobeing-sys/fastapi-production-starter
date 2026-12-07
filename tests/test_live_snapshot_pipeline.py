@@ -228,7 +228,7 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
-    initial_time = datetime.now(timezone.utc)
+    initial_time = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=initial_time)
 
     initialized = process_account_snapshot(session, initial)
@@ -306,7 +306,7 @@ def test_processing_failure_rolls_back_events_and_snapshot_replacement(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
-    initial_time = datetime.now(timezone.utc)
+   initial_time = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=initial_time)
 
     process_account_snapshot(session, initial)
