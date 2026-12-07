@@ -12,7 +12,7 @@ import signal
 import socket
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from sqlalchemy import select, text
@@ -37,7 +37,7 @@ LOCK_LOST = threading.Event()
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def request_stop(_signum: int, _frame: object) -> None:
@@ -78,12 +78,16 @@ def still_active(factory, owner: str, wallet: str) -> bool:
 def observe_one(factory, owner: str, wallet: str) -> dict:
     """Fetch and process a public account snapshot under authorization."""
     if LOCK_LOST.is_set():
-        raise RuntimeError("Position worker no longer has authoritative lock evidence")
+        raise RuntimeError(
+            "Position worker no longer has authoritative lock evidence"
+        )
     if not still_active(factory, owner, wallet):
         return {"observation_status": "SKIPPED_NOT_AUTHORIZED"}
     snapshot = fetch_account_snapshot(wallet)
     if LOCK_LOST.is_set():
-        raise RuntimeError("Position worker lost authoritative lock during fetch")
+        raise RuntimeError(
+            "Position worker lost authoritative lock during fetch"
+        )
     with factory.begin() as session:
         session.execute(
             text(
@@ -103,13 +107,17 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
         if authorized is None:
             return {"observation_status": "SKIPPED_NOT_AUTHORIZED"}
         if LOCK_LOST.is_set():
-            raise RuntimeError("Position worker lost authoritative lock before persistence")
+            raise RuntimeError(
+                "Position worker lost authoritative lock before persistence"
+            )
         return process_account_snapshot(session, snapshot)
 
 
 def check_lock(connection, backend_pid: int) -> None:
     """Verify advisory-lock connection identity and keep it alive."""
-    current_pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+    current_pid = connection.execute(
+        text("SELECT pg_backend_pid()")
+    ).scalar_one()
     connection.commit()
     if current_pid != backend_pid:
         raise RuntimeError("Position worker lost advisory-lock connection")
@@ -220,7 +228,13 @@ def _heartbeat_loop(
         stop_event.wait(HEARTBEAT_SECONDS)
 
 
-def _write_terminal_state(engine, state: str, backend_pid: int, started_at: datetime, error=None) -> None:
+def _write_terminal_state(
+    engine,
+    state: str,
+    backend_pid: int,
+    started_at: datetime,
+    error=None,
+) -> None:
     try:
         publish_heartbeat(
             engine,
@@ -237,7 +251,10 @@ def _write_terminal_state(engine, state: str, backend_pid: int, started_at: date
 def run() -> None:
     """Run the observer with a separate durable heartbeat thread."""
     global STOP
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     engine = create_engine_from_settings(get_settings())
@@ -252,7 +269,9 @@ def run() -> None:
     terminal_error = None
     try:
         lock_connection = engine.connect()
-        backend_pid = lock_connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        backend_pid = lock_connection.execute(
+            text("SELECT pg_backend_pid()")
+        ).scalar_one()
         acquired = lock_connection.execute(
             text("SELECT pg_try_advisory_lock(:key)"), {"key": LOCK_KEY}
         ).scalar_one()
@@ -286,12 +305,23 @@ def run() -> None:
                     break
                 try:
                     result = observe_one(factory, owner, wallet)
-                    LOG.info("Snapshot wallet_suffix=%s result=%s", wallet[-6:], result)
+                    LOG.info(
+                        "Snapshot wallet_suffix=%s result=%s",
+                        wallet[-6:],
+                        result,
+                    )
                 except Exception as exc:
                     terminal_error = f"{type(exc).__name__}: {exc}"[:500]
-                    LOG.exception("Position observation failed wallet_suffix=%s", wallet[-6:])
+                    LOG.exception(
+                        "Position observation failed wallet_suffix=%s",
+                        wallet[-6:],
+                    )
             deadline = time.monotonic() + POLL_SECONDS
-            while not STOP and not LOCK_LOST.is_set() and time.monotonic() < deadline:
+            while (
+                not STOP
+                and not LOCK_LOST.is_set()
+                and time.monotonic() < deadline
+            ):
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
     except Exception as exc:
         terminal_error = f"{type(exc).__name__}: {exc}"[:500]
@@ -303,7 +333,13 @@ def run() -> None:
         if heartbeat_thread is not None:
             heartbeat_thread.join(timeout=HEARTBEAT_SECONDS + 1)
         if backend_pid is not None and terminal_state != "STANDBY":
-            _write_terminal_state(engine, terminal_state, backend_pid, started_at, terminal_error)
+            _write_terminal_state(
+                engine,
+                terminal_state,
+                backend_pid,
+                started_at,
+                terminal_error,
+            )
         if lock_connection is not None:
             lock_connection.close()
         engine.dispose()
