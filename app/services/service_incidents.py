@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
+WATCHDOG_STALE_SECONDS = 30
 
 
 def _audit(
@@ -66,7 +67,6 @@ def open_or_observe_incident(
     if row is not None:
         merged = row["evidence"] if isinstance(row["evidence"], dict) else {}
         merged.update(evidence)
-        count = row["occurrence_count"] + 1
         connection.execute(
             text("""
                 UPDATE service_incidents
@@ -78,7 +78,7 @@ def open_or_observe_incident(
             """),
             {
                 "stamp": stamp,
-                "count": count,
+                "count": row["occurrence_count"] + 1,
                 "evidence": json.dumps(merged),
                 "id": row["incident_id"],
             },
@@ -238,15 +238,17 @@ def record_global_health_change(connection, state: str, evidence: dict) -> None:
 
 
 def global_health_evidence(connection) -> dict:
-    """Compute false-green-safe health from DB, worker, lock, and incidents."""
+    """Compute false-green-safe health from DB, worker, watchdog, and incidents."""
     worker = connection.execute(
         text("""
             SELECT state, heartbeat_at, metadata FROM worker_registry
             WHERE id = 'position-monitor-primary' AND role = 'position_monitor'
         """)
     ).mappings().first()
+    heartbeat_age = None
+    lock_held = False
     if worker is None:
-        worker_state, heartbeat_age, lock_held = "FAILED", None, False
+        worker_state = "FAILED"
     else:
         heartbeat = worker["heartbeat_at"]
         if heartbeat is not None and heartbeat.tzinfo is None:
@@ -256,13 +258,11 @@ def global_health_evidence(connection) -> dict:
         )
         metadata = worker["metadata"] if isinstance(worker["metadata"], dict) else {}
         pid = metadata.get("lock_backend_pid")
-        lock_held = False
         if isinstance(pid, int) and not isinstance(pid, bool):
             lock_held = bool(connection.execute(
                 text("""
                     SELECT EXISTS (
-                        SELECT 1
-                        FROM pg_locks
+                        SELECT 1 FROM pg_locks
                         WHERE locktype = 'advisory' AND granted AND pid = :pid
                           AND CAST(classid AS bigint) = (
                               (CAST(:key AS bigint) >> 32) & 4294967295
@@ -279,6 +279,26 @@ def global_health_evidence(connection) -> dict:
             worker_state = "DEGRADED"
         elif worker_state == "ACTIVE" and not lock_held:
             worker_state = "DEGRADED"
+
+    watchdog = connection.execute(
+        text("""
+            SELECT state, checked_at FROM service_health
+            WHERE service = 'position_worker'
+            ORDER BY checked_at DESC, id DESC LIMIT 1
+        """)
+    ).mappings().first()
+    watchdog_age = None
+    watchdog_status = "UNVERIFIED"
+    if watchdog is not None:
+        checked_at = watchdog["checked_at"]
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=UTC)
+        watchdog_age = (datetime.now(UTC) - checked_at).total_seconds()
+        if 0 <= watchdog_age <= WATCHDOG_STALE_SECONDS:
+            watchdog_status = "CONNECTED" if watchdog["state"] == "CONNECTED" else "DEGRADED"
+        else:
+            watchdog_status = "STALE"
+
     critical_count = connection.execute(
         text("""
             SELECT count(*) FROM service_incidents
@@ -286,16 +306,20 @@ def global_health_evidence(connection) -> dict:
               AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
         """)
     ).scalar_one()
-    state = (
-        "HEALTHY"
-        if worker_state == "ACTIVE" and lock_held and critical_count == 0
-        else "DEGRADED"
+    healthy = (
+        worker_state == "ACTIVE"
+        and lock_held
+        and watchdog_status == "CONNECTED"
+        and critical_count == 0
     )
+    state = "HEALTHY" if healthy else "DEGRADED"
     evidence = {
         "state": state,
         "position_worker_state": worker_state,
         "heartbeat_age_seconds": heartbeat_age,
         "authoritative_lock_held": lock_held,
+        "watchdog_status": watchdog_status,
+        "watchdog_age_seconds": watchdog_age,
         "unresolved_critical_incidents": critical_count,
         "database_status": "CONNECTED",
     }
