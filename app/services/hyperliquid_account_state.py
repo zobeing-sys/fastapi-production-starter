@@ -1,20 +1,7 @@
 """
 FomoCopy V1 - Hyperliquid Public Account State Reader.
 
-Reads public perpetual position state for one wallet.
-
-A snapshot is returned ONLY when the entire response
-passes validation.
-
-A malformed or incomplete response must never be
-converted into an empty-position snapshot.
-
-READ ONLY.
-NO SIGNING.
-NO EXCHANGE ENDPOINT.
-NO ORDERS.
-NO DATABASE WRITES.
-NO COPY TRADING.
+Only public /info requests are made. No key, signing, orders, or DB writes.
 """
 
 import json
@@ -26,25 +13,15 @@ from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-
 INFO_URL = "https://api.hyperliquid.xyz/info"
-
-WALLET_PATTERN = re.compile(
-    r"^0x[0-9a-f]{40}$"
-)
-
+WALLET_PATTERN = re.compile(r"^0x[0-9a-f]{40}$")
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_ASSET_LENGTH = 100
 
 
 @dataclass(frozen=True)
 class PublicPosition:
-    """
-    One normalized Hyperliquid perpetual position.
-
-    size is absolute.
-    Direction is represented by side.
-    """
+    """One normalized public Hyperliquid perpetual position."""
 
     asset: str
     side: str
@@ -54,17 +31,7 @@ class PublicPosition:
 
 @dataclass(frozen=True)
 class AccountSnapshot:
-    """
-    Fully validated read-only account snapshot.
-
-    positions=() is meaningful:
-
-    it means the upstream response was structurally
-    valid and contained no non-zero positions.
-
-    It must never be used to represent a parsing or
-    connectivity failure.
-    """
+    """Validated read-only account snapshot."""
 
     wallet: str
     positions: tuple[PublicPosition, ...]
@@ -77,390 +44,110 @@ def utc_now():
 
 
 def normalize_wallet(value):
-
     if not isinstance(value, str):
-        raise ValueError(
-            "Wallet must be a string"
-        )
-
+        raise ValueError("Wallet must be a string")
     wallet = value.strip().lower()
-
     if not WALLET_PATTERN.fullmatch(wallet):
-        raise ValueError(
-            "Invalid Hyperliquid wallet address"
-        )
-
+        raise ValueError("Invalid Hyperliquid wallet address")
     return wallet
 
 
-def decimal_or_error(
-    value,
-    field_name,
-):
-
-    if value is None:
-        raise ValueError(
-            f"Missing {field_name}"
-        )
-
-    if isinstance(value, bool):
-        raise ValueError(
-            f"Invalid {field_name}"
-        )
-
+def decimal_or_error(value, field_name):
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"Invalid {field_name}")
     try:
-        result = Decimal(
-            str(value)
-        )
-
-    except (
-        InvalidOperation,
-        ValueError,
-        TypeError,
-    ) as exc:
-
-        raise ValueError(
-            f"Invalid {field_name}"
-        ) from exc
-
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid {field_name}") from exc
     if not result.is_finite():
-        raise ValueError(
-            f"Invalid {field_name}"
-        )
-
+        raise ValueError(f"Invalid {field_name}")
     return result
 
 
-def optional_positive_decimal(
-    value,
-    field_name,
-):
-
+def optional_positive_decimal(value, field_name):
     if value is None:
         return None
-
-    result = decimal_or_error(
-        value,
-        field_name,
-    )
-
+    result = decimal_or_error(value, field_name)
     if result <= 0:
-        raise ValueError(
-            f"Invalid {field_name}"
-        )
-
+        raise ValueError(f"Invalid {field_name}")
     return result
 
 
-def normalize_asset(
-    value,
-):
-
-    if not isinstance(value, str):
-        raise ValueError(
-            "Invalid position asset"
-        )
-
-    asset = value.strip()
-
-    if (
-        not asset
-        or len(asset) > MAX_ASSET_LENGTH
-    ):
-        raise ValueError(
-            "Invalid position asset"
-        )
-
-    return asset
+def normalize_asset(value):
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_ASSET_LENGTH:
+        raise ValueError("Invalid position asset")
+    return value.strip()
 
 
-def normalize_asset_position(
-    item,
-):
-    """
-    Normalize one assetPositions entry.
-
-    Returns None only when the entry itself is valid
-    and explicitly represents a zero-size position.
-
-    Malformed entries raise ValueError.
-    """
-
-    if not isinstance(item, dict):
-        raise ValueError(
-            "Invalid asset position"
-        )
-
-    if "position" not in item:
-        raise ValueError(
-            "Position payload missing"
-        )
-
+def normalize_asset_position(item):
+    if not isinstance(item, dict) or not isinstance(item.get("position"), dict):
+        raise ValueError("Invalid asset position")
     position = item["position"]
-
-    if not isinstance(position, dict):
-        raise ValueError(
-            "Invalid position payload"
-        )
-
-    asset = normalize_asset(
-        position.get("coin")
-    )
-
-    signed_size = decimal_or_error(
-        position.get("szi"),
-        "position size",
-    )
-
-    # A valid explicit zero position can be ignored.
+    asset = normalize_asset(position.get("coin"))
+    signed_size = decimal_or_error(position.get("szi"), "position size")
     if signed_size == 0:
         return None
-
-    side = (
-        "LONG"
-        if signed_size > 0
-        else "SHORT"
-    )
-
-    absolute_size = abs(
-        signed_size
-    )
-
-    entry_price = optional_positive_decimal(
-        position.get("entryPx"),
-        "entry price",
-    )
-
-    return PublicPosition(
-        asset=asset,
-        side=side,
-        size=absolute_size,
-        entry_price=entry_price,
-    )
+    entry_price = optional_positive_decimal(position.get("entryPx"), "entry price")
+    return PublicPosition(asset, "LONG" if signed_size > 0 else "SHORT", abs(signed_size), entry_price)
 
 
-def validate_source_time(
-    payload,
-):
-
+def validate_source_time(payload):
     if "time" not in payload:
         return None
-
-    raw_time = payload["time"]
-
-    if (
-        isinstance(raw_time, bool)
-        or not isinstance(raw_time, int)
-        or raw_time < 0
-    ):
-        raise ValueError(
-            "Invalid Hyperliquid response time"
-        )
-
-    return raw_time
+    value = payload["time"]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("Invalid Hyperliquid response time")
+    return value
 
 
-def parse_clearinghouse_state(
-    wallet,
-    payload,
-):
-    """
-    Convert one COMPLETE validated Hyperliquid response
-    into a deterministic AccountSnapshot.
-
-    Critical distinction:
-
-    valid response + assetPositions=[]
-        -> valid empty snapshot
-
-    missing/malformed assetPositions
-        -> ValueError
-
-    duplicated assets
-        -> ValueError
-
-    No malformed response becomes positions=().
-    """
-
-    normalized_wallet = normalize_wallet(
-        wallet
-    )
-
-    if not isinstance(payload, dict):
-        raise ValueError(
-            "Invalid clearinghouse response"
-        )
-
-    if "assetPositions" not in payload:
-        raise ValueError(
-            "assetPositions missing"
-        )
-
-    raw_positions = payload[
-        "assetPositions"
-    ]
-
-    if not isinstance(raw_positions, list):
-        raise ValueError(
-            "assetPositions must be a list"
-        )
-
-    source_time_ms = validate_source_time(
-        payload
-    )
-
+def parse_clearinghouse_state(wallet, payload):
+    wallet = normalize_wallet(wallet)
+    if not isinstance(payload, dict) or not isinstance(payload.get("assetPositions"), list):
+        raise ValueError("Invalid clearinghouse response")
+    source_time_ms = validate_source_time(payload)
     positions = []
-    seen_assets = set()
-
-    for item in raw_positions:
-
-        normalized = normalize_asset_position(
-            item
-        )
-
-        if normalized is None:
-            # Valid explicit zero-size entry.
+    seen = set()
+    for item in payload["assetPositions"]:
+        position = normalize_asset_position(item)
+        if position is None:
             continue
-
-        if normalized.asset in seen_assets:
-            raise ValueError(
-                "Duplicate asset in Hyperliquid response"
-            )
-
-        seen_assets.add(
-            normalized.asset
-        )
-
-        positions.append(
-            normalized
-        )
-
-    # Stable ordering prevents response ordering from
-    # producing a false account-state difference.
-
-    positions.sort(
-        key=lambda position: (
-            position.asset
-        )
-    )
-
-    return AccountSnapshot(
-        wallet=normalized_wallet,
-        positions=tuple(positions),
-        source_time_ms=source_time_ms,
-        observed_at=utc_now(),
-    )
+        if position.asset in seen:
+            raise ValueError("Duplicate asset in Hyperliquid response")
+        seen.add(position.asset)
+        positions.append(position)
+    positions.sort(key=lambda position: position.asset)
+    return AccountSnapshot(wallet, tuple(positions), source_time_ms, utc_now())
 
 
-def fetch_account_snapshot(
-    wallet,
-):
-    """
-    Perform exactly one public Hyperliquid /info request.
-
-    No API key.
-    No wallet signing.
-    No /exchange endpoint.
-    """
-
-    normalized_wallet = normalize_wallet(
-        wallet
-    )
-
-    request_body = {
-        "type": "clearinghouseState",
-        "user": normalized_wallet,
-    }
-
+def post_info_request(request_body):
+    """Make one bounded public request to Hyperliquid's read-only /info API."""
     request = Request(
         INFO_URL,
-
-        data=json.dumps(
-            request_body
-        ).encode("utf-8"),
-
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        },
-
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-
     try:
-
-        with urlopen(
-            request,
-            timeout=15,
-        ) as response:
-
-            status = getattr(
-                response,
-                "status",
-                None,
-            )
-
-            if status != 200:
-                raise RuntimeError(
-                    "Hyperliquid account state "
-                    "request failed"
-                )
-
-            body = response.read(
-                MAX_RESPONSE_BYTES + 1
-            )
-
+        with urlopen(request, timeout=15) as response:
+            if getattr(response, "status", None) != 200:
+                raise RuntimeError("Hyperliquid public info request failed")
+            body = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
-
-        raise RuntimeError(
-            f"Hyperliquid HTTP {exc.code}"
-        ) from exc
-
-    except (
-        URLError,
-        TimeoutError,
-        OSError,
-    ) as exc:
-
-        raise RuntimeError(
-            "Hyperliquid account state unavailable"
-        ) from exc
-
+        raise RuntimeError(f"Hyperliquid HTTP {exc.code}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError("Hyperliquid public info unavailable") from exc
     if len(body) > MAX_RESPONSE_BYTES:
-        raise RuntimeError(
-            "Hyperliquid response too large"
-        )
-
+        raise RuntimeError("Hyperliquid response too large")
     try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise RuntimeError("Invalid Hyperliquid JSON") from exc
 
-        payload = json.loads(
-            body
-        )
 
-    except (
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-    ) as exc:
-
-        raise RuntimeError(
-            "Invalid Hyperliquid JSON"
-        ) from exc
-
+def fetch_account_snapshot(wallet):
+    wallet = normalize_wallet(wallet)
+    payload = post_info_request({"type": "clearinghouseState", "user": wallet})
     try:
-
-        return parse_clearinghouse_state(
-            normalized_wallet,
-            payload,
-        )
-
+        return parse_clearinghouse_state(wallet, payload)
     except ValueError as exc:
-
-        # Parsing failure is intentionally surfaced
-        # as a failed upstream snapshot read.
-        #
-        # The caller must NOT replace its baseline
-        # or create FULL_CLOSE events.
-
-        raise RuntimeError(
-            f"Invalid Hyperliquid account state: {exc}"
-        ) from exc
+        raise RuntimeError(f"Invalid Hyperliquid account state: {exc}") from exc

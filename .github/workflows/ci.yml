@@ -119,3 +119,8 @@ jobs:
       - name: Run Position Worker safety tests
         run: |
           python -m pytest -v tests/test_position_monitor_worker.py
+
+      - name: Run Backfill PostgreSQL recovery tests
+        run: |
+          python -m pytest -v tests/test_position_backfill_recovery.py
+
