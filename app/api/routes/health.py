@@ -9,10 +9,7 @@ from sqlalchemy import inspect, text
 from app import __version__
 from app.core.dependencies import verify_backend_bearer_token
 from app.services.nansen_health import get_nansen_evidence
-from app.services.service_incidents import (
-    WATCHDOG_STALE_SECONDS,
-    global_health_evidence,
-)
+from app.services.service_incidents import global_health_evidence
 
 router = APIRouter(tags=["health"])
 PROCESS_STARTED_AT = monotonic()
@@ -104,6 +101,7 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
     watchdog_status = global_evidence.get("watchdog_status", "UNVERIFIED")
     lock_held = global_evidence.get("authoritative_lock_held") is True
     websocket_connected = websocket.get("connected") is True
+    critical_count = global_evidence.get("unresolved_critical_incidents")
     healthy = (
         global_state == "HEALTHY"
         and database_status == "CONNECTED"
@@ -111,7 +109,9 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         and watchdog_status == "CONNECTED"
         and lock_held
         and websocket_connected
-        and global_evidence.get("unresolved_critical_incidents", 1) == 0
+        and isinstance(critical_count, int)
+        and not isinstance(critical_count, bool)
+        and critical_count == 0
     )
     feed_age = websocket.get("feed_age_seconds")
     return {
@@ -133,8 +133,8 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         "clock_health": "UNVERIFIED",
         "execution_readiness": "DISABLED",
         "last_good_sync_at": "NOT_AVAILABLE",
-        "critical_incident_count": global_evidence.get(
-            "unresolved_critical_incidents", "UNAVAILABLE"
+        "critical_incident_count": (
+            critical_count if isinstance(critical_count, int) else "UNAVAILABLE"
         ),
         "authoritative_lock_held": lock_held,
         "position_worker_state": worker_state,
