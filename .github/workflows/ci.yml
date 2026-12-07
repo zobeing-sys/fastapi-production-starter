@@ -119,3 +119,8 @@ jobs:
       - name: Run Position Worker safety tests
         run: |
           python -m pytest -v tests/test_position_monitor_worker.py
+                - name: Run live Hyperliquid snapshot pipeline test
+        env:
+          TEST_LIVE_HYPERLIQUID_WALLET: ${{ vars.TEST_LIVE_HYPERLIQUID_WALLET }}
+        run: |
+          python -m pytest -v tests/test_live_snapshot_pipeline.py
