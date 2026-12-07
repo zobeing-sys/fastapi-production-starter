@@ -141,5 +141,5 @@ jobs:
           python -m pytest -v tests/test_health_readiness.py
 
       - name: Run Watchlist API Bridge tests
-        run: |
+        run: | 
           python -m pytest -v tests/test_watchlist_api_bridge.py
