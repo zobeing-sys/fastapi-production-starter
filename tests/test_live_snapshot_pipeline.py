@@ -402,3 +402,222 @@ def test_processing_failure_rolls_back_events_and_snapshot_replacement(
     )
 
     session.commit()
+
+
+@pytest.mark.integration
+def test_position_size_change_survives_interruption_and_session_reopen(
+    live_test_session,
+):
+    session = live_test_session
+    engine = session.get_bind()
+    session_factory = create_session_factory(engine)
+    trader_id, wallet = create_test_candidate(session)
+    initial_time = datetime.now(UTC)
+
+    try:
+        initialized = process_account_snapshot(
+            session,
+            make_snapshot(wallet, observed_at=initial_time, size="2"),
+        )
+        assert initialized["initialized"] is True
+        assert initialized["position_count"] == 1
+
+        original_baseline = baseline_state(session, trader_id)
+        assert len(original_baseline) == 1
+        assert original_baseline[0][3] == Decimal("2")
+        assert event_count(session, trader_id) == 0
+
+        # Commit the baseline and close the first session, as on restart.
+        session.commit()
+        session.close()
+
+        # The interruption has no database writer: verify the committed
+        # baseline is still present from an independent PostgreSQL session.
+        session = session_factory()
+        assert baseline_state(session, trader_id) == original_baseline
+        assert event_count(session, trader_id) == 0
+        session.close()
+
+        # A newer genuine size change must reconcile from the durable baseline.
+        session = session_factory()
+        changed_time = initial_time + timedelta(seconds=10)
+        changed = process_account_snapshot(
+            session,
+            make_snapshot(wallet, observed_at=changed_time, size="3"),
+        )
+        assert changed["initialized"] is False
+        assert changed["events_created"] == 1
+        assert changed["position_count"] == 1
+
+        updated_baseline = baseline_state(session, trader_id)
+        assert len(updated_baseline) == 1
+        assert updated_baseline[0][1:5] == (
+            "BTC",
+            "LONG",
+            Decimal("3"),
+            Decimal("50000"),
+        )
+        assert updated_baseline[0][6] == changed_time
+
+        events = session.execute(
+            select(TraderPositionEvent).where(
+                TraderPositionEvent.trader_candidate_id == trader_id
+            )
+        ).scalars().all()
+        assert len(events) == 1
+        assert events[0].event_type == "INCREASE"
+        assert events[0].asset == "BTC"
+        assert events[0].previous_size == Decimal("2")
+        assert events[0].current_size == Decimal("3")
+
+        # Event and replacement baseline are committed in the same transaction.
+        session.commit()
+        session.close()
+
+        session = session_factory()
+        persisted_baseline = baseline_state(session, trader_id)
+        assert persisted_baseline == updated_baseline
+        assert event_count(session, trader_id) == 1
+
+        persisted_event = session.execute(
+            select(TraderPositionEvent).where(
+                TraderPositionEvent.trader_candidate_id == trader_id
+            )
+        ).scalar_one()
+        assert persisted_event.event_type == "INCREASE"
+        assert persisted_event.previous_size == Decimal("2")
+        assert persisted_event.current_size == Decimal("3")
+
+        # Replaying the same observation is stale and cannot duplicate the event.
+        replay = process_account_snapshot(
+            session,
+            make_snapshot(wallet, observed_at=changed_time, size="3"),
+        )
+        assert replay["observation_status"] == "REJECTED_STALE"
+        assert replay["events_created"] == 0
+        assert event_count(session, trader_id) == 1
+        assert baseline_state(session, trader_id) == persisted_baseline
+
+        # A chronologically older observation with different data is rejected.
+        stale = process_account_snapshot(
+            session,
+            make_snapshot(
+                wallet,
+                observed_at=initial_time + timedelta(seconds=5),
+                size="1",
+            ),
+        )
+        assert stale["observation_status"] == "REJECTED_STALE"
+        assert stale["events_created"] == 0
+        assert event_count(session, trader_id) == 1
+        assert baseline_state(session, trader_id) == persisted_baseline
+    finally:
+        session.close()
+        cleanup_session = session_factory()
+        cleanup_session.execute(
+            delete(TraderCandidate).where(
+                TraderCandidate.id == trader_id
+            )
+        )
+        cleanup_session.commit()
+        cleanup_session.close()
+
+
+@pytest.mark.integration
+def test_valid_full_close_is_detected_but_failed_reads_are_not(
+    live_test_session,
+    monkeypatch,
+):
+    session = live_test_session
+    engine = session.get_bind()
+    session_factory = create_session_factory(engine)
+    trader_id, wallet = create_test_candidate(session)
+    initial_time = datetime.now(UTC)
+
+    try:
+        process_account_snapshot(
+            session,
+            make_snapshot(wallet, observed_at=initial_time),
+        )
+        session.commit()
+        session.close()
+
+        session = session_factory()
+        open_baseline = baseline_state(session, trader_id)
+        assert len(open_baseline) == 1
+
+        def unavailable(*_args, **_kwargs):
+            raise URLError("mocked /info outage")
+
+        monkeypatch.setattr(hyperliquid, "urlopen", unavailable)
+        with pytest.raises(RuntimeError, match="account state unavailable"):
+            observe_with_fetch(session, wallet)
+        assert baseline_state(session, trader_id) == open_baseline
+        assert event_count(session, trader_id) == 0
+
+        monkeypatch.setattr(
+            hyperliquid,
+            "urlopen",
+            lambda *_args, **_kwargs: MockResponse(b"{ malformed json"),
+        )
+        with pytest.raises(RuntimeError, match="Invalid Hyperliquid JSON"):
+            observe_with_fetch(session, wallet)
+        assert baseline_state(session, trader_id) == open_baseline
+        assert event_count(session, trader_id) == 0
+
+        assert session.scalar(
+            select(func.count())
+            .select_from(TraderPositionEvent)
+            .where(
+                TraderPositionEvent.trader_candidate_id == trader_id,
+                TraderPositionEvent.event_type == "FULL_CLOSE",
+            )
+        ) == 0
+
+        # Only a successfully formed, newer empty account snapshot closes it.
+        closed_time = initial_time + timedelta(seconds=10)
+        closure = process_account_snapshot(
+            session,
+            AccountSnapshot(
+                wallet=wallet,
+                positions=(),
+                source_time_ms=None,
+                observed_at=closed_time,
+            ),
+        )
+        assert closure["initialized"] is False
+        assert closure["events_created"] == 1
+        assert closure["position_count"] == 0
+        assert baseline_state(session, trader_id) == ()
+
+        close_event = session.execute(
+            select(TraderPositionEvent).where(
+                TraderPositionEvent.trader_candidate_id == trader_id
+            )
+        ).scalar_one()
+        assert close_event.event_type == "FULL_CLOSE"
+        assert close_event.previous_size == Decimal("2")
+        assert close_event.current_size is None
+
+        session.commit()
+        session.close()
+
+        session = session_factory()
+        assert baseline_state(session, trader_id) == ()
+        persisted_close = session.execute(
+            select(TraderPositionEvent).where(
+                TraderPositionEvent.trader_candidate_id == trader_id
+            )
+        ).scalar_one()
+        assert persisted_close.event_type == "FULL_CLOSE"
+        assert event_count(session, trader_id) == 1
+    finally:
+        session.close()
+        cleanup_session = session_factory()
+        cleanup_session.execute(
+            delete(TraderCandidate).where(
+                TraderCandidate.id == trader_id
+            )
+        )
+        cleanup_session.commit()
+        cleanup_session.close()
