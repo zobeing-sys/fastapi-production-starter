@@ -123,25 +123,34 @@ def check_lock(connection, backend_pid: int) -> None:
         raise RuntimeError("Position worker lost advisory-lock connection")
 
 
+def advisory_lock_is_held(connection, backend_pid: int, lock_key: int) -> bool:
+    """Check granted PostgreSQL advisory-lock evidence for one backend."""
+    held = connection.execute(
+        text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_locks
+                WHERE locktype = 'advisory'
+                  AND granted
+                  AND pid = :pid
+                  AND CAST(classid AS bigint) = (
+                      (CAST(:key AS bigint) >> 32) & 4294967295
+                  )
+                  AND CAST(objid AS bigint) = (
+                      CAST(:key AS bigint) & 4294967295
+                  )
+                  AND objsubid = 1
+            )
+        """),
+        {"pid": backend_pid, "key": lock_key},
+    ).scalar_one()
+    return bool(held)
+
+
 def _lock_is_held(engine, backend_pid: int) -> bool:
     """Read PostgreSQL lock-table evidence for the lock-owning backend."""
     with engine.connect() as connection:
-        held = connection.execute(
-            text("""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM pg_locks
-                    WHERE locktype = 'advisory'
-                      AND granted
-                      AND pid = :pid
-                      AND classid::bigint = ((:key::bigint >> 32) & 4294967295)
-                      AND objid::bigint = (:key::bigint & 4294967295)
-                      AND objsubid = 1
-                )
-            """),
-            {"pid": backend_pid, "key": LOCK_KEY},
-        ).scalar_one()
-    return bool(held)
+        return advisory_lock_is_held(connection, backend_pid, LOCK_KEY)
 
 
 def publish_heartbeat(
@@ -221,7 +230,7 @@ def _heartbeat_loop(
             else:
                 last_error = None
         except Exception as exc:
-           # Fail closed if heartbeat or database evidence is lost.
+            # Fail closed if heartbeat or database evidence is lost.
             LOCK_LOST.set()
             last_error = f"{type(exc).__name__}: {exc}"[:500]
             LOG.exception("Position worker heartbeat failed")

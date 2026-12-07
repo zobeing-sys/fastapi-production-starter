@@ -15,11 +15,16 @@ import signal
 import time
 from datetime import datetime, timezone
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
-from app.workers.position_monitor_worker import LOCK_KEY, ROLE, WORKER_ID
+from app.workers.position_monitor_worker import (
+    LOCK_KEY,
+    ROLE,
+    WORKER_ID,
+    advisory_lock_is_held,
+)
 
 LOG = logging.getLogger("fomocopy.position_watchdog")
 WATCHDOG_INTERVAL_SECONDS = 10
@@ -77,21 +82,7 @@ def inspect_worker(engine) -> dict:
         if row is not None and isinstance(row["metadata"], dict):
             lock_pid = row["metadata"].get("lock_backend_pid")
         if isinstance(lock_pid, int) and not isinstance(lock_pid, bool):
-            lock_held = bool(
-                connection.execute(
-                    text("""
-                        SELECT EXISTS (
-                            SELECT 1 FROM pg_locks
-                            WHERE locktype = 'advisory' AND granted
-                              AND pid = :pid
-                              AND classid::bigint = ((:key::bigint >> 32) & 4294967295)
-                              AND objid::bigint = (:key::bigint & 4294967295)
-                              AND objsubid = 1
-                        )
-                    """),
-                    {"pid": lock_pid, "key": LOCK_KEY},
-                ).scalar_one()
-            )
+            lock_held = advisory_lock_is_held(connection, lock_pid, LOCK_KEY)
     state, reason = classify_worker(row, lock_held)
     return {
         "state": state,
