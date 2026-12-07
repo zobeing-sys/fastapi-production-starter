@@ -13,6 +13,9 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, sta
 from pydantic import BaseModel, Field
 
 from app.core.dependencies import verify_backend_bearer_token
+from app.core.watchlist_signature import (
+    verify_watchlist_owner_signature,
+)
 from app.services.trader_watchlist_service import (
     WatchlistEntryNotFound,
     WatchlistError,
