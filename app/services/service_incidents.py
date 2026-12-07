@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -11,7 +12,14 @@ from sqlalchemy import text
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
 
 
-def _audit(connection, *, action: str, target: str, before: dict | None, after: dict) -> None:
+def _audit(
+    connection,
+    *,
+    action: str,
+    target: str,
+    before: dict | None,
+    after: dict,
+) -> None:
     connection.execute(
         text("""
             INSERT INTO audit_events
@@ -23,15 +31,21 @@ def _audit(connection, *, action: str, target: str, before: dict | None, after: 
         {
             "action": action,
             "target": target,
-            "before": before,
-            "after": after,
+            "before": json.dumps(before) if before is not None else None,
+            "after": json.dumps(after),
         },
     )
 
 
-def open_or_observe_incident(connection, *, service: str, incident_type: str,
-                             severity: str, evidence: dict,
-                             observed_at: datetime | None = None) -> UUID:
+def open_or_observe_incident(
+    connection,
+    *,
+    service: str,
+    incident_type: str,
+    severity: str,
+    evidence: dict,
+    observed_at: datetime | None = None,
+) -> UUID:
     """Atomically create an incident or update its unresolved occurrence."""
     stamp = observed_at or datetime.now(UTC)
     incident_key = f"{service}:{incident_type}"
@@ -62,7 +76,12 @@ def open_or_observe_incident(connection, *, service: str, incident_type: str,
                     updated_at = :stamp
                 WHERE incident_id = :id
             """),
-            {"stamp": stamp, "count": count, "evidence": merged, "id": row["incident_id"]},
+            {
+                "stamp": stamp,
+                "count": count,
+                "evidence": json.dumps(merged),
+                "id": row["incident_id"],
+            },
         )
         return row["incident_id"]
 
@@ -84,7 +103,7 @@ def open_or_observe_incident(connection, *, service: str, incident_type: str,
             "type": incident_type,
             "severity": severity,
             "stamp": stamp,
-            "evidence": evidence,
+            "evidence": json.dumps(evidence),
         },
     )
     _audit(
@@ -92,15 +111,25 @@ def open_or_observe_incident(connection, *, service: str, incident_type: str,
         action="incident_opened",
         target=str(incident_id),
         before=None,
-        after={"incident_key": incident_key, "service": service,
-               "incident_type": incident_type, "severity": severity,
-               "lifecycle_status": "OPEN", "evidence": evidence},
+        after={
+            "incident_key": incident_key,
+            "service": service,
+            "incident_type": incident_type,
+            "severity": severity,
+            "lifecycle_status": "OPEN",
+            "evidence": evidence,
+        },
     )
     return incident_id
 
 
-def resolve_verified_incidents(connection, *, service: str, evidence: dict,
-                                resolved_at: datetime | None = None) -> int:
+def resolve_verified_incidents(
+    connection,
+    *,
+    service: str,
+    evidence: dict,
+    resolved_at: datetime | None = None,
+) -> int:
     """Resolve open/acknowledged incidents only on positive recovery evidence."""
     stamp = resolved_at or datetime.now(UTC)
     rows = connection.execute(
@@ -115,6 +144,7 @@ def resolve_verified_incidents(connection, *, service: str, evidence: dict,
     ).mappings().all()
     for row in rows:
         prior = row["evidence"] if isinstance(row["evidence"], dict) else {}
+        resolved_evidence = {**prior, "recovery": evidence}
         connection.execute(
             text("""
                 UPDATE service_incidents
@@ -123,8 +153,11 @@ def resolve_verified_incidents(connection, *, service: str, evidence: dict,
                     evidence = CAST(:evidence AS jsonb), updated_at = :stamp
                 WHERE incident_id = :id
             """),
-            {"stamp": stamp, "evidence": {**prior, "recovery": evidence},
-             "id": row["incident_id"]},
+            {
+                "stamp": stamp,
+                "evidence": json.dumps(resolved_evidence),
+                "id": row["incident_id"],
+            },
         )
         _audit(
             connection,
@@ -136,8 +169,13 @@ def resolve_verified_incidents(connection, *, service: str, evidence: dict,
     return len(rows)
 
 
-def transition_incident(engine, incident_id: UUID, lifecycle_status: str,
-                        *, actor_id: str) -> dict:
+def transition_incident(
+    engine,
+    incident_id: UUID,
+    lifecycle_status: str,
+    *,
+    actor_id: str,
+) -> dict:
     """Acknowledge an incident or explicitly flag it for review."""
     if lifecycle_status not in {"ACKNOWLEDGED", "REQUIRES_REVIEW"}:
         raise ValueError("Unsupported manual incident lifecycle transition")
@@ -151,7 +189,9 @@ def transition_incident(engine, incident_id: UUID, lifecycle_status: str,
         ).mappings().first()
         if row is None:
             raise LookupError("Incident not found")
-        if row["lifecycle_status"] not in {"OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW"}:
+        if row["lifecycle_status"] not in {
+            "OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW"
+        }:
             raise ValueError("Resolved incidents cannot be transitioned")
         old = row["lifecycle_status"]
         if old != lifecycle_status:
@@ -164,8 +204,11 @@ def transition_incident(engine, incident_id: UUID, lifecycle_status: str,
             )
             _audit(
                 connection,
-                action=("incident_acknowledged" if lifecycle_status == "ACKNOWLEDGED"
-                        else "incident_requires_review"),
+                action=(
+                    "incident_acknowledged"
+                    if lifecycle_status == "ACKNOWLEDGED"
+                    else "incident_requires_review"
+                ),
                 target=str(incident_id),
                 before={"lifecycle_status": old},
                 after={"lifecycle_status": lifecycle_status, "actor_id": actor_id},
@@ -208,8 +251,9 @@ def global_health_evidence(connection) -> dict:
         heartbeat = worker["heartbeat_at"]
         if heartbeat is not None and heartbeat.tzinfo is None:
             heartbeat = heartbeat.replace(tzinfo=UTC)
-        heartbeat_age = ((datetime.now(UTC) - heartbeat).total_seconds()
-                         if heartbeat else None)
+        heartbeat_age = (
+            (datetime.now(UTC) - heartbeat).total_seconds() if heartbeat else None
+        )
         metadata = worker["metadata"] if isinstance(worker["metadata"], dict) else {}
         pid = metadata.get("lock_backend_pid")
         lock_held = False
@@ -217,10 +261,15 @@ def global_health_evidence(connection) -> dict:
             lock_held = bool(connection.execute(
                 text("""
                     SELECT EXISTS (
-                        SELECT 1 FROM pg_locks
+                        SELECT 1
+                        FROM pg_locks
                         WHERE locktype = 'advisory' AND granted AND pid = :pid
-                          AND CAST(classid AS bigint) = ((CAST(:key AS bigint) >> 32) & 4294967295)
-                          AND CAST(objid AS bigint) = (CAST(:key AS bigint) & 4294967295)
+                          AND CAST(classid AS bigint) = (
+                              (CAST(:key AS bigint) >> 32) & 4294967295
+                          )
+                          AND CAST(objid AS bigint) = (
+                              CAST(:key AS bigint) & 4294967295
+                          )
                           AND objsubid = 1
                     )
                 """), {"pid": pid, "key": 74021002}
@@ -237,7 +286,11 @@ def global_health_evidence(connection) -> dict:
               AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
         """)
     ).scalar_one()
-    state = "HEALTHY" if worker_state == "ACTIVE" and lock_held and critical_count == 0 else "DEGRADED"
+    state = (
+        "HEALTHY"
+        if worker_state == "ACTIVE" and lock_held and critical_count == 0
+        else "DEGRADED"
+    )
     evidence = {
         "state": state,
         "position_worker_state": worker_state,
