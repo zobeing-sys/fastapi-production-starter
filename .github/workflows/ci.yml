@@ -115,3 +115,6 @@ jobs:
       - name: Run Watchlist PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_trader_watchlist_integration.py
+                - name: Run Position Worker safety tests
+        run: |
+          python -m pytest -v tests/test_position_monitor_worker.py
