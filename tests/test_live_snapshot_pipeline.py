@@ -168,7 +168,7 @@ def test_hyperliquid_interruption_preserves_postgres_baseline(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
-    observed_at = datetime.now(timezone.utc)
+    observed_at = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=observed_at)
 
     initialized = process_account_snapshot(session, initial)
