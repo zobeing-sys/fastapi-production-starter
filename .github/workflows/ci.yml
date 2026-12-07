@@ -124,3 +124,7 @@ jobs:
         run: |
           python -m pytest -v tests/test_position_backfill_recovery.py
 
+      - name: Run Position Worker Heartbeat Watchdog tests
+        run: |
+          python -m pytest -v tests/test_position_worker_watchdog.py
+
