@@ -12,7 +12,7 @@ NO FUNDS MOVEMENT.
 """
 
 import json
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from urllib.error import URLError
 from uuid import uuid4
@@ -46,6 +46,7 @@ from app.services.position_snapshot_processor import (
 @pytest.fixture
 def live_test_session(migrated_postgres):
     """Use only the disposable PostgreSQL supplied by conftest.py."""
+
     engine = create_engine_from_settings(migrated_postgres)
     factory = create_session_factory(engine)
     session = factory()
@@ -94,9 +95,14 @@ def create_test_candidate(session):
             )
             """
         ),
-        {"id": trader_id, "wallet": wallet},
+        {
+            "id": trader_id,
+            "wallet": wallet,
+        },
     )
+
     session.flush()
+
     return trader_id, wallet
 
 
@@ -117,12 +123,16 @@ def make_snapshot(wallet, *, observed_at, size="2"):
 
 
 def baseline_state(session, trader_id):
-    """Capture stable row identity and values, including the snapshot PK."""
+    """Capture stable row identity and values, including snapshot PK."""
+
     rows = session.execute(
         select(TraderPositionSnapshot)
-        .where(TraderPositionSnapshot.trader_candidate_id == trader_id)
+        .where(
+            TraderPositionSnapshot.trader_candidate_id == trader_id
+        )
         .order_by(TraderPositionSnapshot.asset)
     ).scalars()
+
     return tuple(
         (
             row.id,
@@ -141,13 +151,17 @@ def event_count(session, trader_id):
     return session.scalar(
         select(func.count())
         .select_from(TraderPositionEvent)
-        .where(TraderPositionEvent.trader_candidate_id == trader_id)
+        .where(
+            TraderPositionEvent.trader_candidate_id == trader_id
+        )
     )
 
 
 def observe_with_fetch(session, wallet):
-    """Mirror the safe boundary: process only a successfully fetched snapshot."""
+    """Process only a successfully fetched public snapshot."""
+
     snapshot = fetch_account_snapshot(wallet)
+
     return process_account_snapshot(session, snapshot)
 
 
@@ -168,6 +182,7 @@ def test_hyperliquid_interruption_preserves_postgres_baseline(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
+
     observed_at = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=observed_at)
 
@@ -176,7 +191,9 @@ def test_hyperliquid_interruption_preserves_postgres_baseline(
 
     assert initialized["initialized"] is True
     assert initialized["position_count"] == 1
+
     baseline_before = baseline_state(session, trader_id)
+
     assert len(baseline_before) == 1
     assert event_count(session, trader_id) == 0
 
@@ -187,23 +204,36 @@ def test_hyperliquid_interruption_preserves_postgres_baseline(
         raise TimeoutError("mocked /info timeout")
 
     if failure == "unavailable":
-        monkeypatch.setattr(hyperliquid, "urlopen", unavailable)
+        monkeypatch.setattr(
+            hyperliquid,
+            "urlopen",
+            unavailable,
+        )
+
     elif failure == "timeout":
-        monkeypatch.setattr(hyperliquid, "urlopen", timeout)
+        monkeypatch.setattr(
+            hyperliquid,
+            "urlopen",
+            timeout,
+        )
+
     else:
         monkeypatch.setattr(
             hyperliquid,
             "urlopen",
-            lambda *_args, **_kwargs: MockResponse(b"{ malformed json"),
+            lambda *_args, **_kwargs: MockResponse(
+                b"{ malformed json"
+            ),
         )
 
-    # A failed fetch propagates before the processor can write anything.
     with pytest.raises(RuntimeError, match=message):
         observe_with_fetch(session, wallet)
 
     session.flush()
+
     assert baseline_state(session, trader_id) == baseline_before
     assert event_count(session, trader_id) == 0
+
     assert session.scalar(
         select(func.count())
         .select_from(TraderPositionEvent)
@@ -212,6 +242,7 @@ def test_hyperliquid_interruption_preserves_postgres_baseline(
             TraderPositionEvent.event_type == "FULL_CLOSE",
         )
     ) == 0
+
     assert session.scalar(
         select(func.count())
         .select_from(TraderPositionMonitorState)
@@ -228,17 +259,26 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
+
     initial_time = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=initial_time)
 
     initialized = process_account_snapshot(session, initial)
     session.flush()
+
     baseline_before = baseline_state(session, trader_id)
+
     assert initialized["initialized"] is True
     assert len(baseline_before) == 1
 
     recovered_time = initial_time + timedelta(seconds=1)
-    monkeypatch.setattr(hyperliquid, "utc_now", lambda: recovered_time)
+
+    monkeypatch.setattr(
+        hyperliquid,
+        "utc_now",
+        lambda: recovered_time,
+    )
+
     valid_payload = {
         "assetPositions": [
             {
@@ -250,6 +290,7 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
             }
         ]
     }
+
     monkeypatch.setattr(
         hyperliquid,
         "urlopen",
@@ -266,10 +307,13 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
     assert result["position_count"] == 1
 
     recovered_baseline = baseline_state(session, trader_id)
+
     assert len(recovered_baseline) == 1
     assert recovered_baseline[0][1:5] == baseline_before[0][1:5]
     assert recovered_baseline[0][6] == recovered_time
+
     assert event_count(session, trader_id) == 0
+
     assert session.scalar(
         select(func.count())
         .select_from(TraderPositionEvent)
@@ -279,7 +323,6 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
         )
     ) == 0
 
-    # Replaying an identical successful observation is stale and idempotent.
     replay = process_account_snapshot(
         session,
         AccountSnapshot(
@@ -296,6 +339,7 @@ def test_valid_snapshot_recovers_without_duplicate_or_close_events(
             observed_at=recovered_time,
         ),
     )
+
     assert replay["observation_status"] == "REJECTED_STALE"
     assert event_count(session, trader_id) == 0
 
@@ -306,29 +350,40 @@ def test_processing_failure_rolls_back_events_and_snapshot_replacement(
 ):
     session = live_test_session
     trader_id, wallet = create_test_candidate(session)
-   initial_time = datetime.now(UTC)
+
+    initial_time = datetime.now(UTC)
     initial = make_snapshot(wallet, observed_at=initial_time)
 
     process_account_snapshot(session, initial)
     session.commit()
+
     baseline_before = baseline_state(session, trader_id)
+
     assert len(baseline_before) == 1
 
-    # A valid empty snapshot would normally produce FULL_CLOSE. Force a
-    # failure after the processor flushes to verify atomic transaction rollback.
+    # A valid empty snapshot would normally produce FULL_CLOSE.
+    # Force a failure to verify atomic transaction rollback.
+
     closing_snapshot = AccountSnapshot(
         wallet=wallet,
         positions=(),
         source_time_ms=None,
         observed_at=initial_time + timedelta(seconds=1),
     )
-    with pytest.raises(RuntimeError, match="forced processing failure"):
+
+    with pytest.raises(
+        RuntimeError,
+        match="forced processing failure",
+    ):
         process_account_snapshot(session, closing_snapshot)
+
         raise RuntimeError("forced processing failure")
 
     session.rollback()
+
     assert baseline_state(session, trader_id) == baseline_before
     assert event_count(session, trader_id) == 0
+
     assert session.scalar(
         select(func.count())
         .select_from(TraderPositionEvent)
@@ -338,8 +393,12 @@ def test_processing_failure_rolls_back_events_and_snapshot_replacement(
         )
     ) == 0
 
-    # Remove this test's committed setup row from the isolated CI database.
+    # Remove committed test data from isolated CI PostgreSQL.
+
     session.execute(
-        delete(TraderCandidate).where(TraderCandidate.id == trader_id)
+        delete(TraderCandidate).where(
+            TraderCandidate.id == trader_id
+        )
     )
+
     session.commit()
