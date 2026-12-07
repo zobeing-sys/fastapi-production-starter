@@ -12,7 +12,7 @@ NO FUNDS MOVEMENT.
 """
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from urllib.error import URLError
 from uuid import uuid4
