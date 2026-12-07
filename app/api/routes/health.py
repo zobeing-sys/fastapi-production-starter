@@ -40,6 +40,7 @@ def websocket_evidence(request: Request) -> dict:
         "heartbeat_at": None,
         "last_message_at": None,
         "message_count": 0,
+        "feed_age_seconds": None,
     }
     try:
         with request.app.state.engine.connect() as db:
@@ -78,6 +79,7 @@ def websocket_evidence(request: Request) -> dict:
         now = datetime.now(UTC)
         heartbeat_age = (now - heartbeat).total_seconds()
         message_age = (now - last_message).total_seconds()
+        result["feed_age_seconds"] = max(0, int(message_age))
         result["connected"] = (
             row["worker_state"] == "ACTIVE"
             and row["connection_state"] == "CONNECTED"
@@ -89,6 +91,55 @@ def websocket_evidence(request: Request) -> dict:
     except Exception:
         return result
     return result
+
+
+def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
+    """Build truthful, fail-closed foundation health without unsupported claims."""
+    global_state = global_evidence.get("state", "UNAVAILABLE")
+    database_status = global_evidence.get("database_status", "UNAVAILABLE")
+    worker_state = global_evidence.get("position_worker_state", "UNVERIFIED")
+    watchdog_status = global_evidence.get("watchdog_status", "UNVERIFIED")
+    lock_held = global_evidence.get("authoritative_lock_held") is True
+    websocket_connected = websocket.get("connected") is True
+    critical_count = global_evidence.get("unresolved_critical_incidents")
+    healthy = (
+        global_state == "HEALTHY"
+        and database_status == "CONNECTED"
+        and worker_state == "ACTIVE"
+        and watchdog_status == "CONNECTED"
+        and lock_held
+        and websocket_connected
+        and isinstance(critical_count, int)
+        and not isinstance(critical_count, bool)
+        and critical_count == 0
+    )
+    feed_age = websocket.get("feed_age_seconds")
+    return {
+        "status": "healthy" if healthy else "degraded",
+        "service": SERVICE_NAME,
+        "authentication": "service-token",
+        "trading": "disabled",
+        "backend_status": global_state,
+        "database_status": database_status,
+        "websocket_status": "CONNECTED" if websocket_connected else "UNVERIFIED",
+        "feed_freshness": (
+            f"FRESH ({feed_age}s)" if websocket_connected and feed_age is not None
+            else "STALE" if websocket.get("last_message_at") else "UNVERIFIED"
+        ),
+        "source_state_status": "UNVERIFIED",
+        "reconciliation_status": "UNVERIFIED",
+        "watchdog_status": watchdog_status,
+        "asset_risk_service_status": "NOT_AVAILABLE",
+        "clock_health": "UNVERIFIED",
+        "execution_readiness": "DISABLED",
+        "last_good_sync_at": "NOT_AVAILABLE",
+        "critical_incident_count": (
+            critical_count if isinstance(critical_count, int) else "UNAVAILABLE"
+        ),
+        "authoritative_lock_held": lock_held,
+        "position_worker_state": worker_state,
+        "checked_at": utc_now_string(),
+    }
 
 
 @router.get("/health")
@@ -152,19 +203,23 @@ def health_ready(request: Request, response: Response) -> dict:
 
 
 @router.get("/health/trading", dependencies=[Depends(verify_backend_bearer_token)])
-def health_trading(request: Request) -> dict[str, str]:
-    evidence = websocket_evidence(request)
-    return {
-        "status": "ok",
-        "service": SERVICE_NAME,
-        "authentication": "service-token",
-        "trading": "disabled",
-        "database_status": "ok" if database_ok(request) else "unreachable",
-        "nansen_status": nansen_status(request),
-        "websocket_status": "connected" if evidence["connected"] else "disconnected",
-        "new_risk_status": "NOT_IMPLEMENTED_YET",
-        "checked_at": utc_now_string(),
-    }
+def health_trading(request: Request) -> dict:
+    """Authenticated foundation evidence; execution remains disabled."""
+    websocket = websocket_evidence(request)
+    try:
+        with request.app.state.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+            evidence = global_health_evidence(connection)
+    except Exception:
+        evidence = {
+            "state": "UNAVAILABLE",
+            "database_status": "UNAVAILABLE",
+            "position_worker_state": "UNVERIFIED",
+            "watchdog_status": "UNVERIFIED",
+            "authoritative_lock_held": False,
+            "unresolved_critical_incidents": "UNAVAILABLE",
+        }
+    return trading_health_payload(evidence, websocket)
 
 
 def normalize_version(version: str) -> str:
