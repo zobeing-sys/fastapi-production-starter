@@ -140,6 +140,13 @@ def request_watchlist_monitoring(
 ) -> dict:
     """Reserve a slot after explicit user authorization; does not start monitoring."""
     _require_authorized(payload)
+        
+    verify_watchlist_owner_signature(
+        request,
+        payload.owner_id,
+        request.app.state.settings.watchlist_signing_secret,
+    )
+   
     try:
         with request.app.state.session_factory.begin() as session:
             result = request_monitoring(
@@ -166,6 +173,13 @@ def request_watchlist_activation(
 ) -> dict:
     """Queue activation as SUBSCRIBING; only the observer may confirm ACTIVE."""
     _require_authorized(payload)
+    
+    verify_watchlist_owner_signature(
+        request,
+        payload.owner_id,
+        request.app.state.settings.watchlist_signing_secret,
+    )
+   
     try:
         with request.app.state.session_factory.begin() as session:
             result = transition_monitoring(
@@ -199,6 +213,13 @@ def request_watchlist_release(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Explicit user authorization is required",
         )
+
+        verify_watchlist_owner_signature(
+        request,
+        owner_id,
+        request.app.state.settings.watchlist_signing_secret,
+    )
+    
     try:
         with request.app.state.session_factory.begin() as session:
             result = release_monitoring(session, owner_id=owner_id, wallet=wallet)
