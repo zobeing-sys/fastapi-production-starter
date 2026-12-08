@@ -69,6 +69,8 @@ class Settings(BaseSettings):
         min_length=MIN_BACKEND_SERVICE_TOKEN_LENGTH
     )
 
+    watchlist_signing_secret: str = ""
+
     cors_origins: str = ""
     port: int = Field(default=8000, gt=0)
 
