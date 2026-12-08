@@ -92,6 +92,7 @@ jobs:
           python -m ruff check app/models/trader_watchlist.py
           python -m ruff check app/services/trader_watchlist_service.py
           python -m ruff check app/workers/position_monitor_worker.py
+          python -m ruff check app/core/watchlist_signature.py
 
       - name: Apply migrations
         run: |

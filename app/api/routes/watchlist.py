@@ -7,6 +7,11 @@ Durable monitoring consent is recorded only after BOTH the Base44 owner
 signature has been verified AND the owner explicitly authorized monitoring.
 Consent is never inferred from FOLLOW or from a watchlist status, and
 monitoring never authorizes trading.
+
+Consent-bearing POST routes require a v2 owner signature, which binds the
+SHA-256 of the exact request body (and therefore ``explicitly_authorized``)
+to the owner, method, path, query and timestamp. v1 signatures are accepted
+only on bodyless GET and DELETE routes. See app/core/watchlist_signature.py.
 """
 
 from __future__ import annotations
@@ -49,6 +54,14 @@ class WatchlistAuthorization(BaseModel):
 
     owner_id: str = Field(min_length=1, max_length=128)
     explicitly_authorized: bool
+
+
+async def _raw_body(request: Request) -> bytes:
+    """Exact request body bytes; cached, so JSON parsing sees the same bytes."""
+    return await request.body()
+
+
+RawBody = Annotated[bytes, Depends(_raw_body)]
 
 
 def _require_authorized(payload: WatchlistAuthorization) -> None:
@@ -155,20 +168,23 @@ def request_watchlist_monitoring(
     wallet: str,
     request: Request,
     payload: Annotated[WatchlistAuthorization, Body()],
+    raw_body: RawBody,
 ) -> dict:
     """Record explicit consent and reserve a slot; does not start monitoring.
 
-    Consent is persisted only after the owner signature is verified and the
-    owner explicitly authorized monitoring. Consent and slot reservation
-    commit atomically: if the slot cannot be reserved, no consent is stored.
+    Consent is persisted only after a v2 owner signature over the exact body
+    is verified and the owner explicitly authorized monitoring. Consent and
+    slot reservation commit atomically: if the slot cannot be reserved, no
+    consent is stored.
     """
-    _require_authorized(payload)
-
     verify_watchlist_owner_signature(
         request,
         payload.owner_id,
         request.app.state.settings.watchlist_signing_secret,
+        body=raw_body,
     )
+
+    _require_authorized(payload)
 
     try:
         with request.app.state.session_factory.begin() as session:
@@ -199,19 +215,22 @@ def request_watchlist_activation(
     wallet: str,
     request: Request,
     payload: Annotated[WatchlistAuthorization, Body()],
+    raw_body: RawBody,
 ) -> dict:
     """Queue activation as SUBSCRIBING; only the observer may confirm ACTIVE.
 
-    Activation never grants consent: it requires durable consent recorded
-    by an earlier explicit request, and fails closed after revocation.
+    Requires a v2 owner signature over the exact body. Activation never
+    grants consent: it requires durable consent recorded by an earlier
+    explicit request, and fails closed after revocation.
     """
-    _require_authorized(payload)
-
     verify_watchlist_owner_signature(
         request,
         payload.owner_id,
         request.app.state.settings.watchlist_signing_secret,
+        body=raw_body,
     )
+
+    _require_authorized(payload)
 
     try:
         with request.app.state.session_factory.begin() as session:
@@ -245,17 +264,18 @@ def request_watchlist_release(
     Consent revocation is durable and immediate: the worker will not fetch or
     persist observations for this wallet once this transaction commits.
     """
-    if not explicitly_authorized:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Explicit user authorization is required",
-        )
-
+    # Bodyless route: v1 (legacy) or v2. The flag is in the signed query.
     verify_watchlist_owner_signature(
         request,
         owner_id,
         request.app.state.settings.watchlist_signing_secret,
     )
+
+    if not explicitly_authorized:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit user authorization is required",
+        )
 
     try:
         with request.app.state.session_factory.begin() as session:
