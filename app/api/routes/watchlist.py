@@ -93,6 +93,12 @@ def _enrich_entry(entry: dict) -> dict:
 
 
 def _list_for_owner(request: Request, owner_id: str) -> dict:
+    verify_watchlist_owner_signature(
+        request,
+        owner_id,
+        request.app.state.settings.watchlist_signing_secret,
+    )
+
     with request.app.state.session_factory() as session:
         result = list_watchlist(session, owner_id)
     return {
