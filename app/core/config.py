@@ -36,7 +36,7 @@ WEAK_JWT_SECRETS = frozenset(
 
 MIN_PRODUCTION_JWT_SECRET_LENGTH = 32
 MIN_BACKEND_SERVICE_TOKEN_LENGTH = 32
-
+watchlist_signing_secret: str = ""
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and optional `.env`."""
@@ -68,6 +68,8 @@ class Settings(BaseSettings):
     backend_service_token: str = Field(
         min_length=MIN_BACKEND_SERVICE_TOKEN_LENGTH
     )
+
+    watchlist_signing_secret: str = ""
 
     cors_origins: str = ""
     port: int = Field(default=8000, gt=0)
