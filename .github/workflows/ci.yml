@@ -74,6 +74,7 @@ jobs:
           python -m py_compile app/services/trader_watchlist_service.py
           python -m py_compile app/workers/position_monitor_worker.py
           python -m py_compile alembic/versions/0012_trader_watchlist.py
+          python -m py_compile alembic/versions/0016_watchlist_monitoring_consent.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -115,6 +116,7 @@ jobs:
       - name: Run Watchlist PostgreSQL integration tests
         run: |
           python -m pytest -v tests/test_trader_watchlist_integration.py
+          python -m pytest -v tests/test_watchlist_consent_migration.py
 
       - name: Run Position Worker safety tests
         run: |

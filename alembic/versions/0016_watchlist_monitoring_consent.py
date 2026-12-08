@@ -1,15 +1,22 @@
 """Add explicit watchlist monitoring consent.
 
-Revision ID: 0016_watchlist_monitoring_consent
+Revision ID: 0016_watchlist_consent
 Revises: 0015_service_incidents
+
+The revision ID must fit alembic_version.version_num (VARCHAR(32)).
+
+Existing watchlist rows are NOT granted consent: monitoring_authorized
+defaults to FALSE, so legacy ACTIVE rows stop being observed until the
+owner explicitly authorizes monitoring again. No data is deleted.
+
+FOLLOW != MONITORING. MONITORING != TRADING.
 """
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
-
-revision = "0016_watchlist_monitoring_consent"
-down_revision = "0015_service_incidents"
+revision: str = "0016_watchlist_consent"
+down_revision: str | None = "0015_service_incidents"
 branch_labels = None
 depends_on = None
 

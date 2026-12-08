@@ -24,7 +24,6 @@ from app.models.trader_watchlist import (
     TraderWatchlist,
 )
 
-
 RESERVED_STATES = frozenset(
     {
         "REQUESTED",
@@ -314,6 +313,91 @@ def list_watchlist(
     }
 
 
+def grant_monitoring_consent(
+    session: Session,
+    *,
+    owner_id: str,
+    wallet: str,
+) -> dict[str, Any]:
+    """
+    Durably record explicit owner consent for read-only monitoring.
+
+    The caller must have authenticated the owner AND received an explicit
+    monitoring authorization from that owner before calling this.
+    Consent is never inferred from FOLLOW or from a watchlist status.
+
+    Granting consent does not reserve a slot or start monitoring.
+
+    A revoked authorization whose slot is still held (RELEASING) cannot be
+    re-granted until the worker confirms the release, so a revocation can
+    never be silently undone mid-release.
+    """
+
+    owner = normalize_owner(owner_id)
+    wallet = normalize_wallet(wallet)
+
+    lock_owner(session, owner)
+
+    trader = get_trader(session, wallet)
+
+    entry = get_entry(
+        session,
+        owner,
+        trader.id,
+    )
+
+    now = utc_now()
+
+    if entry is None:
+        entry = TraderWatchlist(
+            owner_id=owner,
+            trader_candidate_id=trader.id,
+            wallet_address=wallet,
+            status="AVAILABLE",
+            slot_number=None,
+            monitoring_authorized=True,
+            consent_granted_at=now,
+            consent_revoked_at=None,
+            last_state_change_at=now,
+        )
+        session.add(entry)
+        session.flush()
+
+        return {
+            "changed": True,
+            "entry": serialize_entry(entry),
+            "trading": "disabled",
+        }
+
+    if has_monitoring_consent(entry):
+        return {
+            "changed": False,
+            "entry": serialize_entry(entry),
+            "trading": "disabled",
+        }
+
+    if entry.status == "RELEASING" or (
+        entry.consent_revoked_at is not None
+        and entry.slot_number is not None
+    ):
+        raise WatchlistStateConflict(
+            "Revoked monitoring must finish releasing "
+            "before consent can be granted again"
+        )
+
+    entry.monitoring_authorized = True
+    entry.consent_granted_at = now
+    entry.consent_revoked_at = None
+
+    session.flush()
+
+    return {
+        "changed": True,
+        "entry": serialize_entry(entry),
+        "trading": "disabled",
+    }
+
+
 def request_monitoring(
     session: Session,
     *,
@@ -346,34 +430,33 @@ def request_monitoring(
         None,
     )
 
-    if existing is not None:
-        require_monitoring_consent(existing)
-
-        if existing.status in RESERVED_STATES:
-            return {
-                "changed": False,
-                "entry": serialize_entry(existing),
-                "trading": "disabled",
-            }
-
-        if existing.status not in {
-            "AVAILABLE",
-            "RELEASED",
-            "FAILED",
-        }:
-            raise WatchlistInvalidTransition(
-                "Monitoring request not allowed"
-            )
-
-        if existing.slot_number is not None:
-            raise WatchlistStateConflict(
-                "Existing slot must be released first"
-            )
-
-    else:
+    if existing is None:
         raise WatchlistConsentRequired(
             "Monitoring consent must be granted "
             "before creating a monitoring request"
+        )
+
+    require_monitoring_consent(existing)
+
+    if existing.status in RESERVED_STATES:
+        return {
+            "changed": False,
+            "entry": serialize_entry(existing),
+            "trading": "disabled",
+        }
+
+    if existing.status not in {
+        "AVAILABLE",
+        "RELEASED",
+        "FAILED",
+    }:
+        raise WatchlistInvalidTransition(
+            "Monitoring request not allowed"
+        )
+
+    if existing.slot_number is not None:
+        raise WatchlistStateConflict(
+            "Existing slot must be released first"
         )
 
     used = {
@@ -523,7 +606,11 @@ def transition_monitoring(
         "changed": True,
         "previous_status": previous,
         "entry": serialize_entry(entry),
-        "trading": "elease_monitoring(
+        "trading": "disabled",
+    }
+
+
+def release_monitoring(
     session: Session,
     *,
     owner_id: str,
@@ -532,7 +619,11 @@ def transition_monitoring(
     """
     Revoke monitoring authorization immediately.
 
-    Slot remains reserved until release confirmation.
+    Consent is revoked durably in the same transaction, so the worker
+    stops observing before the slot is released. The slot remains
+    reserved until the worker confirms the release.
+
+    The caller must authenticate the owner.
     """
 
     owner = normalize_owner(owner_id)

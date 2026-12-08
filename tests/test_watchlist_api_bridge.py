@@ -552,3 +552,228 @@ def test_cross_owner_signature_is_rejected(
     )
 
     assert response.status_code == 401
+
+
+# --- Explicit monitoring consent through the authenticated API -------------
+
+
+def stored_entry(factory, owner, wallet):
+    with factory() as session:
+        return session.execute(
+            select(TraderWatchlist).where(
+                TraderWatchlist.owner_id == owner,
+                TraderWatchlist.wallet_address == wallet,
+            )
+        ).scalar_one_or_none()
+
+
+@pytest.mark.integration
+def test_consent_persisted_only_after_authenticated_authorization(
+    bridge,
+    test_wallets,
+):
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+    wallet = test_wallets[0]
+    path = f"/service/watchlist/{wallet}/request"
+
+    # Bearer token only, no owner signature: rejected, nothing stored.
+    unsigned = client.post(
+        path,
+        headers={"Authorization": f"Bearer {token}"},
+        json=payload(owner),
+    )
+    assert unsigned.status_code == 401
+    assert stored_entry(factory, owner, wallet) is None
+
+    # Signed, but the owner did not explicitly authorize: nothing stored.
+    denied = request_wallet(client, token, owner, wallet, authorized=False)
+    assert denied.status_code == 403
+    assert stored_entry(factory, owner, wallet) is None
+
+    granted = request_wallet(client, token, owner, wallet)
+    assert granted.status_code == 200
+    body = granted.json()
+    assert body["consent_granted"] is True
+    assert body["entry"]["monitoring_authorized"] is True
+    assert body["entry"]["consent_granted_at"] is not None
+    assert body["entry"]["status"] == "REQUESTED"
+    assert body["real_time_monitored"] is False
+    assert body["entry"]["trading_enabled"] is False
+    assert body["entry"]["copy_trading_enabled"] is False
+    assert body["trading"] == "disabled"
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.monitoring_authorized is True
+    assert entry.consent_granted_at is not None
+    assert entry.consent_revoked_at is None
+
+
+@pytest.mark.integration
+def test_wrong_owner_cannot_authorize_or_revoke_another_owner(
+    bridge,
+    test_wallets,
+):
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+    attacker = f"base44-{uuid4().hex}"
+    wallet = test_wallets[1]
+
+    assert request_wallet(client, token, owner, wallet).status_code == 200
+
+    # Attacker signs as themselves but claims the victim's owner_id.
+    path = f"/service/watchlist/{wallet}/request"
+    forged = client.post(
+        path,
+        headers=signed_headers(token, attacker, "POST", path),
+        json=payload(owner),
+    )
+    assert forged.status_code == 401
+
+    delete_path = f"/service/watchlist/{wallet}"
+    params = {"owner_id": owner, "explicitly_authorized": "true"}
+    forged_release = client.delete(
+        delete_path,
+        params=params,
+        headers=signed_headers(
+            token,
+            attacker,
+            "DELETE",
+            delete_path,
+            params,
+        ),
+    )
+    assert forged_release.status_code == 401
+
+    # Acting under their own identity only reaches their own entries.
+    own_release = release_wallet(client, token, attacker, wallet)
+    assert own_release.status_code == 404
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.status == "REQUESTED"
+    assert entry.monitoring_authorized is True
+    assert entry.consent_revoked_at is None
+    assert stored_entry(factory, attacker, wallet) is None
+
+
+@pytest.mark.integration
+def test_release_requires_owner_signature(
+    bridge,
+    test_wallets,
+):
+    """Regression: DELETE previously skipped owner-signature verification."""
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+    wallet = test_wallets[2]
+
+    assert request_wallet(client, token, owner, wallet).status_code == 200
+
+    unsigned = client.delete(
+        f"/service/watchlist/{wallet}",
+        params={"owner_id": owner, "explicitly_authorized": "true"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert unsigned.status_code == 401
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.status == "REQUESTED"
+    assert entry.monitoring_authorized is True
+
+
+@pytest.mark.integration
+def test_revoked_consent_cannot_reactivate_monitoring(
+    bridge,
+    test_wallets,
+):
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+    wallet = test_wallets[3]
+
+    assert request_wallet(client, token, owner, wallet).status_code == 200
+    assert activate_wallet(client, token, owner, wallet).status_code == 202
+
+    revoked = release_wallet(client, token, owner, wallet)
+    assert revoked.status_code == 200
+    assert revoked.json()["consent_revoked"] is True
+    assert revoked.json()["release_requested"] is True
+    assert revoked.json()["entry"]["monitoring_authorized"] is False
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.status == "RELEASING"
+    assert entry.monitoring_authorized is False
+    assert entry.consent_revoked_at is not None
+
+    reactivate = activate_wallet(client, token, owner, wallet)
+    assert reactivate.status_code == 403
+    assert reactivate.json()["detail"]["code"] == "MONITORING_CONSENT_REQUIRED"
+
+    # A new request cannot resurrect the slot while it is being released.
+    rerequest = request_wallet(client, token, owner, wallet)
+    assert rerequest.status_code == 409
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.status == "RELEASING"
+    assert entry.monitoring_authorized is False
+
+    # After the worker confirms release, a fresh explicit request works.
+    with factory.begin() as session:
+        confirm_release(session, owner_id=owner, wallet=wallet)
+
+    fresh = request_wallet(client, token, owner, wallet)
+    assert fresh.status_code == 200
+    assert fresh.json()["consent_granted"] is True
+    assert fresh.json()["entry"]["status"] == "REQUESTED"
+    assert fresh.json()["entry"]["consent_revoked_at"] is None
+
+
+@pytest.mark.integration
+def test_activation_never_grants_consent(
+    bridge,
+    test_wallets,
+):
+    """A reserved row without consent (e.g. pre-0016) cannot be activated."""
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+    wallet = test_wallets[4]
+
+    with factory.begin() as session:
+        candidate = session.execute(
+            select(TraderCandidate).where(
+                TraderCandidate.wallet_address == wallet
+            )
+        ).scalar_one()
+        session.add(
+            TraderWatchlist(
+                owner_id=owner,
+                trader_candidate_id=candidate.id,
+                wallet_address=wallet,
+                status="REQUESTED",
+                slot_number=1,
+            )
+        )
+
+    response = activate_wallet(client, token, owner, wallet)
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "MONITORING_CONSENT_REQUIRED"
+
+    entry = stored_entry(factory, owner, wallet)
+    assert entry.status == "REQUESTED"
+    assert entry.monitoring_authorized is False
+    assert entry.consent_granted_at is None
+
+
+@pytest.mark.integration
+def test_limit_rejection_does_not_persist_consent(
+    bridge,
+    test_wallets,
+):
+    client, factory, token = bridge
+    owner = f"base44-{uuid4().hex}"
+
+    for wallet in test_wallets[:10]:
+        assert request_wallet(client, token, owner, wallet).status_code == 200
+
+    rejected = request_wallet(client, token, owner, test_wallets[10])
+    assert rejected.status_code == 409
+    assert rejected.json()["detail"]["code"] == "WATCHLIST_LIMIT_REACHED"
+    assert stored_entry(factory, owner, test_wallets[10]) is None

@@ -2,6 +2,11 @@
 
 FOLLOW is intentionally independent from this watchlist. API requests can move
 entries to SUBSCRIBING, but only the authoritative observer can set ACTIVE.
+
+Durable monitoring consent is recorded only after BOTH the Base44 owner
+signature has been verified AND the owner explicitly authorized monitoring.
+Consent is never inferred from FOLLOW or from a watchlist status, and
+monitoring never authorizes trading.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from app.core.watchlist_signature import (
     verify_watchlist_owner_signature,
 )
 from app.services.trader_watchlist_service import (
+    WatchlistConsentRequired,
     WatchlistEntryNotFound,
     WatchlistError,
     WatchlistInvalidInput,
@@ -24,6 +30,7 @@ from app.services.trader_watchlist_service import (
     WatchlistLimitReached,
     WatchlistStateConflict,
     WatchlistTraderNotFound,
+    grant_monitoring_consent,
     list_watchlist,
     release_monitoring,
     request_monitoring,
@@ -57,6 +64,11 @@ def _raise_watchlist_error(exc: WatchlistError) -> None:
         raise HTTPException(status_code=404, detail="Trader not found in cache") from exc
     if isinstance(exc, WatchlistEntryNotFound):
         raise HTTPException(status_code=404, detail="Watchlist entry not found") from exc
+    if isinstance(exc, WatchlistConsentRequired):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "MONITORING_CONSENT_REQUIRED", "message": str(exc)},
+        ) from exc
     if isinstance(exc, WatchlistLimitReached):
         raise HTTPException(
             status_code=409,
@@ -144,17 +156,27 @@ def request_watchlist_monitoring(
     request: Request,
     payload: Annotated[WatchlistAuthorization, Body()],
 ) -> dict:
-    """Reserve a slot after explicit user authorization; does not start monitoring."""
+    """Record explicit consent and reserve a slot; does not start monitoring.
+
+    Consent is persisted only after the owner signature is verified and the
+    owner explicitly authorized monitoring. Consent and slot reservation
+    commit atomically: if the slot cannot be reserved, no consent is stored.
+    """
     _require_authorized(payload)
-        
+
     verify_watchlist_owner_signature(
         request,
         payload.owner_id,
         request.app.state.settings.watchlist_signing_secret,
     )
-   
+
     try:
         with request.app.state.session_factory.begin() as session:
+            consent = grant_monitoring_consent(
+                session,
+                owner_id=payload.owner_id,
+                wallet=wallet,
+            )
             result = request_monitoring(
                 session,
                 owner_id=payload.owner_id,
@@ -164,6 +186,7 @@ def request_watchlist_monitoring(
             **result,
             "entry": _enrich_entry(result["entry"]),
             "authorization_recorded": True,
+            "consent_granted": consent["changed"],
             "real_time_monitored": False,
             "trading": "disabled",
         }
@@ -177,15 +200,19 @@ def request_watchlist_activation(
     request: Request,
     payload: Annotated[WatchlistAuthorization, Body()],
 ) -> dict:
-    """Queue activation as SUBSCRIBING; only the observer may confirm ACTIVE."""
+    """Queue activation as SUBSCRIBING; only the observer may confirm ACTIVE.
+
+    Activation never grants consent: it requires durable consent recorded
+    by an earlier explicit request, and fails closed after revocation.
+    """
     _require_authorized(payload)
-    
+
     verify_watchlist_owner_signature(
         request,
         payload.owner_id,
         request.app.state.settings.watchlist_signing_secret,
     )
-   
+
     try:
         with request.app.state.session_factory.begin() as session:
             result = transition_monitoring(
@@ -213,19 +240,23 @@ def request_watchlist_release(
     owner_id: Annotated[str, Query(min_length=1, max_length=128)],
     explicitly_authorized: Annotated[bool, Query()],
 ) -> dict:
-    """Request release while retaining the slot until worker confirmation."""
+    """Revoke consent and request release; the slot is kept until worker confirmation.
+
+    Consent revocation is durable and immediate: the worker will not fetch or
+    persist observations for this wallet once this transaction commits.
+    """
     if not explicitly_authorized:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Explicit user authorization is required",
         )
 
-        verify_watchlist_owner_signature(
+    verify_watchlist_owner_signature(
         request,
         owner_id,
         request.app.state.settings.watchlist_signing_secret,
     )
-    
+
     try:
         with request.app.state.session_factory.begin() as session:
             result = release_monitoring(session, owner_id=owner_id, wallet=wallet)
@@ -233,6 +264,7 @@ def request_watchlist_release(
             **result,
             "entry": _enrich_entry(result["entry"]),
             "release_requested": result["entry"]["status"] == "RELEASING",
+            "consent_revoked": result["entry"]["monitoring_authorized"] is False,
             "trading": "disabled",
         }
     except WatchlistError as exc:

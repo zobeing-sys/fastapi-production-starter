@@ -31,7 +31,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
-
 WATCHLIST_STATES = frozenset(
     {
         "AVAILABLE",
