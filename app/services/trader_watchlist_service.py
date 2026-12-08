@@ -1,5 +1,12 @@
+"""FomoCopy Day-1 Watchlist Service.
 
-"""FomoCopy Day-1 Watchlist Service. Monitoring only. No trading."""
+Explicit owner consent for monitoring only.
+
+FOLLOW != MONITORING
+MONITORING != TRADING
+
+No signing, order execution, or funds movement.
+"""
 
 from __future__ import annotations
 
@@ -17,21 +24,44 @@ from app.models.trader_watchlist import (
     TraderWatchlist,
 )
 
-RESERVED_STATES = frozenset({
-    "REQUESTED",
-    "SUBSCRIBING",
-    "ACTIVE",
-    "DEGRADED",
-    "RELEASING",
-})
+
+RESERVED_STATES = frozenset(
+    {
+        "REQUESTED",
+        "SUBSCRIBING",
+        "ACTIVE",
+        "DEGRADED",
+        "RELEASING",
+    }
+)
 
 TRANSITIONS = {
     "AVAILABLE": {"REQUESTED"},
-    "REQUESTED": {"SUBSCRIBING", "FAILED", "RELEASING"},
-    "SUBSCRIBING": {"ACTIVE", "DEGRADED", "FAILED", "RELEASING"},
-    "ACTIVE": {"DEGRADED", "RELEASING"},
-    "DEGRADED": {"SUBSCRIBING", "ACTIVE", "FAILED", "RELEASING"},
-    "FAILED": {"REQUESTED", "RELEASING"},
+    "REQUESTED": {
+        "SUBSCRIBING",
+        "FAILED",
+        "RELEASING",
+    },
+    "SUBSCRIBING": {
+        "ACTIVE",
+        "DEGRADED",
+        "FAILED",
+        "RELEASING",
+    },
+    "ACTIVE": {
+        "DEGRADED",
+        "RELEASING",
+    },
+    "DEGRADED": {
+        "SUBSCRIBING",
+        "ACTIVE",
+        "FAILED",
+        "RELEASING",
+    },
+    "FAILED": {
+        "REQUESTED",
+        "RELEASING",
+    },
     "RELEASING": {"RELEASED"},
     "RELEASED": {"REQUESTED"},
 }
@@ -62,6 +92,10 @@ class WatchlistInvalidInput(WatchlistError):
 
 
 class WatchlistStateConflict(WatchlistError):
+    pass
+
+
+class WatchlistConsentRequired(WatchlistError):
     pass
 
 
@@ -99,7 +133,7 @@ def normalize_wallet(wallet: str) -> str:
 
 
 def lock_owner(session: Session, owner_id: str) -> None:
-    """Serialize changes for one owner within a DB transaction."""
+    """Serialize owner watchlist changes within a transaction."""
 
     session.execute(
         text(
@@ -117,6 +151,7 @@ def get_trader(
     session: Session,
     wallet: str,
 ) -> TraderCandidate:
+
     trader = session.execute(
         select(TraderCandidate).where(
             TraderCandidate.wallet_address == wallet
@@ -124,7 +159,9 @@ def get_trader(
     ).scalar_one_or_none()
 
     if trader is None:
-        raise WatchlistTraderNotFound("Trader not found in cache")
+        raise WatchlistTraderNotFound(
+            "Trader not found in cache"
+        )
 
     return trader
 
@@ -134,10 +171,12 @@ def get_entry(
     owner_id: str,
     trader_candidate_id: UUID,
 ) -> TraderWatchlist | None:
+
     return session.execute(
         select(TraderWatchlist).where(
             TraderWatchlist.owner_id == owner_id,
-            TraderWatchlist.trader_candidate_id == trader_candidate_id,
+            TraderWatchlist.trader_candidate_id
+            == trader_candidate_id,
         )
     ).scalar_one_or_none()
 
@@ -146,6 +185,7 @@ def get_owner_entries(
     session: Session,
     owner_id: str,
 ) -> list[TraderWatchlist]:
+
     result = session.execute(
         select(TraderWatchlist)
         .where(TraderWatchlist.owner_id == owner_id)
@@ -161,38 +201,83 @@ def get_owner_entries(
 def serialize_datetime(
     value: datetime | None,
 ) -> str | None:
+
     if value is None:
         return None
 
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
 
-    return value.astimezone(UTC).isoformat().replace(
-        "+00:00", "Z"
+    return (
+        value.astimezone(UTC)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
+
+
+def has_monitoring_consent(
+    entry: TraderWatchlist,
+) -> bool:
+    """Check durable explicit monitoring authorization."""
+
+    return (
+        entry.monitoring_authorized is True
+        and entry.consent_granted_at is not None
+        and entry.consent_revoked_at is None
+    )
+
+
+def require_monitoring_consent(
+    entry: TraderWatchlist,
+) -> None:
+
+    if not has_monitoring_consent(entry):
+        raise WatchlistConsentRequired(
+            "Explicit monitoring consent required"
+        )
 
 
 def serialize_entry(
     entry: TraderWatchlist,
 ) -> dict[str, Any]:
+
     return {
         "id": str(entry.id),
         "owner_id": entry.owner_id,
-        "trader_candidate_id": str(entry.trader_candidate_id),
+        "trader_candidate_id": str(
+            entry.trader_candidate_id
+        ),
         "wallet_address": entry.wallet_address,
         "status": entry.status,
         "slot_number": entry.slot_number,
-        "requested_at": serialize_datetime(entry.requested_at),
-        "activated_at": serialize_datetime(entry.activated_at),
+        "monitoring_authorized": has_monitoring_consent(
+            entry
+        ),
+        "consent_granted_at": serialize_datetime(
+            entry.consent_granted_at
+        ),
+        "consent_revoked_at": serialize_datetime(
+            entry.consent_revoked_at
+        ),
+        "requested_at": serialize_datetime(
+            entry.requested_at
+        ),
+        "activated_at": serialize_datetime(
+            entry.activated_at
+        ),
         "last_heartbeat_at": serialize_datetime(
             entry.last_heartbeat_at
         ),
         "last_state_change_at": serialize_datetime(
             entry.last_state_change_at
         ),
-        "released_at": serialize_datetime(entry.released_at),
+        "released_at": serialize_datetime(
+            entry.released_at
+        ),
         "failure_reason": entry.failure_reason,
-        "monitoring_requested": entry.status in RESERVED_STATES,
+        "monitoring_requested": (
+            entry.status in RESERVED_STATES
+        ),
         "trading_enabled": False,
         "copy_trading_enabled": False,
     }
@@ -202,6 +287,7 @@ def list_watchlist(
     session: Session,
     owner_id: str,
 ) -> dict[str, Any]:
+
     entries = get_owner_entries(
         session,
         normalize_owner(owner_id),
@@ -213,7 +299,10 @@ def list_watchlist(
     )
 
     return {
-        "data": [serialize_entry(entry) for entry in entries],
+        "data": [
+            serialize_entry(entry)
+            for entry in entries
+        ],
         "count": len(entries),
         "reserved_slots": reserved,
         "max_active_wallets": MAX_ACTIVE_WALLETS,
@@ -231,7 +320,13 @@ def request_monitoring(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """Explicit request only. Does not start monitoring."""
+    """
+    Request monitoring without granting consent.
+
+    Consent must already exist in durable storage.
+
+    The caller must authenticate the owner.
+    """
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
@@ -239,6 +334,7 @@ def request_monitoring(
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
+
     entries = get_owner_entries(session, owner)
 
     existing = next(
@@ -251,6 +347,8 @@ def request_monitoring(
     )
 
     if existing is not None:
+        require_monitoring_consent(existing)
+
         if existing.status in RESERVED_STATES:
             return {
                 "changed": False,
@@ -272,6 +370,12 @@ def request_monitoring(
                 "Existing slot must be released first"
             )
 
+    else:
+        raise WatchlistConsentRequired(
+            "Monitoring consent must be granted "
+            "before creating a monitoring request"
+        )
+
     used = {
         entry.slot_number
         for entry in entries
@@ -281,7 +385,10 @@ def request_monitoring(
     slot = next(
         (
             number
-            for number in range(1, MAX_ACTIVE_WALLETS + 1)
+            for number in range(
+                1,
+                MAX_ACTIVE_WALLETS + 1,
+            )
             if number not in used
         ),
         None,
@@ -294,27 +401,16 @@ def request_monitoring(
 
     now = utc_now()
 
-    if existing is None:
-        entry = TraderWatchlist(
-            owner_id=owner,
-            trader_candidate_id=trader.id,
-            wallet_address=wallet,
-            status="REQUESTED",
-            slot_number=slot,
-            requested_at=now,
-            last_state_change_at=now,
-        )
-        session.add(entry)
-    else:
-        entry = existing
-        entry.status = "REQUESTED"
-        entry.slot_number = slot
-        entry.requested_at = now
-        entry.activated_at = None
-        entry.last_heartbeat_at = None
-        entry.released_at = None
-        entry.failure_reason = None
-        entry.last_state_change_at = now
+    entry = existing
+
+    entry.status = "REQUESTED"
+    entry.slot_number = slot
+    entry.requested_at = now
+    entry.activated_at = None
+    entry.last_heartbeat_at = None
+    entry.released_at = None
+    entry.failure_reason = None
+    entry.last_state_change_at = now
 
     session.flush()
 
@@ -333,25 +429,34 @@ def transition_monitoring(
     new_status: str,
     failure_reason: str | None = None,
 ) -> dict[str, Any]:
-    """Worker-controlled transitions require a trusted caller."""
+    """Trusted worker-controlled state transition."""
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
 
     if new_status not in WATCHLIST_STATES:
-        raise WatchlistInvalidInput("Invalid watchlist state")
+        raise WatchlistInvalidInput(
+            "Invalid watchlist state"
+        )
 
     if failure_reason is not None:
         if (
             not isinstance(failure_reason, str)
             or len(failure_reason) > 255
         ):
-            raise WatchlistInvalidInput("Invalid failure reason")
+            raise WatchlistInvalidInput(
+                "Invalid failure reason"
+            )
 
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
-    entry = get_entry(session, owner, trader.id)
+
+    entry = get_entry(
+        session,
+        owner,
+        trader.id,
+    )
 
     if entry is None:
         raise WatchlistEntryNotFound(
@@ -360,6 +465,14 @@ def transition_monitoring(
 
     previous = entry.status
 
+    if new_status in {
+        "REQUESTED",
+        "SUBSCRIBING",
+        "ACTIVE",
+        "DEGRADED",
+    }:
+        require_monitoring_consent(entry)
+
     if previous == new_status:
         return {
             "changed": False,
@@ -367,16 +480,22 @@ def transition_monitoring(
             "trading": "disabled",
         }
 
-    if new_status not in TRANSITIONS.get(previous, set()):
+    if new_status not in TRANSITIONS.get(
+        previous,
+        set(),
+    ):
         raise WatchlistInvalidTransition(
-            f"Transition not allowed: {previous} -> {new_status}"
+            f"Transition not allowed: "
+            f"{previous} -> {new_status}"
         )
 
     if (
         new_status in RESERVED_STATES
         and entry.slot_number is None
     ):
-        raise WatchlistStateConflict("Reserved slot required")
+        raise WatchlistStateConflict(
+            "Reserved slot required"
+        )
 
     now = utc_now()
 
@@ -404,17 +523,17 @@ def transition_monitoring(
         "changed": True,
         "previous_status": previous,
         "entry": serialize_entry(entry),
-        "trading": "disabled",
-    }
-
-
-def release_monitoring(
+        "trading": "elease_monitoring(
     session: Session,
     *,
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
-    """Request stop. Slot remains reserved until confirmation."""
+    """
+    Revoke monitoring authorization immediately.
+
+    Slot remains reserved until release confirmation.
+    """
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
@@ -422,20 +541,42 @@ def release_monitoring(
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
-    entry = get_entry(session, owner, trader.id)
+
+    entry = get_entry(
+        session,
+        owner,
+        trader.id,
+    )
 
     if entry is None:
         raise WatchlistEntryNotFound(
             "Watchlist entry not found"
         )
 
+    now = utc_now()
+
+    consent_changed = (
+        entry.monitoring_authorized is True
+        or (
+            entry.consent_granted_at is not None
+            and entry.consent_revoked_at is None
+        )
+    )
+
+    entry.monitoring_authorized = False
+
+    if consent_changed:
+        entry.consent_revoked_at = now
+
     if entry.status in {
         "AVAILABLE",
         "RELEASED",
         "RELEASING",
     }:
+        session.flush()
+
         return {
-            "changed": False,
+            "changed": consent_changed,
             "entry": serialize_entry(entry),
             "trading": "disabled",
         }
@@ -443,7 +584,7 @@ def release_monitoring(
     previous = entry.status
 
     entry.status = "RELEASING"
-    entry.last_state_change_at = utc_now()
+    entry.last_state_change_at = now
 
     session.flush()
 
@@ -477,18 +618,26 @@ def record_monitoring_heartbeat(
     owner_id: str,
     wallet: str,
 ) -> dict[str, Any]:
+
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
 
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
-    entry = get_entry(session, owner, trader.id)
+
+    entry = get_entry(
+        session,
+        owner,
+        trader.id,
+    )
 
     if entry is None:
         raise WatchlistEntryNotFound(
             "Watchlist entry not found"
         )
+
+    require_monitoring_consent(entry)
 
     if entry.status != "ACTIVE":
         raise WatchlistInvalidTransition(
@@ -504,4 +653,3 @@ def record_monitoring_heartbeat(
         "entry": serialize_entry(entry),
         "trading": "disabled",
     }
-
