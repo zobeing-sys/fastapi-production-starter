@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.models.trader_position_event import TraderPositionEvent
@@ -44,17 +44,23 @@ from app.services.critical_evidence import (
     utc_now,
 )
 from app.services.position_backfill_recovery import recover_positions
-from app.services.position_event_detector import detect_position_event
+from app.services.position_event_detector import (
+    SOURCE_NORMALIZATION_VERSION,
+    detect_position_event,
+)
 from app.services.position_snapshot_processor import (
+    CHANNEL_CONVERGENCE,
     SOURCE,
     as_utc,
     current_positions_by_asset,
+    find_event_by_key,
     get_baseline_rows,
     get_candidate,
     get_monitor_state,
     lock_trader,
     make_deduplication_key,
     observation_is_stale,
+    record_duplicate_ignored,
     replace_baseline,
     snapshot_row_to_state,
     snapshot_state_hash,
@@ -156,12 +162,17 @@ def _converge_with_risk_reducing_events(
             suppressed.append(summary)
             continue
         key = make_deduplication_key(candidate.id, asset, event, event_time)
-        exists = session.execute(
-            select(TraderPositionEvent.id).where(
-                TraderPositionEvent.deduplication_key == key
-            )
-        ).scalar_one_or_none()
+        exists = find_event_by_key(session, key)
         if exists is not None:
+            record_duplicate_ignored(
+                session,
+                existing_event_id=exists,
+                deduplication_key=key,
+                channel=CHANNEL_CONVERGENCE,
+                wallet=candidate.wallet_address,
+                asset=asset,
+                event_type=event.event_type,
+            )
             continue
         session.add(
             TraderPositionEvent(
@@ -179,6 +190,11 @@ def _converge_with_risk_reducing_events(
                 source_event_at=validated["source_at"],
                 observed_at=validated["observed_at"],
                 deduplication_key=key,
+                source_normalization_version=SOURCE_NORMALIZATION_VERSION,
+                processing_status="CONVERGED",
+                source_fill_id=None,
+                source_order_id=None,
+                detected_price=None,
                 raw_evidence={
                     **_event_evidence(previous, current),
                     "kind": "state_convergence",

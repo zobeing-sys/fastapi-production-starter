@@ -88,6 +88,16 @@ class TraderPositionEvent(Base):
             name="ck_trader_position_events_current_size",
         ),
 
+        CheckConstraint(
+            "processing_status IN ('APPLIED','RECOVERED','CONVERGED')",
+            name="ck_trader_position_events_processing_status",
+        ),
+
+        CheckConstraint(
+            "detected_price IS NULL OR detected_price > 0",
+            name="ck_trader_position_events_detected_price",
+        ),
+
         UniqueConstraint(
             "deduplication_key",
             name="uq_trader_position_events_deduplication_key",
@@ -192,6 +202,39 @@ class TraderPositionEvent(Base):
         nullable=False,
         default=dict,
         server_default="{}",
+    )
+
+    # Version of the normalization rules that classified this event.
+    # NULL only on rows recorded before versioning existed (migration 0019).
+    source_normalization_version: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
+    # APPLIED: live snapshot transition; RECOVERED: historical fill backfill;
+    # CONVERGED: risk-reducing state convergence after a replay mismatch.
+    processing_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="APPLIED",
+        server_default="APPLIED",
+    )
+
+    # Only set when the source supplied them; never inferred.
+    source_fill_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        index=True,
+    )
+
+    source_order_id: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    detected_price: Mapped[Decimal | None] = mapped_column(
+        Numeric(36, 18),
+        nullable=True,
     )
 
     created_at: Mapped[datetime] = mapped_column(

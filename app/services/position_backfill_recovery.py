@@ -1,7 +1,6 @@
 """Durable recovery of missed Hyperliquid fill-derived position transitions."""
 
 import hashlib
-
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -14,8 +13,51 @@ from app.models.trader_position_monitor_state import TraderPositionMonitorState
 from app.models.trader_position_snapshot import TraderPositionSnapshot
 from app.services.critical_evidence import RISK_INCREASING_EVENTS
 from app.services.hyperliquid_historical_fills import fetch_user_fills
-from app.services.position_event_detector import PositionState, detect_position_event
-from app.services.position_snapshot_processor import lock_trader, make_deduplication_key
+from app.services.position_event_detector import (
+    SOURCE_NORMALIZATION_VERSION,
+    PositionState,
+    detect_position_event,
+)
+from app.services.position_snapshot_processor import (
+    CHANNEL_BACKFILL,
+    find_event_by_key,
+    lock_trader,
+    make_deduplication_key,
+    record_duplicate_ignored,
+)
+
+# Each recovery run reconciles against exactly one validated current account
+# snapshot (the durable checkpoint baseline is loaded from PostgreSQL, not
+# received as a snapshot message).
+SNAPSHOTS_PER_RUN = 1
+
+
+def _source_id(raw: dict, field: str) -> str | None:
+    """Return a fill/order identifier only when Hyperliquid supplied one."""
+    value = raw.get(field) if isinstance(raw, dict) else None
+    if value is None or isinstance(value, bool):
+        return None
+    value = str(value)
+    return value if value and len(value) <= 255 else None
+
+
+def _state_record(positions: dict[str, PositionState]) -> dict:
+    """Serializable position state plus its stable hash."""
+    return {
+        "state_hash": _position_hash(positions),
+        "positions": {
+            asset: {
+                "side": value.side,
+                "size": _decimal_hash_value(value.size),
+                "entry_price": (
+                    None
+                    if value.entry_price is None
+                    else _decimal_hash_value(value.entry_price)
+                ),
+            }
+            for asset, value in sorted(positions.items())
+        },
+    }
 
 
 def _decimal_hash_value(value: Decimal | None) -> str:
@@ -124,6 +166,7 @@ def recover_positions(
     ):
         raise RuntimeError("A durable position snapshot checkpoint is required")
 
+    started_at = datetime.now(timezone.utc)
     checkpoint_from = monitor.last_snapshot_at
     checkpoint_to = current_snapshot.observed_at.astimezone(timezone.utc)
     run_key = hashlib.sha256(
@@ -151,6 +194,7 @@ def recover_positions(
         row.asset: PositionState(row.side, row.size, row.entry_price)
         for row in checkpoint_rows
     }
+    state_before = _state_record(positions)
     fills = fills_reader(wallet, _time_ms(checkpoint_from), _time_ms(checkpoint_to))
     recovered = []
     duplicates = 0
@@ -172,12 +216,19 @@ def recover_positions(
         dedup_key = make_deduplication_key(
             candidate.id, asset, event, fill["timestamp"]
         )
-        already = session.execute(
-            select(TraderPositionEvent.id).where(
-                TraderPositionEvent.deduplication_key == dedup_key
-            )
-        ).scalar_one_or_none()
+        fill_id = _source_id(fill["raw"], "tid")
+        already = find_event_by_key(session, dedup_key)
         if already is not None:
+            record_duplicate_ignored(
+                session,
+                existing_event_id=already,
+                deduplication_key=dedup_key,
+                channel=CHANNEL_BACKFILL,
+                wallet=wallet,
+                asset=asset,
+                event_type=event.event_type,
+                source_fill_id=fill_id,
+            )
             duplicates += 1
             latest_identity = fill["identity"]
             latest_fill_at = fill["timestamp"]
@@ -198,6 +249,11 @@ def recover_positions(
                 source_event_at=fill["timestamp"],
                 observed_at=fill["timestamp"],
                 deduplication_key=dedup_key,
+                source_normalization_version=SOURCE_NORMALIZATION_VERSION,
+                processing_status="RECOVERED",
+                source_fill_id=fill_id,
+                source_order_id=_source_id(fill["raw"], "oid"),
+                detected_price=fill["price"],
                 raw_evidence={
                     "kind": "historical_fill",
                     "fill_identity": fill["identity"],
@@ -246,6 +302,12 @@ def recover_positions(
         "fill_count": len(fills),
     }
     completion_status = "RECOVERED" if matches else "RECONCILIATION_FAILED"
+    state_after = {
+        **_state_record(positions),
+        "source_state_hash": source_hash,
+        "matches_source": matches,
+    }
+    completed_at = datetime.now(timezone.utc)
     if existing_run is None:
         session.add(
             TraderPositionBackfill(
@@ -258,7 +320,11 @@ def recover_positions(
                 duplicates_ignored=duplicates,
                 reconciliation_result=result,
                 completion_status=completion_status,
-                completed_at=datetime.now(timezone.utc),
+                started_at=started_at,
+                snapshots_processed=SNAPSHOTS_PER_RUN,
+                state_before=state_before,
+                state_after=state_after,
+                completed_at=completed_at,
             )
         )
     else:
@@ -266,7 +332,11 @@ def recover_positions(
         existing_run.duplicates_ignored = duplicates
         existing_run.reconciliation_result = result
         existing_run.completion_status = completion_status
-        existing_run.completed_at = datetime.now(timezone.utc)
+        existing_run.started_at = started_at
+        existing_run.snapshots_processed = SNAPSHOTS_PER_RUN
+        existing_run.state_before = state_before
+        existing_run.state_after = state_after
+        existing_run.completed_at = completed_at
     monitor.processing_status = completion_status
     monitor.last_reconciliation_at = datetime.now(timezone.utc)
     if matches:

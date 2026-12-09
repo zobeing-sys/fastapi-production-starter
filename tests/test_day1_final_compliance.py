@@ -452,4 +452,4 @@ def test_0018_downgrade_maps_high_to_critical_and_upgrade_restores(
     with engine.connect() as connection:
         version = connection.execute(text(
             "SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0018_day1_final_compliance"
+    assert version == "0019_discovery_lifecycle_audit"

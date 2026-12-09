@@ -18,15 +18,16 @@ No movement of funds.
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Annotated
 
 from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Query,
     Request,
     status,
 )
-
 from sqlalchemy import (
     desc,
     func,
@@ -36,19 +37,18 @@ from sqlalchemy import (
 from app.core.dependencies import (
     verify_backend_bearer_token,
 )
-
+from app.core.watchlist_signature import (
+    verify_watchlist_owner_signature,
+)
 from app.models.trader_candidate import (
     TraderCandidate,
 )
-
 from app.models.trader_discovery_refresh import (
     TraderDiscoveryRefresh,
 )
-
 from app.models.trader_metrics_snapshot import (
     TraderMetricsSnapshot,
 )
-
 from app.services.trader_follow import (
     MAX_FOLLOWED_TRADERS,
     FollowLimitReachedError,
@@ -57,7 +57,10 @@ from app.services.trader_follow import (
     list_followed_traders,
     unfollow_trader,
 )
-
+from app.services.trader_watchlist_service import (
+    WatchlistError,
+    WatchlistInvalidInput,
+)
 
 router = APIRouter(
     prefix="/service/traders",
@@ -620,11 +623,21 @@ def follow_cached_trader(
 def unfollow_cached_trader(
     wallet: str,
     request: Request,
+    owner_id: Annotated[
+        str | None,
+        Query(min_length=1, max_length=128),
+    ] = None,
 ) -> dict:
     """
-    Unfollow a cached trader.
+    Unfollow a cached trader and revoke that owner's monitoring consent.
 
     Historical relationship data is preserved.
+
+    owner_id identifies whose watchlist entry is revoked and requires a
+    Base44 owner signature (bodyless route: v1 or v2), exactly like the
+    watchlist release route. Without owner_id only the Follow owner's own
+    entry is revoked. The entry moves to RELEASING; the slot is freed only
+    when the authoritative worker confirms RELEASED.
     """
 
     normalized = normalize_wallet(wallet)
@@ -633,6 +646,13 @@ def unfollow_cached_trader(
         raise HTTPException(
             status_code=422,
             detail="Invalid trader wallet address",
+        )
+
+    if owner_id is not None:
+        verify_watchlist_owner_signature(
+            request,
+            owner_id,
+            request.app.state.settings.watchlist_signing_secret,
         )
 
     session_factory = (
@@ -645,12 +665,25 @@ def unfollow_cached_trader(
             result = unfollow_trader(
                 session,
                 normalized,
+                monitoring_owner_id=owner_id,
             )
 
     except TraderNotFoundError:
         raise HTTPException(
             status_code=404,
             detail="Trader not found in cache",
+        ) from None
+
+    except WatchlistInvalidInput:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid owner ID",
+        ) from None
+
+    except WatchlistError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Monitoring revocation could not be completed",
         ) from None
 
     return {

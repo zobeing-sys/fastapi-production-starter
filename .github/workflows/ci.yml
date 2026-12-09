@@ -77,6 +77,7 @@ jobs:
           python -m py_compile alembic/versions/0016_watchlist_monitoring_consent.py
           python -m py_compile alembic/versions/0017_critical_evidence.py
           python -m py_compile alembic/versions/0018_day1_final_compliance.py
+          python -m py_compile alembic/versions/0019_day1_discovery_lifecycle_audit.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -94,6 +95,10 @@ jobs:
           python -c "import app.services.asset_risk_coverage"
           python -c "import app.services.service_incidents"
           python -c "import app.workers.public_market_worker"
+          python -c "import app.services.audit_journal"
+          python -c "import app.services.trader_follow"
+          python -c "import app.services.trader_discovery"
+          python -c "import app.workers.trader_discovery_worker"
 
       - name: Run Ruff
         run: |
@@ -119,6 +124,10 @@ jobs:
           python -m ruff check tests/test_day1_final_compliance.py
           python -m ruff check tests/test_alembic.py tests/test_auth.py
           python -m ruff check tests/test_tasks.py tests/test_health.py
+          python -m ruff check alembic/versions/0019_day1_discovery_lifecycle_audit.py
+          python -m ruff check app/services/audit_journal.py
+          python -m ruff check app/workers/trader_discovery_worker.py
+          python -m ruff check tests/test_day1_discovery_lifecycle_audit.py
 
       - name: Apply migrations
         run: |
@@ -187,6 +196,10 @@ jobs:
       - name: Run Day-1 final compliance PostgreSQL tests
         run: |
           python -m pytest -v tests/test_day1_final_compliance.py
+
+      - name: Run Day-1 discovery, lifecycle and audit PostgreSQL tests
+        run: |
+          python -m pytest -v tests/test_day1_discovery_lifecycle_audit.py
 
       - name: Run legacy migration, user, task and root/docs tests
         run: |

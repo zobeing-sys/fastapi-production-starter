@@ -1,18 +1,34 @@
 """
-FomoCopy V1 - Guarded Trader Discovery.
+FomoCopy V1 - Guarded Trader Discovery (Top 100).
 
-Manual Nansen leaderboard ingestion.
+Nansen leaderboard ingestion into the PostgreSQL cache.
 
-No automatic API calls.
+Data flow: NANSEN -> EXTERNAL BACKEND -> POSTGRESQL CACHE -> BASE44.
+Base44 only reads the cache; no API route calls Nansen.
+
+A refresh runs only when ALL hold:
+- ENABLE_NANSEN_DISCOVERY=true and NANSEN_BUDGET_MANUALLY_CONFIRMED=true;
+- NANSEN_DISCOVERY_CREDITS_PER_CALL declares the per-request cost;
+- the refresh interval (30-60 minute target) has elapsed since the last
+  attempt, from durable refresh records;
+- the credits reserved in the last 24 hours plus this refresh's planned
+  reservation stay within NANSEN_DISCOVERY_MAX_DAILY_CREDITS;
+- the PostgreSQL advisory lock is free (one refresh at a time).
+
+The scheduled worker (app.workers.trader_discovery_worker) only calls
+run_discovery_once; every guard above still applies.
+
+premium_labels is always false. Missing metrics stay NULL.
+
 No trading.
 No signing.
 No order execution.
 """
 
 import json
+import math
 import os
 import re
-
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.request import Request, urlopen
@@ -20,9 +36,8 @@ from urllib.request import Request, urlopen
 from sqlalchemy import select, text
 
 from app.models.trader_candidate import TraderCandidate
-from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
 from app.models.trader_discovery_refresh import TraderDiscoveryRefresh
-
+from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
 
 NANSEN_URL = (
     "https://api.nansen.ai/api/v1/perp-leaderboard"
@@ -32,12 +47,23 @@ SOURCE = "nansen"
 
 LOCK_KEY = 74021005
 
-COST_RESERVATION = 5
-MAX_DAILY_CREDITS = 10
+# Defaults; every value is overridable by environment and clamped.
+DEFAULT_REFRESH_MINUTES = 60
+MIN_REFRESH_MINUTES = 30
+MAX_REFRESH_MINUTES = 24 * 60
 
-COOLDOWN = timedelta(hours=24)
+TOP_TRADERS_LIMIT = 100
+DEFAULT_PAGE_SIZE = 100
 
-MAX_TRADERS_PER_REQUEST = 5
+DEFAULT_MAX_DAILY_CREDITS = 10
+MAX_DECLARED_CREDITS_PER_CALL = 1000
+
+BUDGET_WINDOW = timedelta(hours=24)
+
+TRIGGERS = frozenset({"MANUAL", "SCHEDULED"})
+
+# Statuses that represent a real (or possibly real) Nansen attempt.
+ATTEMPT_STATUSES = ("RUNNING", "SUCCESS", "FAILED")
 
 WALLET_PATTERN = re.compile(
     r"^0x[0-9a-f]{40}$"
@@ -116,11 +142,107 @@ def parse_rows(payload):
     return rows
 
 
-def fetch_leaderboard(api_key):
-    """
-    Execute exactly one leaderboard request.
+def _bounded_int(environ, name, default, minimum, maximum):
+    """Parse an integer setting; out-of-range values are clamped."""
 
-    Must never be called automatically.
+    raw = environ.get(name)
+
+    if raw is None or not str(raw).strip():
+        return default
+
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+
+    return max(minimum, min(maximum, value))
+
+
+def load_discovery_config(environ=None):
+    """Read discovery settings without exposing the API key value."""
+
+    environ = os.environ if environ is None else environ
+
+    declared = str(
+        environ.get("NANSEN_DISCOVERY_CREDITS_PER_CALL", "")
+    ).strip()
+
+    credits_per_call = None
+
+    if declared.isdecimal():
+        value = int(declared)
+
+        if 0 < value <= MAX_DECLARED_CREDITS_PER_CALL:
+            credits_per_call = value
+
+    return {
+        "enabled": str(
+            environ.get("ENABLE_NANSEN_DISCOVERY", "false")
+        ).lower() == "true",
+        "budget_confirmed": str(
+            environ.get("NANSEN_BUDGET_MANUALLY_CONFIRMED", "false")
+        ).lower() == "true",
+        "credits_per_call": credits_per_call,
+        "max_daily_credits": _bounded_int(
+            environ,
+            "NANSEN_DISCOVERY_MAX_DAILY_CREDITS",
+            DEFAULT_MAX_DAILY_CREDITS,
+            0,
+            1_000_000,
+        ),
+        "refresh_minutes": _bounded_int(
+            environ,
+            "NANSEN_DISCOVERY_REFRESH_MINUTES",
+            DEFAULT_REFRESH_MINUTES,
+            MIN_REFRESH_MINUTES,
+            MAX_REFRESH_MINUTES,
+        ),
+        "max_traders": _bounded_int(
+            environ,
+            "NANSEN_DISCOVERY_MAX_TRADERS",
+            TOP_TRADERS_LIMIT,
+            1,
+            TOP_TRADERS_LIMIT,
+        ),
+        "page_size": _bounded_int(
+            environ,
+            "NANSEN_DISCOVERY_PAGE_SIZE",
+            DEFAULT_PAGE_SIZE,
+            1,
+            TOP_TRADERS_LIMIT,
+        ),
+        "api_key_configured": bool(
+            str(environ.get("NANSEN_API_KEY", "")).strip()
+        ),
+    }
+
+
+def planned_pages(config):
+    """Upper bound of page requests for one refresh."""
+
+    return math.ceil(config["max_traders"] / config["page_size"])
+
+
+def is_last_page(payload, rows, per_page):
+    """Stop paginating when the API says so or returns a short page."""
+
+    pagination = payload.get("pagination") if isinstance(payload, dict) else None
+
+    if isinstance(pagination, dict):
+        flag = pagination.get("is_last_page")
+
+        if isinstance(flag, bool):
+            return flag
+
+    return len(rows) < per_page
+
+
+def fetch_leaderboard_page(api_key, page, per_page):
+    """
+    Execute exactly one leaderboard page request.
+
+    Called only by run_discovery_once after every guard has passed.
+    Returns (rows, last_page).
     """
 
     today = utc_now().date()
@@ -134,8 +256,8 @@ def fetch_leaderboard(api_key):
         },
 
         "pagination": {
-            "page": 1,
-            "per_page": MAX_TRADERS_PER_REQUEST,
+            "page": page,
+            "per_page": per_page,
         },
 
         "premium_labels": False,
@@ -181,7 +303,39 @@ def fetch_leaderboard(api_key):
 
         result = json.loads(body)
 
-    return parse_rows(result)
+    rows = parse_rows(result)
+
+    return rows, is_last_page(result, rows, per_page)
+
+
+def fetch_top_traders(api_key, config, page_reader=None):
+    """
+    Collect up to config["max_traders"] rows, one page at a time.
+
+    Pagination stops at the API's last page, at a short page, or at the
+    planned page bound, whichever comes first. Returns (rows, pages).
+    """
+
+    page_reader = page_reader or fetch_leaderboard_page
+
+    rows = []
+    pages = 0
+
+    for page in range(1, planned_pages(config) + 1):
+
+        page_rows, last = page_reader(
+            api_key,
+            page,
+            config["page_size"],
+        )
+
+        pages += 1
+        rows.extend(page_rows)
+
+        if last or len(rows) >= config["max_traders"]:
+            break
+
+    return rows[: config["max_traders"]], pages
 
 
 def save_traders(
@@ -315,36 +469,60 @@ def save_traders(
     return saved
 
 
+def credits_reserved_since(session, cutoff, credits_per_call):
+    """Credits reserved by Nansen attempts that started after cutoff.
+
+    Attempts recorded before budget accounting existed (credits_reserved
+    NULL) count as one request at the declared cost.
+    """
+
+    rows = session.execute(
+        select(
+            TraderDiscoveryRefresh.credits_reserved,
+        )
+        .where(TraderDiscoveryRefresh.source == SOURCE)
+        .where(TraderDiscoveryRefresh.started_at >= cutoff)
+        .where(
+            TraderDiscoveryRefresh.status.in_(ATTEMPT_STATUSES)
+        )
+    ).scalars().all()
+
+    return sum(
+        credits_per_call if value is None else value
+        for value in rows
+    )
+
+
 def run_discovery_once(
     engine,
     session_factory,
+    *,
+    trigger="MANUAL",
+    environ=None,
+    page_reader=None,
+    now=None,
 ):
     """
-    Explicit manual refresh only.
+    One guarded Nansen refresh of the Top 100 cache.
 
-    Disabled by default.
-
-    Credit reservation protects this module only.
-    External Nansen usage must be checked separately.
+    Disabled by default. Every guard is evaluated from configuration and
+    durable refresh records before any HTTP request. Skips are returned,
+    not persisted, so a frequent scheduler tick cannot flood the table.
     """
 
-    enabled = os.getenv(
-        "ENABLE_NANSEN_DISCOVERY",
-        "false",
-    ).lower()
+    if trigger not in TRIGGERS:
+        raise ValueError("Invalid discovery trigger")
 
-    if enabled != "true":
+    environ = os.environ if environ is None else environ
+    config = load_discovery_config(environ)
+
+    if not config["enabled"]:
         return {
             "result": "DISABLED",
             "records_saved": 0,
         }
 
-    confirmed = os.getenv(
-        "NANSEN_BUDGET_MANUALLY_CONFIRMED",
-        "false",
-    ).lower()
-
-    if confirmed != "true":
+    if not config["budget_confirmed"]:
         return {
             "result": "SKIPPED_BUDGET",
             "reason": (
@@ -354,28 +532,30 @@ def run_discovery_once(
             "records_saved": 0,
         }
 
-    configured_cost = os.getenv(
-        "NANSEN_DISCOVERY_CREDITS_PER_CALL"
-    )
-
-    if configured_cost != str(COST_RESERVATION):
+    if config["credits_per_call"] is None:
         return {
             "result": "SKIPPED_BUDGET",
             "reason": (
-                "Expected cost must equal 5"
+                "NANSEN_DISCOVERY_CREDITS_PER_CALL must "
+                "declare a positive per-request cost"
             ),
             "records_saved": 0,
         }
 
-    if COST_RESERVATION > MAX_DAILY_CREDITS:
+    pages_planned = planned_pages(config)
+    reservation = pages_planned * config["credits_per_call"]
+
+    if reservation > config["max_daily_credits"]:
         return {
             "result": "SKIPPED_BUDGET",
+            "reason": "One refresh exceeds the daily credit budget",
+            "credits_required": reservation,
+            "max_daily_credits": config["max_daily_credits"],
             "records_saved": 0,
         }
 
-    api_key = os.getenv(
-        "NANSEN_API_KEY",
-        "",
+    api_key = str(
+        environ.get("NANSEN_API_KEY", "")
     ).strip()
 
     if not api_key:
@@ -407,48 +587,67 @@ def run_discovery_once(
                 "records_saved": 0,
             }
 
-        started = utc_now()
-
-        cutoff = started - COOLDOWN
+        started = now or utc_now()
 
         with session_factory.begin() as session:
 
+            interval_cutoff = started - timedelta(
+                minutes=config["refresh_minutes"]
+            )
+
             recent = session.execute(
-                select(TraderDiscoveryRefresh)
+                select(TraderDiscoveryRefresh.id)
                 .where(
                     TraderDiscoveryRefresh.source
                     == SOURCE
                 )
                 .where(
                     TraderDiscoveryRefresh.started_at
-                    >= cutoff
+                    >= interval_cutoff
                 )
                 .where(
                     TraderDiscoveryRefresh.status.in_(
-                        [
-                            "RUNNING",
-                            "SUCCESS",
-                            "FAILED",
-                        ]
+                        ATTEMPT_STATUSES
                     )
                 )
-            ).scalars().all()
+                .limit(1)
+            ).first()
 
-            if recent:
+            if recent is not None:
                 return {
                     "result": "SKIPPED_COOLDOWN",
+                    "refresh_minutes": config["refresh_minutes"],
                     "records_saved": 0,
                 }
 
-            # Reserve the attempt before the HTTP call.
+            used = credits_reserved_since(
+                session,
+                started - BUDGET_WINDOW,
+                config["credits_per_call"],
+            )
+
+            if used + reservation > config["max_daily_credits"]:
+                return {
+                    "result": "SKIPPED_BUDGET",
+                    "reason": "Daily credit budget reached",
+                    "credits_reserved_24h": used,
+                    "credits_required": reservation,
+                    "max_daily_credits": config["max_daily_credits"],
+                    "records_saved": 0,
+                }
+
+            # Reserve the attempt and its credits before any HTTP call.
             # This also protects against process restarts.
 
             refresh = TraderDiscoveryRefresh(
                 source=SOURCE,
                 status="RUNNING",
+                trigger=trigger,
                 started_at=started,
                 records_received=0,
                 records_saved=0,
+                pages_requested=0,
+                credits_reserved=reservation,
                 credits_used=None,
             )
 
@@ -457,8 +656,14 @@ def run_discovery_once(
 
             refresh_id = refresh.id
 
+        pages = 0
+
         try:
-            rows = fetch_leaderboard(api_key)
+            rows, pages = fetch_top_traders(
+                api_key,
+                config,
+                page_reader=page_reader,
+            )
 
             with session_factory.begin() as session:
 
@@ -479,6 +684,8 @@ def run_discovery_once(
 
                 refresh.records_saved = saved
 
+                refresh.pages_requested = pages
+
                 # Actual billed credits are not measured.
                 refresh.credits_used = None
 
@@ -486,8 +693,11 @@ def run_discovery_once(
 
             return {
                 "result": "SUCCESS",
+                "trigger": trigger,
                 "records_received": len(rows),
                 "records_saved": saved,
+                "pages_requested": pages,
+                "credits_reserved": reservation,
                 "credits_used": None,
             }
 
