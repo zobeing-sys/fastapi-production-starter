@@ -93,6 +93,9 @@ jobs:
           python -m ruff check app/services/trader_watchlist_service.py
           python -m ruff check app/workers/position_monitor_worker.py
           python -m ruff check app/core/watchlist_signature.py
+          python -m ruff check app/api/routes/service.py
+          python -m ruff check tests/test_watchlist_global_capacity.py
+          python -m ruff check tests/test_global_health_states.py
 
       - name: Apply migrations
         run: |
@@ -119,6 +122,10 @@ jobs:
           python -m pytest -v tests/test_trader_watchlist_integration.py
           python -m pytest -v tests/test_watchlist_consent_migration.py
 
+      - name: Run Watchlist global capacity PostgreSQL concurrency tests
+        run: |
+          python -m pytest -v tests/test_watchlist_global_capacity.py
+
       - name: Run Position Worker safety tests
         run: |
           python -m pytest -v tests/test_position_monitor_worker.py
@@ -144,6 +151,11 @@ jobs:
       - name: Run Health Readiness tests
         run: |
           python -m pytest -v tests/test_health_readiness.py
+
+      - name: Run Global Health false-green PostgreSQL tests
+        run: |
+          python -m pytest -v tests/test_global_health_states.py
+          python -m pytest -v tests/test_health_endpoint_compatibility.py
 
       - name: Run Watchlist API Bridge tests
         run: | 

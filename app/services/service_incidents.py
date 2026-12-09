@@ -8,9 +8,33 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from app.services.trader_watchlist_service import capacity_evidence
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
 WATCHDOG_STALE_SECONDS = 30
+
+# Global Health states, most severe first.
+GLOBAL_HEALTH_STATES = (
+    "SAFE_MODE",
+    "REQUIRES_REVIEW",
+    "DEGRADED",
+    "WATCH",
+    "HEALTHY",
+)
+
+# Raw position-worker states that mean monitoring deliberately stopped
+# (the worker fails closed by writing FAILED; STOPPED is a clean shutdown).
+SAFE_MODE_WORKER_STATES = frozenset({"FAILED", "STOPPED"})
+
+# Critical evidence that has no producer in Day-1. These are reported
+# exactly as they are; they are never inferred or fabricated, and while any
+# of them is not VERIFIED, Global Health can never be HEALTHY.
+UNPRODUCED_CRITICAL_EVIDENCE = {
+    "source_state": "UNVERIFIED",
+    "reconciliation": "UNVERIFIED",
+    "clock": "UNVERIFIED",
+    "asset_risk": "NOT_AVAILABLE",
+}
 
 
 def _audit(
@@ -237,8 +261,27 @@ def record_global_health_change(connection, state: str, evidence: dict) -> None:
     )
 
 
-def global_health_evidence(connection) -> dict:
-    """Compute false-green-safe health from DB, worker, watchdog, and incidents."""
+def global_health_evidence(connection, *, feed_status: str | None = None) -> dict:
+    """Compute false-green-safe Global Health.
+
+    HEALTHY requires EVERY critical evidence item to be VERIFIED: position
+    worker (fresh heartbeat + authoritative lock), watchdog, market feed,
+    source state, reconciliation, clock and asset risk. Any UNVERIFIED,
+    NOT_AVAILABLE, STALE or DEGRADED item prevents HEALTHY.
+
+    feed_status is the caller's market-feed evidence ("VERIFIED" only when
+    the feed is proven connected and fresh); omitted means UNVERIFIED.
+
+    States, most severe first:
+    - SAFE_MODE: the position worker has stopped/failed closed.
+    - REQUIRES_REVIEW: stored data or incidents need a human (an incident
+      flagged REQUIRES_REVIEW, watchlist capacity/ownership violations, or
+      an asset marked RISK_NORMAL without complete coverage).
+    - DEGRADED: foundation evidence failed (stale heartbeat, lock missing,
+      watchdog not connected, unresolved critical incident).
+    - WATCH: foundation is good but some critical evidence is unverified.
+    - HEALTHY: all critical evidence verified.
+    """
     worker = connection.execute(
         text("""
             SELECT state, heartbeat_at, metadata FROM worker_registry
@@ -247,9 +290,11 @@ def global_health_evidence(connection) -> dict:
     ).mappings().first()
     heartbeat_age = None
     lock_held = False
+    raw_worker_state = None
     if worker is None:
         worker_state = "FAILED"
     else:
+        raw_worker_state = worker["state"]
         heartbeat = worker["heartbeat_at"]
         if heartbeat is not None and heartbeat.tzinfo is None:
             heartbeat = heartbeat.replace(tzinfo=UTC)
@@ -306,22 +351,95 @@ def global_health_evidence(connection) -> dict:
               AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
         """)
     ).scalar_one()
-    healthy = (
+    review_count = connection.execute(
+        text("""
+            SELECT count(*) FROM service_incidents
+            WHERE lifecycle_status = 'REQUIRES_REVIEW'
+        """)
+    ).scalar_one()
+
+    # Assets marked RISK_NORMAL without certified complete coverage (for
+    # example rows promoted by the former INFO -> RISK_NORMAL defect).
+    unverified_normal_assets = connection.execute(
+        text("""
+            SELECT count(*) FROM asset_registry
+            WHERE risk_state = 'RISK_NORMAL'
+              AND COALESCE(risk_coverage ->> 'status', '')
+                  <> 'RISK_COVERAGE_COMPLETE'
+        """)
+    ).scalar_one()
+
+    capacity = capacity_evidence(connection)
+
+    foundation_healthy = (
         worker_state == "ACTIVE"
         and lock_held
         and watchdog_status == "CONNECTED"
         and critical_count == 0
     )
-    state = "HEALTHY" if healthy else "DEGRADED"
+
+    critical_evidence = {
+        "position_worker": (
+            "VERIFIED" if worker_state == "ACTIVE" and lock_held
+            else worker_state if worker_state != "ACTIVE"
+            else "LOCK_NOT_HELD"
+        ),
+        "watchdog": (
+            "VERIFIED" if watchdog_status == "CONNECTED" else watchdog_status
+        ),
+        "market_feed": feed_status or "UNVERIFIED",
+        **UNPRODUCED_CRITICAL_EVIDENCE,
+    }
+    unverified = sorted(
+        name for name, value in critical_evidence.items() if value != "VERIFIED"
+    )
+
+    reasons: list[str] = []
+    if worker is None:
+        reasons.append("position_worker_evidence_missing")
+    elif raw_worker_state in SAFE_MODE_WORKER_STATES:
+        reasons.append("position_worker_stopped")
+    if review_count:
+        reasons.append("incident_requires_review")
+    if capacity["integrity"] != "CONSISTENT":
+        reasons.append("watchlist_capacity_integrity")
+    if unverified_normal_assets:
+        reasons.append("asset_risk_normal_without_coverage")
+    if not foundation_healthy:
+        reasons.append("foundation_degraded")
+    reasons.extend(f"unverified:{name}" for name in unverified)
+
+    if raw_worker_state in SAFE_MODE_WORKER_STATES:
+        state = "SAFE_MODE"
+    elif (
+        review_count
+        or capacity["integrity"] != "CONSISTENT"
+        or unverified_normal_assets
+    ):
+        state = "REQUIRES_REVIEW"
+    elif not foundation_healthy:
+        state = "DEGRADED"
+    elif unverified:
+        state = "WATCH"
+    else:
+        state = "HEALTHY"
+
     evidence = {
         "state": state,
+        "foundation_state": "HEALTHY" if foundation_healthy else "DEGRADED",
         "position_worker_state": worker_state,
         "heartbeat_age_seconds": heartbeat_age,
         "authoritative_lock_held": lock_held,
         "watchdog_status": watchdog_status,
         "watchdog_age_seconds": watchdog_age,
         "unresolved_critical_incidents": critical_count,
+        "incidents_requiring_review": review_count,
         "database_status": "CONNECTED",
+        "critical_evidence": critical_evidence,
+        "unverified_critical_evidence": unverified,
+        "watchlist_capacity": capacity,
+        "assets_normal_without_coverage": unverified_normal_assets,
+        "reasons": reasons,
     }
     record_global_health_change(connection, state, evidence)
     return evidence

@@ -98,7 +98,8 @@ def test_critical_incident_prevents_global_healthy(incident_engine):
     _open(incident_engine, "FALSE_GREEN_TEST")
     with incident_engine.connect() as connection:
         evidence = global_health_evidence(connection)
-    assert evidence["state"] == "DEGRADED"
+    assert evidence["state"] != "HEALTHY"
+    assert evidence["state"] in {"DEGRADED", "SAFE_MODE", "REQUIRES_REVIEW"}
     assert evidence["unresolved_critical_incidents"] >= 1
 
 

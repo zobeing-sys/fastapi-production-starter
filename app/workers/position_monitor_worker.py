@@ -21,6 +21,14 @@ and its own advisory lock is verifiably held. Release never fetches
 Hyperliquid and never restores consent; re-monitoring after RELEASED needs a
 new explicit signed owner consent.
 
+Row hygiene: a malformed row (bad owner or wallet), a wallet held by more
+than one owner, or more than MAX_WALLETS distinct authorized wallets never
+crashes the worker loop. Malformed rows are skipped; a duplicated wallet is
+observed once (deterministically, under its earliest authorized owner); and
+wallets beyond capacity are not observed. Every such anomaly is logged at
+ERROR/WARNING and surfaced through Global Health as REQUIRES_REVIEW. No row
+state is ever changed by this hygiene, so nothing is silently evicted.
+
 FOLLOW != MONITORING. MONITORING != TRADING.
 """
 
@@ -39,14 +47,17 @@ from sqlalchemy import func, or_, select, text, update
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
-from app.models.trader_watchlist import TraderWatchlist
+from app.models.trader_watchlist import MAX_ACTIVE_WALLETS, TraderWatchlist
 from app.services.hyperliquid_account_state import fetch_account_snapshot
 from app.services.position_snapshot_processor import (
     process_account_snapshot,
     validate_snapshot,
 )
 from app.services.trader_watchlist_service import (
+    WatchlistInvalidInput,
     confirm_release,
+    normalize_owner,
+    normalize_wallet,
     transition_monitoring,
 )
 
@@ -58,7 +69,7 @@ ROLE = "position_monitor"
 INSTANCE_ID = f"{socket.gethostname()}-{uuid4().hex[:12]}"
 POLL_SECONDS = 10
 HEARTBEAT_SECONDS = 5
-MAX_WALLETS = 10
+MAX_WALLETS = MAX_ACTIVE_WALLETS
 STOP = False
 LOCK_LOST = threading.Event()
 
@@ -88,20 +99,84 @@ def monitoring_authorized_clauses(status: str = "ACTIVE") -> tuple:
     )
 
 
-def active_wallets(factory) -> list[tuple[str, str]]:
-    """Select only explicitly authorized monitoring wallets."""
+def _clean_rows(rows, context: str) -> list[tuple[str, str]]:
+    """Normalize (owner, wallet) rows, skipping malformed ones loudly.
+
+    One bad row must never take down the whole monitoring loop.
+    """
+    cleaned: list[tuple[str, str]] = []
+    for owner, wallet in rows:
+        try:
+            cleaned.append((normalize_owner(owner), normalize_wallet(wallet)))
+        except (WatchlistInvalidInput, AttributeError, TypeError):
+            LOG.error(
+                "Skipping malformed watchlist row context=%s owner_present=%s",
+                context,
+                bool(owner),
+            )
+    return cleaned
+
+
+def monitoring_selection(factory) -> dict:
+    """Select explicitly authorized wallets to observe, with anomaly evidence.
+
+    Rows are ordered deterministically (earliest activation first), so the
+    same wallets are chosen on every loop. At most MAX_WALLETS distinct
+    wallets are selected; each wallet is selected once.
+    """
     with factory() as session:
         rows = session.execute(
             select(TraderWatchlist.owner_id, TraderWatchlist.wallet_address)
             .where(*monitoring_authorized_clauses())
-            .order_by(TraderWatchlist.owner_id, TraderWatchlist.slot_number)
+            .order_by(
+                TraderWatchlist.activated_at.asc().nulls_last(),
+                TraderWatchlist.requested_at.asc().nulls_last(),
+                TraderWatchlist.owner_id,
+                TraderWatchlist.slot_number,
+                TraderWatchlist.id,
+            )
         ).all()
-    wallets = {(owner, wallet.lower()) for owner, wallet in rows}
-    if len(wallets) > MAX_WALLETS:
-        raise RuntimeError("Global monitoring capacity exceeded")
-    if len({wallet for _, wallet in wallets}) != len(wallets):
-        raise RuntimeError("Wallet assigned to multiple owners")
-    return sorted(wallets)
+    cleaned = _clean_rows(rows, "observation")
+    selected: dict[str, str] = {}
+    duplicates: list[tuple[str, str]] = []
+    over_capacity: list[tuple[str, str]] = []
+    for owner, wallet in cleaned:
+        if wallet in selected:
+            if selected[wallet] != owner:
+                duplicates.append((owner, wallet))
+            continue
+        if len(selected) >= MAX_WALLETS:
+            over_capacity.append((owner, wallet))
+            continue
+        selected[wallet] = owner
+    return {
+        "selected": sorted((owner, wallet) for wallet, owner in selected.items()),
+        "malformed": len(rows) - len(cleaned),
+        "duplicates": duplicates,
+        "over_capacity": over_capacity,
+    }
+
+
+def active_wallets(factory) -> list[tuple[str, str]]:
+    """Select only explicitly authorized monitoring wallets.
+
+    Never raises on bad data: anomalies are logged and skipped.
+    """
+    selection = monitoring_selection(factory)
+    if selection["duplicates"]:
+        LOG.warning(
+            "Wallet authorized for multiple owners; observed once "
+            "wallet_suffixes=%s",
+            sorted({wallet[-6:] for _, wallet in selection["duplicates"]}),
+        )
+    if selection["over_capacity"]:
+        LOG.error(
+            "Global monitoring capacity exceeded; %d wallet(s) not observed "
+            "and left unchanged for review wallet_suffixes=%s",
+            len(selection["over_capacity"]),
+            [wallet[-6:] for _, wallet in selection["over_capacity"]],
+        )
+    return selection["selected"]
 
 
 def still_active(factory, owner: str, wallet: str) -> bool:
@@ -192,7 +267,7 @@ def pending_activations(factory) -> list[tuple[str, str]]:
                 TraderWatchlist.slot_number,
             )
         ).all()
-    return [(owner, wallet.lower()) for owner, wallet in rows]
+    return _clean_rows(rows, "activation")
 
 
 def _pending_activation_exists(factory, owner: str, wallet: str) -> bool:
@@ -282,9 +357,11 @@ def activate_one(
             )
 
         active_count = session.scalar(
-            select(func.count())
-            .select_from(TraderWatchlist)
+            select(
+                func.count(func.distinct(func.lower(TraderWatchlist.wallet_address)))
+            )
             .where(*monitoring_authorized_clauses())
+            .where(func.lower(TraderWatchlist.wallet_address) != wallet)
         )
         if active_count >= MAX_WALLETS:
             return _skipped_activation("CAPACITY_EXHAUSTED", "before_activation")
@@ -343,7 +420,7 @@ def pending_releases(factory) -> list[tuple[str, str]]:
                 TraderWatchlist.slot_number,
             )
         ).all()
-    return [(owner, wallet.lower()) for owner, wallet in rows]
+    return _clean_rows(rows, "release")
 
 
 def release_one(

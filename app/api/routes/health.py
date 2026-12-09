@@ -93,9 +93,28 @@ def websocket_evidence(request: Request) -> dict:
     return result
 
 
+def feed_status(websocket: dict) -> str:
+    """Market-feed evidence for Global Health; VERIFIED only when proven."""
+    if websocket.get("connected") is True:
+        return "VERIFIED"
+    if websocket.get("last_message_at"):
+        return "STALE"
+    return "UNVERIFIED"
+
+
 def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
-    """Build truthful, fail-closed foundation health without unsupported claims."""
+    """Build truthful, fail-closed foundation health without unsupported claims.
+
+    "healthy" requires Global Health HEALTHY, which in turn requires every
+    critical evidence item to be VERIFIED. Evidence without a producer is
+    reported as UNVERIFIED / NOT_AVAILABLE and is never fabricated.
+    """
     global_state = global_evidence.get("state", "UNAVAILABLE")
+    critical = global_evidence.get("critical_evidence")
+    critical = critical if isinstance(critical, dict) else {}
+    critical_verified = bool(critical) and all(
+        value == "VERIFIED" for value in critical.values()
+    )
     database_status = global_evidence.get("database_status", "UNAVAILABLE")
     worker_state = global_evidence.get("position_worker_state", "UNVERIFIED")
     watchdog_status = global_evidence.get("watchdog_status", "UNVERIFIED")
@@ -112,6 +131,7 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         and isinstance(critical_count, int)
         and not isinstance(critical_count, bool)
         and critical_count == 0
+        and critical_verified
     )
     feed_age = websocket.get("feed_age_seconds")
     return {
@@ -126,11 +146,11 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
             f"FRESH ({feed_age}s)" if websocket_connected and feed_age is not None
             else "STALE" if websocket.get("last_message_at") else "UNVERIFIED"
         ),
-        "source_state_status": "UNVERIFIED",
-        "reconciliation_status": "UNVERIFIED",
+        "source_state_status": critical.get("source_state", "UNVERIFIED"),
+        "reconciliation_status": critical.get("reconciliation", "UNVERIFIED"),
         "watchdog_status": watchdog_status,
-        "asset_risk_service_status": "NOT_AVAILABLE",
-        "clock_health": "UNVERIFIED",
+        "asset_risk_service_status": critical.get("asset_risk", "NOT_AVAILABLE"),
+        "clock_health": critical.get("clock", "UNVERIFIED"),
         "execution_readiness": "DISABLED",
         "last_good_sync_at": "NOT_AVAILABLE",
         "critical_incident_count": (
@@ -138,6 +158,14 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         ),
         "authoritative_lock_held": lock_held,
         "position_worker_state": worker_state,
+        "global_health_state": global_state,
+        "critical_evidence": critical,
+        "unverified_critical_evidence": (
+            sorted(name for name, value in critical.items() if value != "VERIFIED")
+            if critical
+            else ["all"]
+        ),
+        "health_reasons": global_evidence.get("reasons", []),
         "checked_at": utc_now_string(),
     }
 
@@ -167,6 +195,7 @@ def health_ready(request: Request, response: Response) -> dict:
     started = monotonic()
     worker_evidence = None
     global_state = "UNAVAILABLE"
+    feed = feed_status(websocket_evidence(request))
     try:
         with request.app.state.engine.connect() as db:
             db.execute(text("SELECT 1"))
@@ -179,7 +208,7 @@ def health_ready(request: Request, response: Response) -> dict:
                 migrations = "applied" if version else "pending"
             else:
                 migrations = "not_configured"
-            global_evidence = global_health_evidence(db)
+            global_evidence = global_health_evidence(db, feed_status=feed)
             worker_evidence = global_evidence
             global_state = global_evidence["state"]
     except Exception:
@@ -209,7 +238,9 @@ def health_trading(request: Request) -> dict:
     try:
         with request.app.state.engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-            evidence = global_health_evidence(connection)
+            evidence = global_health_evidence(
+                connection, feed_status=feed_status(websocket)
+            )
     except Exception:
         evidence = {
             "state": "UNAVAILABLE",

@@ -2,6 +2,26 @@
 
 Explicit owner consent for monitoring only.
 
+GLOBAL CAPACITY
+At most MAX_ACTIVE_WALLETS (10) distinct source wallets may hold a
+monitoring slot at once, across ALL owners. A wallet holds capacity from
+the moment a slot is reserved (REQUESTED) until the worker confirms
+RELEASED; FAILED rows that still hold a slot keep holding capacity, because
+the worker may move them back to REQUESTED without a new reservation.
+Capacity is checked under one global PostgreSQL advisory lock before any
+reservation is accepted, so concurrent requests cannot exceed it. When
+capacity is exhausted the request is rejected; nothing is ever evicted.
+
+SHARED WALLETS (one owner per monitored wallet)
+A source wallet may hold a monitoring slot for only one owner at a time.
+This formalizes the invariant the position worker already enforced at
+activation (WALLET_ACTIVE_FOR_OTHER_OWNER); it is now enforced at
+reservation so a second owner is told immediately instead of being left
+in SUBSCRIBING forever. Consent remains owner-specific: every owner must
+grant their own consent, and one owner's consent or release never affects
+another owner's row. Sharing one observed wallet between several owners is
+an open product decision and is NOT implemented.
+
 FOLLOW != MONITORING
 MONITORING != TRADING
 
@@ -14,7 +34,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.models.trader_candidate import TraderCandidate
@@ -98,6 +118,18 @@ class WatchlistConsentRequired(WatchlistError):
     pass
 
 
+class WatchlistGlobalCapacityReached(WatchlistLimitReached):
+    """All global monitoring capacity is held by other wallets."""
+
+
+class WatchlistWalletUnavailable(WatchlistStateConflict):
+    """The wallet already holds a monitoring slot for another owner."""
+
+
+CAPACITY_LOCK_NAMESPACE = "fomocopy_watchlist_capacity_v1"
+CAPACITY_LOCK_KEY = "global"
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -144,6 +176,80 @@ def lock_owner(session: Session, owner_id: str) -> None:
             "owner_id": owner_id,
         },
     )
+
+
+def lock_global_capacity(session: Session) -> None:
+    """
+    Serialize every slot reservation across all owners.
+
+    Taken BEFORE the owner lock by request_monitoring (the only code path
+    that reserves a slot) and by grant_monitoring_consent (which the API
+    runs in the same transaction), so lock order is always
+    capacity -> owner. Paths that only take the owner lock (release,
+    transition, heartbeat, worker) never take the capacity lock, so they
+    cannot participate in a lock-order cycle.
+    """
+
+    session.execute(
+        text(
+            "SELECT pg_advisory_xact_lock("
+            "hashtext(:namespace), hashtext(:key))"
+        ),
+        {
+            "namespace": CAPACITY_LOCK_NAMESPACE,
+            "key": CAPACITY_LOCK_KEY,
+        },
+    )
+
+
+def slot_holders(session) -> dict[str, set[str]]:
+    """
+    Map each wallet that currently holds a monitoring slot to its owners.
+
+    Accepts a Session or a Core Connection.
+    """
+
+    rows = session.execute(
+        select(
+            func.lower(TraderWatchlist.wallet_address),
+            TraderWatchlist.owner_id,
+        ).where(TraderWatchlist.slot_number.is_not(None))
+    ).all()
+
+    holders: dict[str, set[str]] = {}
+
+    for wallet, owner in rows:
+        holders.setdefault(wallet, set()).add(owner)
+
+    return holders
+
+
+def capacity_evidence(session) -> dict[str, Any]:
+    """
+    Global capacity usage and integrity evidence for health reporting.
+
+    integrity is REQUIRES_REVIEW when stored rows violate the global cap or
+    the one-owner-per-wallet invariant (legacy data or a bypassed service).
+    """
+
+    holders = slot_holders(session)
+    shared = sorted(
+        wallet for wallet, owners in holders.items() if len(owners) > 1
+    )
+    used = len(holders)
+
+    return {
+        "max_wallets": MAX_ACTIVE_WALLETS,
+        "reserved_wallets": used,
+        "remaining_wallets": max(0, MAX_ACTIVE_WALLETS - used),
+        "over_capacity": used > MAX_ACTIVE_WALLETS,
+        "wallets_with_multiple_owners": len(shared),
+        "integrity": (
+            "REQUIRES_REVIEW"
+            if used > MAX_ACTIVE_WALLETS or shared
+            else "CONSISTENT"
+        ),
+    }
 
 
 def get_trader(
@@ -297,6 +403,9 @@ def list_watchlist(
         for entry in entries
     )
 
+    global_reserved = len(slot_holders(session))
+    global_remaining = max(0, MAX_ACTIVE_WALLETS - global_reserved)
+
     return {
         "data": [
             serialize_entry(entry)
@@ -305,10 +414,13 @@ def list_watchlist(
         "count": len(entries),
         "reserved_slots": reserved,
         "max_active_wallets": MAX_ACTIVE_WALLETS,
-        "remaining_slots": max(
-            0,
-            MAX_ACTIVE_WALLETS - reserved,
+        # Never advertise more room than the global cap allows.
+        "remaining_slots": min(
+            max(0, MAX_ACTIVE_WALLETS - reserved),
+            global_remaining,
         ),
+        "global_reserved_wallets": global_reserved,
+        "global_remaining_wallets": global_remaining,
         "trading": "disabled",
     }
 
@@ -336,6 +448,11 @@ def grant_monitoring_consent(
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
 
+    # Same lock order as request_monitoring (capacity -> owner). The API
+    # grants consent and reserves a slot in one transaction; taking the owner
+    # lock first here would invert the order and can deadlock against a
+    # concurrent reservation for the same owner.
+    lock_global_capacity(session)
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
@@ -409,12 +526,17 @@ def request_monitoring(
 
     Consent must already exist in durable storage.
 
+    Global capacity and wallet exclusivity are checked under the global
+    capacity lock before the slot is reserved. A full system rejects the
+    request; it never evicts another wallet.
+
     The caller must authenticate the owner.
     """
 
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
 
+    lock_global_capacity(session)
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)
@@ -480,6 +602,19 @@ def request_monitoring(
     if slot is None:
         raise WatchlistLimitReached(
             "Maximum monitoring slots reached"
+        )
+
+    holders = slot_holders(session)
+    other_owners = holders.get(wallet, set()) - {owner}
+
+    if other_owners:
+        raise WatchlistWalletUnavailable(
+            "Wallet is already reserved for monitoring"
+        )
+
+    if len(holders) >= MAX_ACTIVE_WALLETS:
+        raise WatchlistGlobalCapacityReached(
+            "Global monitoring capacity reached"
         )
 
     now = utc_now()
