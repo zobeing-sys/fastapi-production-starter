@@ -8,6 +8,11 @@ A wallet is observed only while ALL of these hold in PostgreSQL:
 - a monitoring slot is reserved
 - durable explicit owner consent exists and has not been revoked
 
+This worker is also the authoritative activator: an owner-requested
+SUBSCRIBING wallet becomes ACTIVE only after a successful public observation,
+under the worker's verified advisory lock, with consent rechecked inside the
+activating transaction. The API can never set ACTIVE.
+
 FOLLOW != MONITORING. MONITORING != TRADING.
 """
 
@@ -22,13 +27,17 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, update
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
 from app.models.trader_watchlist import TraderWatchlist
 from app.services.hyperliquid_account_state import fetch_account_snapshot
-from app.services.position_snapshot_processor import process_account_snapshot
+from app.services.position_snapshot_processor import (
+    process_account_snapshot,
+    validate_snapshot,
+)
+from app.services.trader_watchlist_service import transition_monitoring
 
 LOG = logging.getLogger("fomocopy.position_worker")
 
@@ -52,14 +61,15 @@ def request_stop(_signum: int, _frame: object) -> None:
     STOP = True
 
 
-def monitoring_authorized_clauses() -> tuple:
+def monitoring_authorized_clauses(status: str = "ACTIVE") -> tuple:
     """SQL predicates that must all hold before any observation step.
 
     Consent is never inferred from ACTIVE or a reserved slot: the durable
     explicit consent columns are checked on every authorization read.
+    ``status`` is ACTIVE for observation and SUBSCRIBING for activation.
     """
     return (
-        TraderWatchlist.status == "ACTIVE",
+        TraderWatchlist.status == status,
         TraderWatchlist.slot_number.is_not(None),
         TraderWatchlist.monitoring_authorized.is_(True),
         TraderWatchlist.consent_granted_at.is_not(None),
@@ -147,7 +157,150 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
             raise RuntimeError(
                 "Position worker lost authoritative lock before persistence"
             )
-        return process_account_snapshot(session, snapshot)
+        result = process_account_snapshot(session, snapshot)
+        if result.get("observation_status") != "REJECTED_STALE":
+            # Per-wallet freshness evidence for real_time_monitored. Only a
+            # successful, persisted observation refreshes it.
+            session.execute(
+                update(TraderWatchlist)
+                .where(TraderWatchlist.id == authorized.id)
+                .values(last_heartbeat_at=utc_now())
+            )
+        return result
+
+
+def pending_activations(factory) -> list[tuple[str, str]]:
+    """Owner-requested SUBSCRIBING wallets with consent and a reserved slot."""
+    with factory() as session:
+        rows = session.execute(
+            select(TraderWatchlist.owner_id, TraderWatchlist.wallet_address)
+            .where(*monitoring_authorized_clauses("SUBSCRIBING"))
+            .order_by(
+                TraderWatchlist.requested_at,
+                TraderWatchlist.owner_id,
+                TraderWatchlist.slot_number,
+            )
+        ).all()
+    return [(owner, wallet.lower()) for owner, wallet in rows]
+
+
+def _pending_activation_exists(factory, owner: str, wallet: str) -> bool:
+    with factory() as session:
+        return session.execute(
+            select(TraderWatchlist.id)
+            .where(TraderWatchlist.owner_id == owner)
+            .where(TraderWatchlist.wallet_address == wallet)
+            .where(*monitoring_authorized_clauses("SUBSCRIBING"))
+        ).first() is not None
+
+
+def _skipped_activation(reason: str, stage: str) -> dict:
+    return {
+        "activation_status": reason,
+        "authorization_stage": stage,
+    }
+
+
+def activate_one(
+    factory,
+    owner: str,
+    wallet: str,
+    *,
+    lock_backend_pid: int,
+) -> dict:
+    """Authoritatively move one SUBSCRIBING wallet to ACTIVE.
+
+    ACTIVE is set only when ALL hold:
+    - explicit unrevoked consent and a reserved slot (checked before the
+      fetch and again under row + owner advisory locks in the activating
+      transaction, so a concurrent revocation always wins);
+    - a successful, validated public Hyperliquid observation of this wallet
+      (any fetch/validation failure propagates and leaves SUBSCRIBING);
+    - this worker's PostgreSQL advisory lock is verifiably held, both via
+      the heartbeat evidence flag and pg_locks inside the transaction;
+    - global capacity and one-owner-per-wallet invariants still hold.
+
+    The activation observation is not persisted; snapshots are persisted
+    only by the ACTIVE observation pipeline (observe_one).
+    """
+    if LOCK_LOST.is_set():
+        raise RuntimeError(
+            "Position worker no longer has authoritative lock evidence"
+        )
+    if not _pending_activation_exists(factory, owner, wallet):
+        return _skipped_activation("SKIPPED_NOT_AUTHORIZED", "before_fetch")
+
+    snapshot = fetch_account_snapshot(wallet)
+    validated = validate_snapshot(snapshot)
+    if validated["wallet"] != wallet.lower():
+        raise RuntimeError("Hyperliquid snapshot wallet mismatch")
+
+    if LOCK_LOST.is_set():
+        raise RuntimeError(
+            "Position worker lost authoritative lock during activation fetch"
+        )
+
+    with factory.begin() as session:
+        session.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext(:namespace), hashtext(:owner))"
+            ),
+            {"namespace": "fomocopy_watchlist_v1", "owner": owner},
+        )
+        pending = session.execute(
+            select(TraderWatchlist.id)
+            .where(TraderWatchlist.owner_id == owner)
+            .where(TraderWatchlist.wallet_address == wallet)
+            .where(*monitoring_authorized_clauses("SUBSCRIBING"))
+            .with_for_update()
+        ).first()
+        if pending is None:
+            return _skipped_activation(
+                "SKIPPED_NOT_AUTHORIZED",
+                "before_activation",
+            )
+
+        if LOCK_LOST.is_set() or not advisory_lock_is_held(
+            session.connection(),
+            lock_backend_pid,
+            LOCK_KEY,
+        ):
+            raise RuntimeError(
+                "Position worker advisory lock not held at activation"
+            )
+
+        active_count = session.scalar(
+            select(func.count())
+            .select_from(TraderWatchlist)
+            .where(*monitoring_authorized_clauses())
+        )
+        if active_count >= MAX_WALLETS:
+            return _skipped_activation("CAPACITY_EXHAUSTED", "before_activation")
+
+        other_owner = session.execute(
+            select(TraderWatchlist.id)
+            .where(TraderWatchlist.wallet_address == wallet)
+            .where(TraderWatchlist.owner_id != owner)
+            .where(*monitoring_authorized_clauses())
+        ).first()
+        if other_owner is not None:
+            return _skipped_activation(
+                "WALLET_ACTIVE_FOR_OTHER_OWNER",
+                "before_activation",
+            )
+
+        result = transition_monitoring(
+            session,
+            owner_id=owner,
+            wallet=wallet,
+            new_status="ACTIVE",
+        )
+        return {
+            "activation_status": "ACTIVATED",
+            "status": result["entry"]["status"],
+            "trading": "disabled",
+        }
 
 
 def check_lock(connection, backend_pid: int) -> None:
@@ -339,6 +492,36 @@ def run() -> None:
         while not STOP and not LOCK_LOST.is_set():
             try:
                 check_lock(lock_connection, backend_pid)
+                pending = pending_activations(factory)
+            except Exception as exc:
+                terminal_error = f"{type(exc).__name__}: {exc}"[:500]
+                LOG.exception("Position worker supervision failed; failing closed")
+                LOCK_LOST.set()
+                terminal_state = "FAILED"
+                break
+            for owner, wallet in pending:
+                if STOP or LOCK_LOST.is_set():
+                    break
+                try:
+                    result = activate_one(
+                        factory,
+                        owner,
+                        wallet,
+                        lock_backend_pid=backend_pid,
+                    )
+                    LOG.info(
+                        "Activation wallet_suffix=%s result=%s",
+                        wallet[-6:],
+                        result,
+                    )
+                except Exception as exc:
+                    terminal_error = f"{type(exc).__name__}: {exc}"[:500]
+                    LOG.exception(
+                        "Activation failed; wallet stays SUBSCRIBING "
+                        "wallet_suffix=%s",
+                        wallet[-6:],
+                    )
+            try:
                 wallets = active_wallets(factory)
             except Exception as exc:
                 terminal_error = f"{type(exc).__name__}: {exc}"[:500]
