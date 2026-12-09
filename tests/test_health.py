@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from app import __version__
@@ -5,13 +6,11 @@ from app.main import create_app
 from tests.helpers import make_settings
 
 
-def test_root_returns_name_version_and_docs(client: TestClient) -> None:
+def test_root_is_not_exposed(client: TestClient) -> None:
+    # The public metadata root was removed; nothing is served at "/".
     response = client.get("/")
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["name"] == "fastapi-production-starter"
-    assert payload["version"] == __version__
-    assert payload["docs_url"] == "/docs"
+    assert response.status_code == 404
+    assert __version__ not in response.text
 
 
 def test_health_returns_ok(client: TestClient) -> None:
@@ -30,9 +29,9 @@ def test_health_does_not_query_the_database() -> None:
     assert response.json() == {"status": "ok"}
 
 
-def test_docs_are_available(client: TestClient) -> None:
-    response = client.get("/docs")
-    assert response.status_code == 200
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_interactive_docs_and_schema_are_disabled(client: TestClient, path) -> None:
+    assert client.get(path).status_code == 404
 
 
 def test_empty_cors_does_not_allow_all_origins(client: TestClient) -> None:

@@ -76,6 +76,7 @@ jobs:
           python -m py_compile alembic/versions/0012_trader_watchlist.py
           python -m py_compile alembic/versions/0016_watchlist_monitoring_consent.py
           python -m py_compile alembic/versions/0017_critical_evidence.py
+          python -m py_compile alembic/versions/0018_day1_final_compliance.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -90,6 +91,9 @@ jobs:
           python -c "import app.services.asset_risk_health"
           python -c "import app.services.position_reconciliation"
           python -c "import app.workers.position_worker_watchdog"
+          python -c "import app.services.asset_risk_coverage"
+          python -c "import app.services.service_incidents"
+          python -c "import app.workers.public_market_worker"
 
       - name: Run Ruff
         run: |
@@ -109,6 +113,12 @@ jobs:
           python -m ruff check alembic/versions/0017_critical_evidence.py
           python -m ruff check tests/test_critical_evidence_producers.py
           python -m ruff check tests/evidence_helpers.py
+          python -m ruff check alembic/versions/0018_day1_final_compliance.py
+          python -m ruff check app/services/asset_risk_coverage.py
+          python -m ruff check app/services/service_incidents.py
+          python -m ruff check tests/test_day1_final_compliance.py
+          python -m ruff check tests/test_alembic.py tests/test_auth.py
+          python -m ruff check tests/test_tasks.py tests/test_health.py
 
       - name: Apply migrations
         run: |
@@ -174,6 +184,17 @@ jobs:
         run: |
           python -m pytest -v tests/test_critical_evidence_producers.py
 
+      - name: Run Day-1 final compliance PostgreSQL tests
+        run: |
+          python -m pytest -v tests/test_day1_final_compliance.py
+
+      - name: Run legacy migration, user, task and root/docs tests
+        run: |
+          python -m pytest -v tests/test_alembic.py
+          python -m pytest -v tests/test_auth.py
+          python -m pytest -v tests/test_tasks.py
+          python -m pytest -v tests/test_health.py
+
       - name: Run Watchlist API Bridge tests
         run: | 
           python -m pytest -v tests/test_watchlist_api_bridge.py
@@ -181,3 +202,7 @@ jobs:
       - name: Run Watchlist Signature Security tests
         run: |
           python -m pytest -v tests/test_watchlist_signature.py
+
+      - name: Run full pytest suite
+        run: |
+          python -m pytest -q

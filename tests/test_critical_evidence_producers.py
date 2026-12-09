@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import delete, select, text
 
 from app.db.session import create_engine_from_settings, create_session_factory
-from app.models.asset_registry import AssetRegistry
+from app.models.asset_registry import RISK_CATEGORIES, AssetRegistry
 from app.models.trader_candidate import TraderCandidate
 from app.models.trader_position_event import TraderPositionEvent
 from app.models.trader_position_monitor_state import TraderPositionMonitorState
@@ -50,7 +50,9 @@ from tests.evidence_helpers import (
     random_wallet,
     seed_all_verified,
     seed_verified_foundation,
+    set_category_coverage,
     set_check,
+    set_feed,
     set_wallet_evidence,
 )
 
@@ -155,6 +157,11 @@ def clean_checks(engine):
     yield
     with engine.begin() as connection:
         connection.execute(text("DELETE FROM critical_evidence_checks"))
+        connection.execute(text(
+            "UPDATE service_incidents SET lifecycle_status = 'RESOLVED', "
+            "resolved_at = now() WHERE service = 'backend' "
+            "AND incident_type LIKE 'CLOCK_%' "
+            "AND lifecycle_status <> 'RESOLVED'"))
 
 
 def snapshot(wallet, positions, *, at=None):
@@ -626,7 +633,9 @@ def test_evidence_thresholds_are_configurable_and_fail_safe():
 
 
 @pytest.mark.integration
-def test_clock_skew_warning_and_critical(engine, clean_checks, scenario):
+def test_clock_skew_warning_and_critical(engine, clean_checks, lock_pid):
+    # Committed producer runs first: an open scenario transaction would hold
+    # row locks on the very incidents the producer opens and resolves.
     thresholds = EvidenceThresholds()
     warning = clock_health.run_clock_check(
         engine, thresholds=thresholds,
@@ -641,15 +650,24 @@ def test_clock_skew_warning_and_critical(engine, clean_checks, scenario):
     assert warning["status"] == "WARNING"
     assert critical["status"] == "CRITICAL"
 
-    now = datetime.now(UTC)
-    seed_all_verified(scenario, now)
-    set_check(scenario, "clock", now, status="WARNING")
-    assert global_health_evidence(scenario, feed_status="VERIFIED", now=now)[
-        "state"] == "WATCH"
-    set_check(scenario, "clock", now, status="CRITICAL")
-    evidence = global_health_evidence(scenario, feed_status="VERIFIED", now=now)
-    assert evidence["state"] == "SAFE_MODE"
-    assert "clock_offset_critical" in evidence["reasons"]
+    connection = engine.connect()
+    transaction = connection.begin()
+    try:
+        now = datetime.now(UTC)
+        neutralize_shared_state(connection)  # hide the incidents committed above
+        seed_verified_foundation(connection, lock_pid, now)
+        seed_all_verified(connection, now)
+        set_check(connection, "clock", now, status="WARNING")
+        assert global_health_evidence(
+            connection, feed_status="VERIFIED", now=now)["state"] == "WATCH"
+        set_check(connection, "clock", now, status="CRITICAL")
+        evidence = global_health_evidence(
+            connection, feed_status="VERIFIED", now=now)
+        assert evidence["state"] == "SAFE_MODE"
+        assert "clock_offset_critical" in evidence["reasons"]
+    finally:
+        transaction.rollback()
+        connection.close()
 
 
 @pytest.mark.integration
@@ -778,22 +796,89 @@ def test_incomplete_risk_coverage_never_claims_full_coverage(scenario):
     detail = evidence["critical_evidence_detail"]["asset_risk"]
     assert evidence["critical_evidence"]["asset_risk"] == "INCOMPLETE"
     assert evidence["state"] == "WATCH"
-    assert (detail["observed_assets"], detail["evaluated_assets"],
+    assert (detail["observed_assets"], detail["fully_covered_assets"],
             detail["risk_unknown_assets"], detail["unregistered_assets"]) == (
-        3, 1, 1, 1)
+        3, 0, 1, 1)
+    assert detail["per_category"]["LIQUIDITY_RISK"]["MISSING"] == 2
 
-    # Evaluated, known risk for every observed asset is full coverage; a
-    # stale evaluation is not.
-    add_registry_asset(scenario, b, risk_state="RISK_HIGH", evaluated_age=60,
-                       now=now)
-    add_registry_asset(scenario, c, risk_state="RISK_BLOCKED", evaluated_age=60,
-                       now=now)
-    assert collect_critical_evidence(scenario, now=now)["asset_risk"][
-        "status"] == "VERIFIED"
-    add_registry_asset(scenario, c, risk_state="RISK_BLOCKED",
-                       evaluated_age=10 * 86400, now=now)
-    assert collect_critical_evidence(scenario, now=now)["asset_risk"][
-        "status"] == "INCOMPLETE"
+
+@pytest.mark.integration
+def test_per_category_coverage_is_required_for_every_category(scenario):
+    now = datetime.now(UTC)
+    wallet = seed_all_verified(scenario, now)
+    candidate = scenario.execute(text(
+        "SELECT id FROM trader_candidates WHERE wallet_address = :w"
+    ), {"w": wallet}).scalar_one()
+    covered, blocked = (f"CAT{uuid4().hex[:5].upper()}" for _ in range(2))
+    for asset in (covered, blocked):
+        add_position(scenario, candidate, wallet, asset)
+    add_registry_asset(scenario, covered, risk_state="RISK_CAUTION",
+                       evaluated_age=60, now=now)
+    add_registry_asset(scenario, blocked, risk_state="RISK_BLOCKED",
+                       evaluated_age=60, now=now)
+
+    # Fifteen of sixteen categories verified is not coverage.
+    set_category_coverage(scenario, covered, now,
+                          categories=RISK_CATEGORIES[:-1])
+    set_category_coverage(scenario, covered, now,
+                          categories=RISK_CATEGORIES[-1:],
+                          status="NOT_CONFIGURED")
+    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
+    assert detail["status"] == "INCOMPLETE"
+    assert detail["per_category"][RISK_CATEGORIES[-1]]["NOT_CONFIGURED"] == 1
+    assert detail["blocked_assets"] == 1
+
+    # Every category verified (and the other asset blocked) is coverage.
+    set_category_coverage(scenario, covered, now)
+    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
+    assert detail["status"] == "VERIFIED"
+    assert detail["fully_covered_assets"] == 1
+    assert detail["coverage_basis"] == "ALL_CATEGORIES_VERIFIED_OR_BLOCKED"
+
+    # Expired category evidence ages out at read time.
+    set_category_coverage(scenario, covered, now,
+                          categories=RISK_CATEGORIES[:1], verified_age=7200,
+                          ttl=3600)
+    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
+    assert detail["status"] == "INCOMPLETE"
+    assert detail["per_category"][RISK_CATEGORIES[0]]["STALE"] == 1
+
+
+@pytest.mark.integration
+def test_verified_categories_never_cover_risk_unknown(scenario):
+    now = datetime.now(UTC)
+    wallet = seed_all_verified(scenario, now)
+    candidate = scenario.execute(text(
+        "SELECT id FROM trader_candidates WHERE wallet_address = :w"
+    ), {"w": wallet}).scalar_one()
+    asset = f"UNK{uuid4().hex[:5].upper()}"
+    add_position(scenario, candidate, wallet, asset)
+    add_registry_asset(scenario, asset, risk_state="RISK_UNKNOWN", now=now)
+    set_category_coverage(scenario, asset, now)
+    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
+    assert detail["status"] == "INCOMPLETE"
+    assert detail["risk_unknown_assets"] == 1
+
+
+@pytest.mark.integration
+def test_feed_specific_freshness(scenario):
+    now = datetime.now(UTC)
+    seed_all_verified(scenario, now)
+    assert global_health_evidence(scenario, feed_status="VERIFIED", now=now)[
+        "state"] == "HEALTHY"
+    # Socket connected and producer publishing, but the channel went silent.
+    set_feed(scenario, now, message_age=300)
+    evidence = global_health_evidence(scenario, feed_status="VERIFIED", now=now)
+    assert evidence["critical_evidence"]["market_feed"] == "STALE"
+    assert evidence["state"] == "WATCH"
+    # The producer itself stopped publishing.
+    set_feed(scenario, now, message_age=2, published_age=600)
+    assert collect_critical_evidence(scenario, now=now)["market_feeds"][
+        "status"] == "STALE"
+    # No per-feed evidence at all.
+    scenario.execute(text("DELETE FROM market_feed_freshness"))
+    evidence = global_health_evidence(scenario, feed_status="VERIFIED", now=now)
+    assert evidence["critical_evidence"]["market_feed"] == "UNVERIFIED"
 
 
 @pytest.mark.integration

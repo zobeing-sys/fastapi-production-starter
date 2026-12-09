@@ -22,6 +22,10 @@ from sqlalchemy.orm import Session
 
 from app.models.asset_registry import RISK_CATEGORIES, AssetRegistry
 from app.models.asset_risk_event import AssetRiskEvent
+from app.services.asset_risk_coverage import (
+    audit_asset_event,
+    persist_certified_coverage,
+)
 
 BLOCKING = frozenset({
     "MARKET_SUSPENSION",
@@ -283,6 +287,24 @@ def record_risk_warning(
 
     asset.risk_categories = sorted(
         set(categories) | {category}
+    )
+
+    audit_asset_event(
+        session,
+        action="asset_risk_warning_recorded",
+        asset_id=asset.id,
+        before={"risk_state": current, "risk_categories": categories},
+        after={
+            "risk_state": new_state,
+            "risk_categories": asset.risk_categories,
+            "risk_category": category,
+            "severity": severity,
+            "source": source,
+            "source_reference": source_reference,
+            "observed_at": observed_at.isoformat(),
+            "event_fingerprint": fingerprint,
+            "authorization_state": getattr(asset, "authorization_state", None),
+        },
     )
 
     return event
@@ -554,5 +576,32 @@ def certify_risk_normal(
 
     if asset.authorization_state != authorization_before:
         raise RuntimeError("Authorization changed during risk certification")
+
+    # Per-category coverage rows: the certification's inputs become durable,
+    # individually expiring evidence.
+    persist_certified_coverage(
+        session,
+        asset=asset,
+        inputs=inputs,
+        max_age=max_evidence_age,
+        certified_at=certified_at,
+    )
+    audit_asset_event(
+        session,
+        action="asset_risk_certified_normal",
+        asset_id=asset.id,
+        before={"risk_state": current},
+        after={
+            "risk_state": "RISK_NORMAL",
+            "risk_coverage_status": "RISK_COVERAGE_COMPLETE",
+            "categories": sorted(inputs),
+            "certified_at": certified_at.isoformat(),
+            "risk_recheck_at": asset.risk_recheck_at.isoformat(),
+            "event_fingerprint": fingerprint,
+            "source": source,
+            "authorization_state": asset.authorization_state,
+            "authorization_unchanged": True,
+        },
+    )
 
     return event

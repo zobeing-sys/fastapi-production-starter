@@ -35,6 +35,9 @@ VERIFIED = "VERIFIED"
 RISK_INCREASING_EVENTS = frozenset({"OPEN", "INCREASE", "REVERSAL"})
 RISK_REDUCING_EVENTS = frozenset({"REDUCE", "FULL_CLOSE"})
 MARKET_IDENTIFIER_PREFIX = "hyperliquid-perp:"
+# Every feed listed here must be individually fresh before market_feed can
+# be VERIFIED; a connected socket alone is not feed evidence.
+REQUIRED_MARKET_FEEDS = ("hyperliquid_ws:allMids",)
 
 # Wallets currently authorized for observation. Mirrors the position
 # worker's monitoring_authorized_clauses(): consent is never inferred.
@@ -65,6 +68,8 @@ class EvidenceThresholds:
     asset_risk_check_interval_seconds: int = 60
     asset_risk_stale_seconds: int = 180
     asset_risk_evaluation_max_age_seconds: int = 86400
+    asset_risk_category_max_age_seconds: int = 86400
+    market_feed_stale_seconds: int = 45
 
 
 def load_thresholds(environ: dict[str, str] | None = None) -> EvidenceThresholds:
@@ -300,7 +305,43 @@ def record_reconciliation(
             "detail": json.dumps(stored_detail, default=str),
         },
     )
+    _sync_reconciliation_incident(connection, wallet, effective, check, stamp)
     return effective
+
+
+RECONCILIATION_INCIDENT_SERVICE = "hyperliquid_info"
+
+
+def reconciliation_unavailable_incident_type(wallet: str) -> str:
+    return f"RECONCILIATION_UNAVAILABLE_{wallet.lower()}"
+
+
+def _sync_reconciliation_incident(
+    connection, wallet: str, status: str, check: dict, stamp: datetime
+) -> None:
+    """HIGH incident while missed transitions cannot be verified."""
+    from app.services.service_incidents import (
+        open_or_observe_incident,
+        resolve_incident_by_key,
+    )
+
+    incident_type = reconciliation_unavailable_incident_type(wallet)
+    if status == "UNAVAILABLE":
+        open_or_observe_incident(
+            connection,
+            service=RECONCILIATION_INCIDENT_SERVICE,
+            incident_type=incident_type,
+            severity="HIGH",
+            evidence={"wallet_suffix": wallet[-6:], **check},
+            observed_at=stamp,
+        )
+    elif status == VERIFIED:
+        resolve_incident_by_key(
+            connection,
+            incident_key=f"{RECONCILIATION_INCIDENT_SERVICE}:{incident_type}",
+            evidence={"reconciliation": VERIFIED, "method": check.get("method")},
+            resolved_at=stamp,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +518,57 @@ def clock_evidence(
     return {**evidence, "status": status}
 
 
+def market_feed_evidence(
+    connection, now: datetime, thresholds: EvidenceThresholds
+) -> dict:
+    """Per-feed freshness from market_feed_freshness; never inferred."""
+    rows = {
+        row["feed_key"]: dict(row)
+        for row in connection.execute(
+            text("""
+                SELECT feed_key, socket_state, last_message_at, message_count,
+                       last_published_at
+                FROM market_feed_freshness
+                WHERE feed_key = ANY(:keys)
+            """),
+            {"keys": list(REQUIRED_MARKET_FEEDS)},
+        ).mappings().all()
+    }
+    feeds: dict[str, dict] = {}
+    limit = thresholds.market_feed_stale_seconds
+    for key in REQUIRED_MARKET_FEEDS:
+        row = rows.get(key)
+        if row is None:
+            feeds[key] = {"status": "UNVERIFIED", "reason": "no_feed_evidence"}
+            continue
+        message_age = _age_seconds(now, row["last_message_at"])
+        published_age = _age_seconds(now, row["last_published_at"])
+        detail = {
+            "last_message_at": _iso(row["last_message_at"]),
+            "message_age_seconds": message_age,
+            "producer_age_seconds": published_age,
+            "message_count": row["message_count"],
+            "socket_state": row["socket_state"],
+        }
+        skew = thresholds.source_time_max_skew_seconds
+        if message_age is None or message_age < -skew:
+            status = "UNVERIFIED"
+        elif published_age is None or published_age < -skew or published_age > limit:
+            status = "STALE"  # the producer itself stopped publishing
+        elif message_age > limit:
+            status = "STALE"  # connected, but this feed went silent
+        elif row["socket_state"] != "CONNECTED":
+            status = "DEGRADED"
+        else:
+            status = VERIFIED
+        feeds[key] = {**detail, "status": status}
+    status = _aggregate(
+        {key: value["status"] for key, value in feeds.items()},
+        ("STALE", "DEGRADED", "UNVERIFIED"),
+    )
+    return {"status": status, "feeds": feeds, "stale_after_seconds": limit}
+
+
 def asset_risk_evidence(
     connection,
     now: datetime,
@@ -484,12 +576,15 @@ def asset_risk_evidence(
     *,
     source_state_status: str,
 ) -> dict:
-    """Asset Risk availability, coverage and evaluation freshness.
+    """Asset Risk availability, per-category coverage and freshness.
 
     Availability (the producer ran recently) is reported separately from
-    approval. VERIFIED means every currently observed asset is registered
-    and has a fresh, known risk evaluation; RISK_UNKNOWN is never coverage.
+    approval. An observed asset is covered only when EVERY risk category
+    carries fresh VERIFIED evidence, or when it is RISK_BLOCKED (no new risk
+    can ever be taken on it). RISK_UNKNOWN is never coverage.
     """
+    from app.models.asset_registry import RISK_CATEGORIES
+
     row = _check_row(connection, "asset_risk")
     if row is None:
         return {"status": "NOT_AVAILABLE", "service_status": "NOT_AVAILABLE",
@@ -507,8 +602,7 @@ def asset_risk_evidence(
     assets = connection.execute(
         text(f"""
             SELECT DISTINCT s.asset, a.id AS registry_id, a.risk_state,
-                   a.risk_coverage ->> 'status' AS coverage_status,
-                   a.last_risk_evaluated_at, a.risk_recheck_at
+                   a.risk_coverage ->> 'status' AS coverage_status
             FROM trader_position_snapshots s
             JOIN ({MONITORED_WALLETS_SQL}) m
               ON m.wallet_address = lower(s.wallet_address)
@@ -518,37 +612,67 @@ def asset_risk_evidence(
         """),
         {"prefix": MARKET_IDENTIFIER_PREFIX},
     ).mappings().all()
+    registry_ids = [a["registry_id"] for a in assets if a["registry_id"]]
+    coverage_rows = connection.execute(
+        text("""
+            SELECT asset_registry_id, risk_category, status, verified_at,
+                   expires_at
+            FROM asset_risk_category_coverage
+            WHERE asset_registry_id = ANY(:ids)
+        """),
+        {"ids": registry_ids},
+    ).mappings().all()
+    by_asset: dict = {}
+    for cov in coverage_rows:
+        by_asset.setdefault(cov["asset_registry_id"], {})[cov["risk_category"]] = cov
 
+    def category_status(cov) -> str:
+        if cov is None:
+            return "MISSING"
+        if cov["status"] != VERIFIED:
+            return cov["status"]
+        verified_age = _age_seconds(now, cov["verified_at"])
+        expires = _aware(cov["expires_at"])
+        if (
+            verified_age is None
+            or verified_age < -thresholds.source_time_max_skew_seconds
+            or expires is None
+            or expires <= now
+            or verified_age > thresholds.asset_risk_category_max_age_seconds
+        ):
+            return "STALE"
+        return VERIFIED
+
+    per_category = {
+        category: {"VERIFIED": 0, "STALE": 0, "NOT_CONFIGURED": 0,
+                   "NOT_AVAILABLE": 0, "FAILED": 0, "MISSING": 0}
+        for category in RISK_CATEGORIES
+    }
     observed = len(assets)
-    registered = 0
-    unknown = 0
-    stale_evaluation = 0
-    incomplete_normal = 0
-    evaluated = 0
+    registered = unknown = blocked = fully_covered = incomplete_normal = 0
     for asset in assets:
         if asset["registry_id"] is None:
             continue
         registered += 1
-        if asset["risk_state"] == "RISK_UNKNOWN" or asset["risk_state"] is None:
+        categories = by_asset.get(asset["registry_id"], {})
+        verified_all = True
+        for category in RISK_CATEGORIES:
+            status = category_status(categories.get(category))
+            per_category[category][status] = per_category[category].get(status, 0) + 1
+            verified_all = verified_all and status == VERIFIED
+        state = asset["risk_state"]
+        if state in (None, "RISK_UNKNOWN"):
             unknown += 1
-            continue
-        if (
-            asset["risk_state"] == "RISK_NORMAL"
-            and asset["coverage_status"] != "RISK_COVERAGE_COMPLETE"
+        if state == "RISK_NORMAL" and asset["coverage_status"] != (
+            "RISK_COVERAGE_COMPLETE"
         ):
             incomplete_normal += 1
-            continue
-        evaluated_age = _age_seconds(now, asset["last_risk_evaluated_at"])
-        recheck = _aware(asset["risk_recheck_at"])
-        if (
-            evaluated_age is None
-            or evaluated_age > thresholds.asset_risk_evaluation_max_age_seconds
-            or (recheck is not None and recheck <= now)
-        ):
-            stale_evaluation += 1
-            continue
-        evaluated += 1
+        if verified_all and state not in (None, "RISK_UNKNOWN"):
+            fully_covered += 1
+        elif state == "RISK_BLOCKED":
+            blocked += 1
 
+    covered = fully_covered + blocked
     if observed == 0:
         # An empty risk set is only "covered" when fresh source evidence
         # proves the monitored wallets hold no positions.
@@ -557,8 +681,12 @@ def asset_risk_evidence(
             "NO_OBSERVED_ASSETS_SOURCE_UNVERIFIED"
         )
     else:
-        complete = evaluated == observed
-        basis = "ALL_OBSERVED_ASSETS_EVALUATED" if complete else "INCOMPLETE"
+        complete = covered == observed and incomplete_normal == 0
+        basis = "ALL_CATEGORIES_VERIFIED_OR_BLOCKED" if complete else "INCOMPLETE"
+    category_complete = {
+        category: counts["VERIFIED"] == registered and registered == observed
+        for category, counts in per_category.items()
+    }
     return {
         "status": VERIFIED if complete else "INCOMPLETE",
         "service_status": "AVAILABLE",
@@ -567,9 +695,12 @@ def asset_risk_evidence(
         "registered_assets": registered,
         "unregistered_assets": observed - registered,
         "risk_unknown_assets": unknown,
-        "stale_evaluations": stale_evaluation,
+        "fully_covered_assets": fully_covered,
+        "blocked_assets": blocked,
         "normal_without_complete_coverage": incomplete_normal,
-        "evaluated_assets": evaluated,
+        "categories_required": len(RISK_CATEGORIES),
+        "categories_fully_covered": sum(category_complete.values()),
+        "per_category": per_category,
         "coverage_basis": basis,
         "risk_approval": "NOT_GRANTED_BY_HEALTH",
     }
@@ -610,6 +741,11 @@ def collect_critical_evidence(
         "reconciliation", {"status": "UNVERIFIED", "reason": "evidence_read_failed"}
     )
     guarded("clock", "UNVERIFIED", lambda: clock_evidence(connection, now, thresholds))
+    guarded(
+        "market_feeds",
+        "UNVERIFIED",
+        lambda: market_feed_evidence(connection, now, thresholds),
+    )
     guarded(
         "asset_risk",
         "NOT_AVAILABLE",

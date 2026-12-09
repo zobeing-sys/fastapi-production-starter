@@ -12,6 +12,9 @@ from app.services.critical_evidence import collect_critical_evidence
 from app.services.trader_watchlist_service import capacity_evidence
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
+# Incident severities, least severe first. HIGH blocks HEALTHY but does not
+# degrade the foundation; CRITICAL degrades it.
+SEVERITY_ORDER = ("INFO", "WARNING", "HIGH", "CRITICAL")
 WATCHDOG_STALE_SECONDS = 30
 
 # Global Health states, most severe first.
@@ -67,7 +70,13 @@ def open_or_observe_incident(
     evidence: dict,
     observed_at: datetime | None = None,
 ) -> UUID:
-    """Atomically create an incident or update its unresolved occurrence."""
+    """Atomically create an incident or update its unresolved occurrence.
+
+    A repeated occurrence with a higher severity escalates the unresolved
+    incident (audited); severity is never lowered here.
+    """
+    if severity not in SEVERITY_ORDER:
+        raise ValueError(f"Unsupported incident severity: {severity}")
     stamp = observed_at or datetime.now(UTC)
     incident_key = f"{service}:{incident_type}"
     connection.execute(
@@ -76,7 +85,8 @@ def open_or_observe_incident(
     )
     row = connection.execute(
         text("""
-            SELECT incident_id, lifecycle_status, occurrence_count, evidence
+            SELECT incident_id, lifecycle_status, occurrence_count, evidence,
+                   severity
             FROM service_incidents
             WHERE incident_key = :key
               AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
@@ -87,22 +97,37 @@ def open_or_observe_incident(
     if row is not None:
         merged = row["evidence"] if isinstance(row["evidence"], dict) else {}
         merged.update(evidence)
+        current = row["severity"]
+        escalated = (
+            current in SEVERITY_ORDER
+            and SEVERITY_ORDER.index(severity) > SEVERITY_ORDER.index(current)
+        )
         connection.execute(
             text("""
                 UPDATE service_incidents
                 SET last_observed_at = :stamp,
                     occurrence_count = :count,
                     evidence = CAST(:evidence AS jsonb),
+                    severity = :severity,
                     updated_at = :stamp
                 WHERE incident_id = :id
             """),
             {
                 "stamp": stamp,
                 "count": row["occurrence_count"] + 1,
-                "evidence": json.dumps(merged),
+                "evidence": json.dumps(merged, default=str),
+                "severity": severity if escalated else current,
                 "id": row["incident_id"],
             },
         )
+        if escalated:
+            _audit(
+                connection,
+                action="incident_escalated",
+                target=str(row["incident_id"]),
+                before={"severity": current},
+                after={"severity": severity, "incident_key": incident_key},
+            )
         return row["incident_id"]
 
     incident_id = uuid4()
@@ -123,7 +148,7 @@ def open_or_observe_incident(
             "type": incident_type,
             "severity": severity,
             "stamp": stamp,
-            "evidence": json.dumps(evidence),
+            "evidence": json.dumps(evidence, default=str),
         },
     )
     _audit(
@@ -184,6 +209,55 @@ def resolve_verified_incidents(
             action="incident_resolved",
             target=str(row["incident_id"]),
             before={"lifecycle_status": row["lifecycle_status"], "evidence": prior},
+            after={"lifecycle_status": "RESOLVED", "recovery": evidence},
+        )
+    return len(rows)
+
+
+def resolve_incident_by_key(
+    connection,
+    *,
+    incident_key: str,
+    evidence: dict,
+    resolved_at: datetime | None = None,
+) -> int:
+    """Resolve one incident identity on positive recovery evidence.
+
+    Targeted by key so that one producer's recovery never resolves another
+    producer's incident. REQUIRES_REVIEW incidents are never auto-resolved.
+    """
+    stamp = resolved_at or datetime.now(UTC)
+    rows = connection.execute(
+        text("""
+            SELECT incident_id, lifecycle_status, evidence
+            FROM service_incidents
+            WHERE incident_key = :key
+              AND lifecycle_status IN ('OPEN','ACKNOWLEDGED')
+            FOR UPDATE
+        """),
+        {"key": incident_key},
+    ).mappings().all()
+    for row in rows:
+        prior = row["evidence"] if isinstance(row["evidence"], dict) else {}
+        connection.execute(
+            text("""
+                UPDATE service_incidents
+                SET lifecycle_status = 'RESOLVED', resolved_at = :stamp,
+                    last_observed_at = :stamp,
+                    evidence = CAST(:evidence AS jsonb), updated_at = :stamp
+                WHERE incident_id = :id
+            """),
+            {
+                "stamp": stamp,
+                "evidence": json.dumps({**prior, "recovery": evidence}, default=str),
+                "id": row["incident_id"],
+            },
+        )
+        _audit(
+            connection,
+            action="incident_resolved",
+            target=str(row["incident_id"]),
+            before={"lifecycle_status": row["lifecycle_status"]},
             after={"lifecycle_status": "RESOLVED", "recovery": evidence},
         )
     return len(rows)
@@ -345,7 +419,9 @@ def global_health_evidence(
             checked_at = checked_at.replace(tzinfo=UTC)
         watchdog_age = (datetime.now(UTC) - checked_at).total_seconds()
         if 0 <= watchdog_age <= WATCHDOG_STALE_SECONDS:
-            watchdog_status = "CONNECTED" if watchdog["state"] == "CONNECTED" else "DEGRADED"
+            watchdog_status = (
+                "CONNECTED" if watchdog["state"] == "CONNECTED" else "DEGRADED"
+            )
         else:
             watchdog_status = "STALE"
 
@@ -353,6 +429,13 @@ def global_health_evidence(
         text("""
             SELECT count(*) FROM service_incidents
             WHERE severity = 'CRITICAL'
+              AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
+        """)
+    ).scalar_one()
+    high_count = connection.execute(
+        text("""
+            SELECT count(*) FROM service_incidents
+            WHERE severity = 'HIGH'
               AND lifecycle_status IN ('OPEN','ACKNOWLEDGED','REQUIRES_REVIEW')
         """)
     ).scalar_one()
@@ -411,7 +494,12 @@ def global_health_evidence(
         "watchdog": (
             "VERIFIED" if watchdog_status == "CONNECTED" else watchdog_status
         ),
-        "market_feed": feed_status or "UNVERIFIED",
+        # Socket-level evidence from the caller AND per-feed freshness.
+        "market_feed": (
+            produced["market_feeds"]["status"]
+            if feed_status == "VERIFIED"
+            else feed_status or "UNVERIFIED"
+        ),
         **{name: produced[name]["status"] for name in PRODUCED_CRITICAL_EVIDENCE},
     }
     unverified = sorted(
@@ -435,6 +523,8 @@ def global_health_evidence(
         reasons.append("reconciliation_mismatch")
     if clock_critical:
         reasons.append("clock_offset_critical")
+    if high_count:
+        reasons.append("unresolved_high_incidents")
     if not foundation_healthy:
         reasons.append("foundation_degraded")
     reasons.extend(f"unverified:{name}" for name in unverified)
@@ -451,7 +541,7 @@ def global_health_evidence(
         state = "REQUIRES_REVIEW"
     elif not foundation_healthy:
         state = "DEGRADED"
-    elif unverified:
+    elif unverified or high_count:
         state = "WATCH"
     else:
         state = "HEALTHY"
@@ -465,6 +555,7 @@ def global_health_evidence(
         "watchdog_status": watchdog_status,
         "watchdog_age_seconds": watchdog_age,
         "unresolved_critical_incidents": critical_count,
+        "unresolved_high_incidents": high_count,
         "incidents_requiring_review": review_count,
         "database_status": "CONNECTED",
         "critical_evidence": critical_evidence,
