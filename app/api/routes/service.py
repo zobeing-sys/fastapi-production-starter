@@ -5,13 +5,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.api.routes.health import websocket_evidence
+from app.api.routes.health import feed_status, websocket_evidence
 from app.core.dependencies import (
     verify_backend_bearer_token,
     verify_backend_service_token,
 )
 from app.services.nansen_health import get_nansen_evidence
-from app.services.service_incidents import transition_incident
+from app.services.service_incidents import (
+    global_health_evidence,
+    transition_incident,
+)
 
 router = APIRouter(prefix="/service", tags=["service"])
 
@@ -23,10 +26,9 @@ def service_health(
 ) -> dict[str, str]:
     """Protected false-green-safe Global Health response."""
     try:
+        feed = feed_status(websocket_evidence(request))
         with request.app.state.engine.connect() as connection:
-            evidence = __import__(
-                "app.services.service_incidents", fromlist=["global_health_evidence"]
-            ).global_health_evidence(connection)
+            evidence = global_health_evidence(connection, feed_status=feed)
         healthy = evidence["state"] == "HEALTHY"
         return {
             "status": "healthy" if healthy else "degraded",

@@ -392,15 +392,107 @@ def test_authorization_row_lock_serializes_concurrent_revocation(
 
 
 @pytest.mark.integration
-def test_global_capacity_over_ten_fails_closed(
+def test_global_capacity_over_ten_never_crashes_or_evicts(
     worker_factory,
     watchlist_rows,
 ):
-    for _ in range(worker.MAX_WALLETS + 1):
+    """Legacy over-capacity rows: observe at most ten, change nothing."""
+    baseline = len(worker.active_wallets(worker_factory))
+    created = [
         watchlist_rows(status="ACTIVE", slot=1)
+        for _ in range(worker.MAX_WALLETS + 1 - baseline)
+    ]
 
-    with pytest.raises(RuntimeError, match="capacity exceeded"):
-        worker.active_wallets(worker_factory)
+    selected = worker.active_wallets(worker_factory)  # must not raise
+    selection = worker.monitoring_selection(worker_factory)
+
+    assert len(selected) == worker.MAX_WALLETS
+    assert len({wallet for _, wallet in selected}) == worker.MAX_WALLETS
+    assert len(selection["over_capacity"]) == 1
+
+    # Deterministic: the same wallets are chosen every loop.
+    assert worker.active_wallets(worker_factory) == selected
+
+    # Nothing was evicted: every row is still ACTIVE with its slot.
+    with worker_factory() as session:
+        statuses = session.execute(
+            select(TraderWatchlist.status, TraderWatchlist.slot_number)
+            .where(
+                TraderWatchlist.wallet_address.in_(
+                    [wallet for _, wallet in created]
+                )
+            )
+        ).all()
+    assert len(statuses) == len(created)
+    assert all(row == ("ACTIVE", 1) for row in statuses)
+
+
+@pytest.mark.integration
+def test_wallet_with_multiple_owners_is_observed_once_without_crash(
+    worker_factory,
+    watchlist_rows,
+):
+    first_owner, wallet = watchlist_rows(status="ACTIVE", slot=1)
+    second_owner = f"position-worker-{uuid4().hex}"
+    with worker_factory.begin() as session:
+        candidate_id = session.scalar(
+            select(TraderCandidate.id).where(
+                TraderCandidate.wallet_address == wallet
+            )
+        )
+        session.add(
+            TraderWatchlist(
+                owner_id=second_owner,
+                trader_candidate_id=candidate_id,
+                wallet_address=wallet,
+                status="ACTIVE",
+                slot_number=1,
+                monitoring_authorized=True,
+                consent_granted_at=CONSENT_GRANTED_AT,
+            )
+        )
+
+    selected = worker.active_wallets(worker_factory)  # must not raise
+    matches = [row for row in selected if row[1] == wallet]
+    assert len(matches) == 1
+    assert matches[0][0] in {first_owner, second_owner}
+    selection = worker.monitoring_selection(worker_factory)
+    assert any(dup[1] == wallet for dup in selection["duplicates"])
+
+
+@pytest.mark.integration
+def test_malformed_wallet_row_is_skipped_not_fatal(
+    worker_factory,
+    watchlist_rows,
+):
+    good_owner, good_wallet = watchlist_rows(status="ACTIVE", slot=1)
+    _, carrier_wallet = watchlist_rows(status=None)
+    bad_owner = f"position-worker-{uuid4().hex}"
+    with worker_factory.begin() as session:
+        candidate_id = session.scalar(
+            select(TraderCandidate.id).where(
+                TraderCandidate.wallet_address == carrier_wallet
+            )
+        )
+        for status in ("ACTIVE", "SUBSCRIBING"):
+            session.add(
+                TraderWatchlist(
+                    owner_id=f"{bad_owner}-{status}",
+                    trader_candidate_id=candidate_id,
+                    wallet_address="NOT-A-WALLET",
+                    status=status,
+                    slot_number=1,
+                    monitoring_authorized=True,
+                    consent_granted_at=CONSENT_GRANTED_AT,
+                )
+            )
+
+    selected = worker.active_wallets(worker_factory)
+    assert (good_owner, good_wallet) in selected
+    assert all(wallet != "not-a-wallet" for _, wallet in selected)
+    assert worker.monitoring_selection(worker_factory)["malformed"] >= 1
+    pending = worker.pending_activations(worker_factory)
+    assert all(wallet.startswith("0x") for _, wallet in pending)
 
 
 @pytest.mark.integration

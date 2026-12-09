@@ -101,12 +101,30 @@ class FakeSession:
         self.flushes += 1
 
 
-def patch_storage(monkeypatch, entries, trader_id):
+def patch_storage(monkeypatch, entries, trader_id, other_holders=None):
     monkeypatch.setattr(
         svc,
         "lock_owner",
         lambda session, owner: None,
     )
+    monkeypatch.setattr(
+        svc,
+        "lock_global_capacity",
+        lambda session: None,
+    )
+
+    def holders(session):
+        result = {}
+        for entry in entries:
+            if entry.slot_number is not None:
+                result.setdefault(
+                    entry.wallet_address.lower(), set()
+                ).add(entry.owner_id)
+        for wallet, owners in (other_holders or {}).items():
+            result.setdefault(wallet, set()).update(owners)
+        return result
+
+    monkeypatch.setattr(svc, "slot_holders", holders)
     monkeypatch.setattr(
         svc,
         "get_trader",
@@ -440,3 +458,72 @@ def test_service_exposes_no_trading_operations():
         for name in functions
         if forbidden & set(name.lower().split("_"))
     ]
+
+
+# --- Global capacity and wallet exclusivity --------------------------------
+
+
+def _unique_wallet(index):
+    return "0x" + f"{index:040x}"
+
+
+def test_global_capacity_counts_distinct_wallets_across_owners(monkeypatch):
+    trader_id = uuid4()
+    entries = [make_entry(None, "AVAILABLE", trader_candidate_id=trader_id)]
+    others = {
+        _unique_wallet(i): {f"other-owner-{i}"} for i in range(1, 11)
+    }
+    patch_storage(monkeypatch, entries, trader_id, others)
+
+    with pytest.raises(svc.WatchlistGlobalCapacityReached):
+        svc.request_monitoring(
+            FakeSession(),
+            owner_id="primary",
+            wallet="0x" + "a" * 40,
+        )
+
+    # Nothing was reserved and nothing was evicted.
+    assert entries[0].slot_number is None
+    assert entries[0].status == "AVAILABLE"
+    assert len(others) == 10
+
+
+def test_global_capacity_reached_is_a_limit_error():
+    assert issubclass(
+        svc.WatchlistGlobalCapacityReached, svc.WatchlistLimitReached
+    )
+
+
+def test_request_below_global_capacity_reserves(monkeypatch):
+    trader_id = uuid4()
+    entries = [make_entry(None, "AVAILABLE", trader_candidate_id=trader_id)]
+    others = {
+        _unique_wallet(i): {f"other-owner-{i}"} for i in range(1, 10)
+    }
+    patch_storage(monkeypatch, entries, trader_id, others)
+
+    result = svc.request_monitoring(
+        FakeSession(),
+        owner_id="primary",
+        wallet="0x" + "a" * 40,
+    )
+
+    assert result["changed"] is True
+    assert entries[0].status == "REQUESTED"
+    assert entries[0].slot_number == 1
+
+
+def test_wallet_held_by_another_owner_is_rejected(monkeypatch):
+    trader_id = uuid4()
+    entries = [make_entry(None, "AVAILABLE", trader_candidate_id=trader_id)]
+    others = {"0x" + "a" * 40: {"someone-else"}}
+    patch_storage(monkeypatch, entries, trader_id, others)
+
+    with pytest.raises(svc.WatchlistWalletUnavailable):
+        svc.request_monitoring(
+            FakeSession(),
+            owner_id="primary",
+            wallet="0x" + "a" * 40,
+        )
+
+    assert entries[0].slot_number is None

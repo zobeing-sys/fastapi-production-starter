@@ -30,11 +30,13 @@ from app.services.trader_watchlist_service import (
     WatchlistConsentRequired,
     WatchlistEntryNotFound,
     WatchlistError,
+    WatchlistGlobalCapacityReached,
     WatchlistInvalidInput,
     WatchlistInvalidTransition,
     WatchlistLimitReached,
     WatchlistStateConflict,
     WatchlistTraderNotFound,
+    WatchlistWalletUnavailable,
     grant_monitoring_consent,
     list_watchlist,
     release_monitoring,
@@ -85,7 +87,20 @@ def _raise_watchlist_error(exc: WatchlistError) -> None:
     if isinstance(exc, WatchlistLimitReached):
         raise HTTPException(
             status_code=409,
-            detail={"code": "WATCHLIST_LIMIT_REACHED", "message": str(exc)},
+            detail={
+                "code": "WATCHLIST_LIMIT_REACHED",
+                "message": str(exc),
+                "scope": (
+                    "global"
+                    if isinstance(exc, WatchlistGlobalCapacityReached)
+                    else "owner"
+                ),
+            },
+        ) from exc
+    if isinstance(exc, WatchlistWalletUnavailable):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "WALLET_ALREADY_MONITORED", "message": str(exc)},
         ) from exc
     if isinstance(exc, WatchlistStateConflict):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
