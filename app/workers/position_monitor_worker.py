@@ -13,6 +13,14 @@ SUBSCRIBING wallet becomes ACTIVE only after a successful public observation,
 under the worker's verified advisory lock, with consent rechecked inside the
 activating transaction. The API can never set ACTIVE.
 
+It is also the authoritative release confirmer: an owner revocation moves a
+wallet to RELEASING (consent revoked, slot still held). Each loop, before any
+activation or observation, the worker confirms RELEASING -> RELEASED under
+the same owner advisory lock and a row lock, only while consent is revoked
+and its own advisory lock is verifiably held. Release never fetches
+Hyperliquid and never restores consent; re-monitoring after RELEASED needs a
+new explicit signed owner consent.
+
 FOLLOW != MONITORING. MONITORING != TRADING.
 """
 
@@ -27,7 +35,7 @@ import time
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, update
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
@@ -37,7 +45,10 @@ from app.services.position_snapshot_processor import (
     process_account_snapshot,
     validate_snapshot,
 )
-from app.services.trader_watchlist_service import transition_monitoring
+from app.services.trader_watchlist_service import (
+    confirm_release,
+    transition_monitoring,
+)
 
 LOG = logging.getLogger("fomocopy.position_worker")
 
@@ -303,6 +314,100 @@ def activate_one(
         }
 
 
+def consent_inactive_clause():
+    """Consent is revoked or was never authorized (never inferred active)."""
+    return or_(
+        TraderWatchlist.monitoring_authorized.is_(False),
+        TraderWatchlist.consent_revoked_at.is_not(None),
+    )
+
+
+def releasable_clauses() -> tuple:
+    """SQL predicates that must all hold before confirming a release."""
+    return (
+        TraderWatchlist.status == "RELEASING",
+        TraderWatchlist.slot_number.is_not(None),
+        consent_inactive_clause(),
+    )
+
+
+def pending_releases(factory) -> list[tuple[str, str]]:
+    """RELEASING wallets whose consent is revoked and slot still held."""
+    with factory() as session:
+        rows = session.execute(
+            select(TraderWatchlist.owner_id, TraderWatchlist.wallet_address)
+            .where(*releasable_clauses())
+            .order_by(
+                TraderWatchlist.last_state_change_at,
+                TraderWatchlist.owner_id,
+                TraderWatchlist.slot_number,
+            )
+        ).all()
+    return [(owner, wallet.lower()) for owner, wallet in rows]
+
+
+def release_one(
+    factory,
+    owner: str,
+    wallet: str,
+    *,
+    lock_backend_pid: int,
+) -> dict:
+    """Authoritatively confirm RELEASING -> RELEASED for one wallet.
+
+    RELEASED is set only when ALL hold, inside one transaction:
+    - the owner advisory xact lock is held (the same lock revocation and
+      observation persistence take, so an in-flight observation finishes
+      first and none can persist afterwards);
+    - the row is locked FOR UPDATE and is still RELEASING with a slot held;
+    - consent is revoked (or was never authorized);
+    - this worker's PostgreSQL advisory lock is verifiably held.
+
+    No Hyperliquid fetch happens here, and consent fields are never written:
+    confirm_release only clears the slot and stamps released_at.
+    """
+    if LOCK_LOST.is_set():
+        raise RuntimeError(
+            "Position worker no longer has authoritative lock evidence"
+        )
+    with factory.begin() as session:
+        session.execute(
+            text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext(:namespace), hashtext(:owner))"
+            ),
+            {"namespace": "fomocopy_watchlist_v1", "owner": owner},
+        )
+        releasable = session.execute(
+            select(TraderWatchlist.id)
+            .where(TraderWatchlist.owner_id == owner)
+            .where(TraderWatchlist.wallet_address == wallet)
+            .where(*releasable_clauses())
+            .with_for_update()
+        ).first()
+        if releasable is None:
+            return {
+                "release_status": "SKIPPED_NOT_RELEASABLE",
+                "authorization_stage": "before_release",
+            }
+        # pg_locks evidence first, then the heartbeat flag as the very last
+        # check before the state change.
+        if not advisory_lock_is_held(
+            session.connection(),
+            lock_backend_pid,
+            LOCK_KEY,
+        ) or LOCK_LOST.is_set():
+            raise RuntimeError(
+                "Position worker advisory lock not held at release"
+            )
+        result = confirm_release(session, owner_id=owner, wallet=wallet)
+        return {
+            "release_status": "RELEASED",
+            "status": result["entry"]["status"],
+            "trading": "disabled",
+        }
+
+
 def check_lock(connection, backend_pid: int) -> None:
     """Verify advisory-lock connection identity and keep it alive."""
     current_pid = connection.execute(
@@ -492,6 +597,40 @@ def run() -> None:
         while not STOP and not LOCK_LOST.is_set():
             try:
                 check_lock(lock_connection, backend_pid)
+                releases = pending_releases(factory)
+            except Exception as exc:
+                terminal_error = f"{type(exc).__name__}: {exc}"[:500]
+                LOG.exception("Position worker supervision failed; failing closed")
+                LOCK_LOST.set()
+                terminal_state = "FAILED"
+                break
+            # Releases first: revoked wallets free their slots before any
+            # activation competes for capacity. No network I/O here.
+            for owner, wallet in releases:
+                if STOP or LOCK_LOST.is_set():
+                    break
+                try:
+                    result = release_one(
+                        factory,
+                        owner,
+                        wallet,
+                        lock_backend_pid=backend_pid,
+                    )
+                    LOG.info(
+                        "Release wallet_suffix=%s result=%s",
+                        wallet[-6:],
+                        result,
+                    )
+                except Exception as exc:
+                    terminal_error = f"{type(exc).__name__}: {exc}"[:500]
+                    LOG.exception(
+                        "Release failed; wallet stays RELEASING "
+                        "wallet_suffix=%s",
+                        wallet[-6:],
+                    )
+            if STOP or LOCK_LOST.is_set():
+                break
+            try:
                 pending = pending_activations(factory)
             except Exception as exc:
                 terminal_error = f"{type(exc).__name__}: {exc}"[:500]

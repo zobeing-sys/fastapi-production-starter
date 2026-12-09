@@ -123,6 +123,7 @@ jobs:
         run: |
           python -m pytest -v tests/test_position_monitor_worker.py
           python -m pytest -v tests/test_position_worker_activation.py
+          python -m pytest -v tests/test_position_worker_release.py
 
       - name: Run Backfill PostgreSQL recovery tests
         run: |
