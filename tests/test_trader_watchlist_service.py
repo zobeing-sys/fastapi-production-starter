@@ -93,6 +93,7 @@ class FakeSession:
     def __init__(self):
         self.added = []
         self.flushes = 0
+        self.audits = []
 
     def add(self, entry):
         self.added.append(entry)
@@ -102,6 +103,12 @@ class FakeSession:
 
 
 def patch_storage(monkeypatch, entries, trader_id, other_holders=None):
+    # No database: capture audit journal writes on the fake session instead.
+    monkeypatch.setattr(
+        svc,
+        "record_audit",
+        lambda session, **record: session.audits.append(record),
+    )
     monkeypatch.setattr(
         svc,
         "lock_owner",
@@ -252,8 +259,9 @@ def test_request_with_explicit_consent_reserves_slot(monkeypatch):
     )
     patch_storage(monkeypatch, [entry], trader_id)
 
+    session = FakeSession()
     result = svc.request_monitoring(
-        FakeSession(),
+        session,
         owner_id="primary",
         wallet="0x" + "b" * 40,
     )
@@ -262,6 +270,8 @@ def test_request_with_explicit_consent_reserves_slot(monkeypatch):
     assert entry.status == "REQUESTED"
     assert entry.slot_number == 1
     assert result["entry"]["trading_enabled"] is False
+    assert [a["action"] for a in session.audits] == ["WATCHLIST_SLOT_REQUESTED"]
+    assert session.audits[0]["after"]["slot_number"] == 1
 
 
 @pytest.mark.parametrize(
@@ -418,8 +428,9 @@ def test_release_revokes_consent_and_keeps_slot(monkeypatch):
     entry = make_entry(4, "ACTIVE", trader_candidate_id=trader_id)
     patch_storage(monkeypatch, [entry], trader_id)
 
+    session = FakeSession()
     result = svc.release_monitoring(
-        FakeSession(),
+        session,
         owner_id="primary",
         wallet="0x" + "b" * 40,
     )
@@ -427,6 +438,7 @@ def test_release_revokes_consent_and_keeps_slot(monkeypatch):
     assert result["previous_status"] == "ACTIVE"
     assert entry.status == "RELEASING"
     assert entry.slot_number == 4
+    assert [a["action"] for a in session.audits] == ["MONITORING_CONSENT_REVOKED"]
     assert entry.monitoring_authorized is False
     assert entry.consent_revoked_at is not None
     assert result["entry"]["monitoring_authorized"] is False

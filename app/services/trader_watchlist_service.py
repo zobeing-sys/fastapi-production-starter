@@ -43,6 +43,13 @@ from app.models.trader_watchlist import (
     WATCHLIST_STATES,
     TraderWatchlist,
 )
+from app.services.audit_journal import (
+    MONITORING_CONSENT_REVOKED,
+    WATCHLIST_FULL_ATTEMPT,
+    WATCHLIST_SLOT_RELEASED,
+    WATCHLIST_SLOT_REQUESTED,
+    record_audit,
+)
 
 RESERVED_STATES = frozenset(
     {
@@ -125,6 +132,8 @@ class WatchlistGlobalCapacityReached(WatchlistLimitReached):
 class WatchlistWalletUnavailable(WatchlistStateConflict):
     """The wallet already holds a monitoring slot for another owner."""
 
+
+WORKER_AUDIT_ACTOR = "position-monitor-primary"
 
 CAPACITY_LOCK_NAMESPACE = "fomocopy_watchlist_capacity_v1"
 CAPACITY_LOCK_KEY = "global"
@@ -620,6 +629,7 @@ def request_monitoring(
     now = utc_now()
 
     entry = existing
+    previous_status = entry.status
 
     entry.status = "REQUESTED"
     entry.slot_number = slot
@@ -632,11 +642,58 @@ def request_monitoring(
 
     session.flush()
 
+    record_audit(
+        session,
+        action=WATCHLIST_SLOT_REQUESTED,
+        target=wallet,
+        actor_type="user",
+        actor_id=owner,
+        before={"status": previous_status},
+        after={
+            "status": entry.status,
+            "slot_number": slot,
+            "global_reserved_wallets": len(set(holders) | {wallet}),
+            "max_wallets": MAX_ACTIVE_WALLETS,
+        },
+    )
+
     return {
         "changed": True,
         "entry": serialize_entry(entry),
         "trading": "disabled",
     }
+
+
+def record_watchlist_full_attempt(
+    session: Session,
+    *,
+    owner_id: str,
+    wallet: str,
+    reason: str,
+) -> None:
+    """Journal a rejected reservation because capacity was exhausted.
+
+    The rejected request's own transaction is rolled back (no consent and no
+    slot are stored), so callers record this in a separate transaction.
+    No wallet is evicted and no other owner's row is touched.
+    """
+
+    owner = normalize_owner(owner_id)
+    wallet = normalize_wallet(wallet)
+    record_audit(
+        session,
+        action=WATCHLIST_FULL_ATTEMPT,
+        target=wallet,
+        actor_type="user",
+        actor_id=owner,
+        after={
+            "result": "REJECTED",
+            "reason": reason,
+            "global_reserved_wallets": len(slot_holders(session)),
+            "max_wallets": MAX_ACTIVE_WALLETS,
+            "silent_eviction": False,
+        },
+    )
 
 
 def transition_monitoring(
@@ -729,8 +786,22 @@ def transition_monitoring(
         entry.failure_reason = failure_reason
 
     elif new_status == "RELEASED":
+        released_slot = entry.slot_number
         entry.slot_number = None
         entry.released_at = now
+        record_audit(
+            session,
+            action=WATCHLIST_SLOT_RELEASED,
+            target=wallet,
+            actor_id=WORKER_AUDIT_ACTOR,
+            before={"status": previous, "slot_number": released_slot},
+            after={
+                "status": "RELEASED",
+                "slot_number": None,
+                "owner_id": owner,
+                "monitoring_authorized": has_monitoring_consent(entry),
+            },
+        )
 
     elif new_status == "SUBSCRIBING":
         entry.failure_reason = None
@@ -794,11 +865,26 @@ def release_monitoring(
     if consent_changed:
         entry.consent_revoked_at = now
 
-    if entry.status in {
-        "AVAILABLE",
-        "RELEASED",
-        "RELEASING",
-    }:
+    previous = entry.status
+    releasing = previous not in {"AVAILABLE", "RELEASED", "RELEASING"}
+
+    if consent_changed or releasing:
+        record_audit(
+            session,
+            action=MONITORING_CONSENT_REVOKED,
+            target=wallet,
+            actor_type="user",
+            actor_id=owner,
+            before={"status": previous, "consent_active": consent_changed},
+            after={
+                "status": "RELEASING" if releasing else previous,
+                "consent_active": False,
+                # The slot stays reserved until the worker confirms RELEASED.
+                "slot_number": entry.slot_number,
+            },
+        )
+
+    if not releasing:
         session.flush()
 
         return {
@@ -806,8 +892,6 @@ def release_monitoring(
             "entry": serialize_entry(entry),
             "trading": "disabled",
         }
-
-    previous = entry.status
 
     entry.status = "RELEASING"
     entry.last_state_change_at = now

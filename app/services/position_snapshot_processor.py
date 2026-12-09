@@ -6,7 +6,6 @@ PostgreSQL baseline. This service is observation-only; it never places orders.
 """
 
 import hashlib
-
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -16,10 +15,21 @@ from app.models.trader_candidate import TraderCandidate
 from app.models.trader_position_event import TraderPositionEvent
 from app.models.trader_position_monitor_state import TraderPositionMonitorState
 from app.models.trader_position_snapshot import TraderPositionSnapshot
+from app.services.audit_journal import DUPLICATE_IGNORED, record_audit
 from app.services.hyperliquid_account_state import AccountSnapshot
-from app.services.position_event_detector import PositionState, detect_position_event
+from app.services.position_event_detector import (
+    SOURCE_NORMALIZATION_VERSION,
+    PositionState,
+    detect_position_event,
+)
 
 SOURCE = "hyperliquid"
+AUDIT_ACTOR = "position-monitor-primary"
+
+# Channels through which the same source event can be received again.
+CHANNEL_LIVE_SNAPSHOT = "LIVE_SNAPSHOT"
+CHANNEL_BACKFILL = "BACKFILL"
+CHANNEL_CONVERGENCE = "STATE_CONVERGENCE"
 
 
 def as_utc(value):
@@ -169,6 +179,49 @@ def make_deduplication_key(trader_candidate_id, asset, event, event_time):
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def find_event_by_key(session, deduplication_key):
+    """Return the id of the event already holding this identity, if any."""
+    return session.execute(
+        select(TraderPositionEvent.id).where(
+            TraderPositionEvent.deduplication_key == deduplication_key
+        )
+    ).scalar_one_or_none()
+
+
+def record_duplicate_ignored(
+    session,
+    *,
+    existing_event_id,
+    deduplication_key,
+    channel,
+    wallet,
+    asset,
+    event_type,
+    source_fill_id=None,
+):
+    """Durably record that a repeated source event was ignored.
+
+    The repeated event creates no second event row and no state effect; this
+    journal entry is its only trace (Prompt 2C section 12).
+    """
+    record_audit(
+        session,
+        action=DUPLICATE_IGNORED,
+        target=str(existing_event_id),
+        actor_id=AUDIT_ACTOR,
+        after={
+            "processing_status": DUPLICATE_IGNORED,
+            "channel": channel,
+            "deduplication_key": deduplication_key,
+            "wallet_address": wallet,
+            "asset": asset,
+            "event_type": event_type,
+            "source_fill_id": source_fill_id,
+            "original_event_id": str(existing_event_id),
+        },
+    )
+
+
 def snapshot_state_hash(snapshot):
     """Hash the normalized open-position set for durable checkpoint recovery."""
     material = "\n".join(
@@ -261,6 +314,7 @@ def process_account_snapshot(session, snapshot: AccountSnapshot):
     previous_rows = get_baseline_rows(session, candidate.id)
     assets = sorted(set(previous_rows) | set(current_rows))
     created = 0
+    duplicates = 0
     event_time = source_at or observed_at
     for asset in assets:
         previous_state = snapshot_row_to_state(previous_rows.get(asset))
@@ -271,12 +325,18 @@ def process_account_snapshot(session, snapshot: AccountSnapshot):
         deduplication_key = make_deduplication_key(
             candidate.id, asset, event, event_time
         )
-        existing = session.execute(
-            select(TraderPositionEvent.id).where(
-                TraderPositionEvent.deduplication_key == deduplication_key
-            )
-        ).scalar_one_or_none()
+        existing = find_event_by_key(session, deduplication_key)
         if existing is not None:
+            record_duplicate_ignored(
+                session,
+                existing_event_id=existing,
+                deduplication_key=deduplication_key,
+                channel=CHANNEL_LIVE_SNAPSHOT,
+                wallet=candidate.wallet_address,
+                asset=asset,
+                event_type=event.event_type,
+            )
+            duplicates += 1
             continue
         session.add(
             TraderPositionEvent(
@@ -294,6 +354,12 @@ def process_account_snapshot(session, snapshot: AccountSnapshot):
                 source_event_at=source_at,
                 observed_at=observed_at,
                 deduplication_key=deduplication_key,
+                source_normalization_version=SOURCE_NORMALIZATION_VERSION,
+                processing_status="APPLIED",
+                # A snapshot diff carries no fill, order or execution price.
+                source_fill_id=None,
+                source_order_id=None,
+                detected_price=None,
                 raw_evidence={
                     "previous": (
                         {
@@ -328,5 +394,6 @@ def process_account_snapshot(session, snapshot: AccountSnapshot):
     return {
         "initialized": False,
         "events_created": created,
+        "duplicates_ignored": duplicates,
         "position_count": len(current_rows),
     }

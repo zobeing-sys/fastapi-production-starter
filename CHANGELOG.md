@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Day-1 remediation (migration `0019_discovery_lifecycle_audit`):
+  - Unfollow revokes the unfollowing owner's monitoring consent in the same transaction and moves that owner's watchlist entry to RELEASING; the authoritative position worker confirms RELEASED, which alone frees the slot. `DELETE /service/traders/{wallet}/follow` accepts an optional `owner_id` that requires a Base44 owner signature; without it only the Follow owner's own entry is revoked. Another owner's monitoring is never touched and consent is never restored automatically.
+  - Source events persist `source_normalization_version`, `processing_status` (APPLIED / RECOVERED / CONVERGED), and `source_fill_id`, `source_order_id` and `detected_price` when Hyperliquid supplied them. Historical rows keep a NULL version; their status and fill identifiers are derived only from evidence they already stored.
+  - A repeated source event (live snapshot, backfill or state convergence) records `DUPLICATE_IGNORED` in `audit_events` and creates no second event or state effect.
+  - Audit records `TRADER_FOLLOWED`, `TRADER_UNFOLLOWED`, `WATCHLIST_SLOT_REQUESTED`, `WATCHLIST_SLOT_RELEASED`, `WATCHLIST_FULL_ATTEMPT` and `MONITORING_CONSENT_REVOKED`, without secrets.
+  - Backfill runs persist `started_at`, `snapshots_processed`, `state_before` and `state_after`.
+  - Nansen Top 100: paginated collection of up to 100 wallets, 30-60 minute refresh interval (default 60), rolling 24-hour credit budget from durable refresh records, `premium_labels=false`, and a separate scheduler process `python -m app.workers.trader_discovery_worker`. API routes still never call Nansen.
+
 - Project scaffolding for Python 3.12: packaging metadata, pinned dependencies, environment template, and MIT license for original source.
 - Minimal FastAPI app with `GET /` and liveness endpoint `GET /health`.
 - Pydantic Settings with production security checks for JWT, CORS, SSL mode, and debug.

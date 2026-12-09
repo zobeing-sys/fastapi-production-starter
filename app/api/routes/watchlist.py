@@ -16,6 +16,7 @@ only on bodyless GET and DELETE routes. See app/core/watchlist_signature.py.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -39,10 +40,13 @@ from app.services.trader_watchlist_service import (
     WatchlistWalletUnavailable,
     grant_monitoring_consent,
     list_watchlist,
+    record_watchlist_full_attempt,
     release_monitoring,
     request_monitoring,
     transition_monitoring,
 )
+
+LOG = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/service/watchlist",
@@ -221,8 +225,32 @@ def request_watchlist_monitoring(
             "real_time_monitored": False,
             "trading": "disabled",
         }
+    except WatchlistLimitReached as exc:
+        _journal_full_attempt(request, payload.owner_id, wallet, exc)
+        _raise_watchlist_error(exc)
     except WatchlistError as exc:
         _raise_watchlist_error(exc)
+
+
+def _journal_full_attempt(
+    request: Request, owner_id: str, wallet: str, exc: WatchlistLimitReached
+) -> None:
+    """Record WATCHLIST_FULL_ATTEMPT after the rejected transaction rolled back.
+
+    Best effort: a journal failure never turns the rejection into success.
+    """
+    reason = (
+        "GLOBAL_CAPACITY_REACHED"
+        if isinstance(exc, WatchlistGlobalCapacityReached)
+        else "OWNER_SLOTS_REACHED"
+    )
+    try:
+        with request.app.state.session_factory.begin() as session:
+            record_watchlist_full_attempt(
+                session, owner_id=owner_id, wallet=wallet, reason=reason
+            )
+    except Exception:  # noqa: BLE001 - journal failure must not mask the 409
+        LOG.warning("WATCHLIST_FULL_ATTEMPT could not be journaled")
 
 
 @router.post("/{wallet}/activate", status_code=status.HTTP_202_ACCEPTED)

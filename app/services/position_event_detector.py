@@ -27,6 +27,12 @@ from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 
+# Version of the lifecycle normalization rules in this module. Persisted on
+# every source event so a later rule change never silently rewrites how a
+# historical event was classified (Prompt 2C section 14). Bump it whenever
+# detect_position_event's classification changes.
+SOURCE_NORMALIZATION_VERSION = "hl-position-lifecycle-v1"
+
 PositionSide = Literal["LONG", "SHORT"]
 
 EventType = Literal[

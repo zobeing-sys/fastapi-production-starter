@@ -67,6 +67,18 @@ class TraderDiscoveryRefresh(Base):
             "credits_used IS NULL OR credits_used >= 0",
             name="ck_trader_refresh_credits",
         ),
+        CheckConstraint(
+            "trigger IN ('MANUAL','SCHEDULED')",
+            name="ck_trader_refresh_trigger",
+        ),
+        CheckConstraint(
+            "pages_requested >= 0",
+            name="ck_trader_refresh_pages",
+        ),
+        CheckConstraint(
+            "credits_reserved IS NULL OR credits_reserved >= 0",
+            name="ck_trader_refresh_credits_reserved",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -104,6 +116,29 @@ class TraderDiscoveryRefresh(Base):
     )
 
     credits_used: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    # Who started the refresh: an operator (MANUAL) or the scheduler.
+    trigger: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="MANUAL",
+        server_default="MANUAL",
+    )
+
+    # Nansen page requests actually sent for this refresh.
+    pages_requested: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+
+    # Credits reserved against the daily budget before the HTTP calls.
+    # Billed credits are not measured (credits_used stays NULL).
+    credits_reserved: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
     )
