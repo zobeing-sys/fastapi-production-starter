@@ -35,6 +35,8 @@ def neutralize_shared_state(connection) -> None:
     connection.execute(text("DELETE FROM trader_watchlist"))
     connection.execute(text("DELETE FROM wallet_source_evidence"))
     connection.execute(text("DELETE FROM critical_evidence_checks"))
+    connection.execute(text("DELETE FROM market_feed_freshness"))
+    connection.execute(text("DELETE FROM asset_risk_category_coverage"))
 
 
 def seed_verified_foundation(connection, lock_pid: int, now: datetime) -> None:
@@ -184,8 +186,71 @@ def add_registry_asset(
            "evaluated": evaluated})
 
 
+def set_feed(
+    connection,
+    now: datetime,
+    *,
+    feed_key: str = "hyperliquid_ws:allMids",
+    message_age: float | None = 2,
+    published_age: float = 2,
+    socket_state: str = "CONNECTED",
+) -> None:
+    last_message = (
+        now - timedelta(seconds=message_age) if message_age is not None else None
+    )
+    connection.execute(text("""
+        INSERT INTO market_feed_freshness
+            (feed_key, source, channel, producer, socket_state,
+             last_message_at, message_count, last_published_at)
+        VALUES (:key, 'hyperliquid_ws', 'allMids', 'test', :socket,
+                :last_message, 10, :published)
+        ON CONFLICT (feed_key) DO UPDATE SET
+            socket_state = EXCLUDED.socket_state,
+            last_message_at = EXCLUDED.last_message_at,
+            last_published_at = EXCLUDED.last_published_at
+    """), {"key": feed_key, "socket": socket_state, "last_message": last_message,
+           "published": now - timedelta(seconds=published_age)})
+
+
+def set_category_coverage(
+    connection,
+    asset: str,
+    now: datetime,
+    *,
+    categories=None,
+    status: str = "VERIFIED",
+    verified_age: float = 60,
+    ttl: float = 3600,
+) -> None:
+    from app.models.asset_registry import RISK_CATEGORIES
+
+    asset_id = connection.execute(text(
+        "SELECT id FROM asset_registry WHERE market_identifier = :m"
+    ), {"m": f"hyperliquid-perp:{asset}"}).scalar_one()
+    verified = now - timedelta(seconds=verified_age)
+    for category in categories or RISK_CATEGORIES:
+        connection.execute(text("""
+            INSERT INTO asset_risk_category_coverage
+                (asset_registry_id, risk_category, status, source,
+                 verified_at, expires_at, recorded_by)
+            VALUES (:asset, :category, :status, :source, :verified, :expires,
+                    'test')
+            ON CONFLICT (asset_registry_id, risk_category) DO UPDATE SET
+                status = EXCLUDED.status, source = EXCLUDED.source,
+                verified_at = EXCLUDED.verified_at,
+                expires_at = EXCLUDED.expires_at
+        """), {
+            "asset": asset_id, "category": category, "status": status,
+            "source": "test-source" if status == "VERIFIED" else None,
+            "verified": verified if status == "VERIFIED" else None,
+            "expires": verified + timedelta(seconds=ttl)
+            if status == "VERIFIED" else None,
+        })
+
+
 def seed_all_verified(connection, now: datetime) -> str:
     """One monitored quiet wallet (no positions) with all evidence verified."""
+    set_feed(connection, now)
     wallet, _ = add_monitored_wallet(connection)
     set_wallet_evidence(connection, wallet, now)
     set_check(connection, "clock", now, status="VERIFIED")

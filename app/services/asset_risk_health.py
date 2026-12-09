@@ -24,6 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.services.asset_registry_service import register_asset
+from app.services.asset_risk_coverage import ensure_category_rows
 from app.services.critical_evidence import (
     MONITORED_WALLETS_SQL,
     market_identifier_for,
@@ -43,16 +44,18 @@ def register_observed_position_assets(
     cannot roll back position observation.
     """
     registered: list[str] = []
+    rows = []
     failed: list[str] = []
     for asset in sorted(set(assets)):
         try:
             with session.begin_nested():
-                register_asset(
+                row = register_asset(
                     session,
                     asset_symbol=asset,
                     market_identifier=market_identifier_for(asset),
                 )
             registered.append(asset)
+            rows.append(row)
         except Exception as exc:
             LOG.warning(
                 "Observed asset not registrable asset=%r error=%s",
@@ -60,7 +63,7 @@ def register_observed_position_assets(
                 type(exc).__name__,
             )
             failed.append(asset)
-    return {"registered": registered, "unregistrable": failed}
+    return {"registered": registered, "unregistrable": failed, "assets": rows}
 
 
 def _write_check(connection, *, status: str, measurement: dict, stamp: datetime):
@@ -112,10 +115,14 @@ def run_asset_risk_check(
                 """)
             ).scalars().all()
             outcome = register_observed_position_assets(session, list(assets))
+            initialized = 0
+            for asset in outcome["assets"]:
+                initialized += ensure_category_rows(session, asset)
             measurement = {
                 "observed_assets": len(assets),
                 "registered": len(outcome["registered"]),
                 "unregistrable": outcome["unregistrable"][:50],
+                "category_rows_initialized": initialized,
             }
             _write_check(
                 session.connection(),

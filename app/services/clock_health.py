@@ -175,6 +175,56 @@ def record_clock_check(
         )
 
 
+CLOCK_INCIDENT_SERVICE = "backend"
+# status -> (incident type, severity) opened while that status persists.
+CLOCK_INCIDENTS = {
+    "WARNING": ("CLOCK_SKEW_WARNING", "HIGH"),
+    "CRITICAL": ("CLOCK_SKEW_CRITICAL", "CRITICAL"),
+    "UNAVAILABLE": ("CLOCK_SOURCE_UNAVAILABLE", "WARNING"),
+}
+
+
+def sync_clock_incidents(
+    connection, status: str, measurement: dict, checked_at: datetime
+) -> None:
+    """Open the incident for the current clock status; resolve the others.
+
+    Only incidents disproved by this measurement are resolved: a WARNING
+    proves the offset is below critical, and any measurement proves the
+    source is reachable. VERIFIED resolves all clock incidents.
+    """
+    from app.services.service_incidents import (
+        open_or_observe_incident,
+        resolve_incident_by_key,
+    )
+
+    current = CLOCK_INCIDENTS.get(status)
+    if current is not None:
+        incident_type, severity = current
+        open_or_observe_incident(
+            connection,
+            service=CLOCK_INCIDENT_SERVICE,
+            incident_type=incident_type,
+            severity=severity,
+            evidence={"clock_status": status, **measurement},
+            observed_at=checked_at,
+        )
+    if status == "UNAVAILABLE":
+        return
+    for other_status, (incident_type, _severity) in CLOCK_INCIDENTS.items():
+        if other_status == status:
+            continue
+        if status == "CRITICAL" and other_status == "WARNING":
+            continue  # still at least a warning
+        resolve_incident_by_key(
+            connection,
+            incident_key=f"{CLOCK_INCIDENT_SERVICE}:{incident_type}",
+            evidence={"clock_status": status,
+                      "offset_ms": measurement.get("offset_ms")},
+            resolved_at=checked_at,
+        )
+
+
 def run_clock_check(
     engine,
     *,
@@ -201,4 +251,5 @@ def run_clock_check(
         record_clock_check(
             connection, status=status, measurement=measurement, checked_at=stamp
         )
+        sync_clock_incidents(connection, status, measurement, stamp)
     return {"status": status, **measurement, "checked_at": stamp.isoformat()}

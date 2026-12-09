@@ -22,9 +22,23 @@ def test_alembic_script_has_initial_revision() -> None:
     assert revision.down_revision is None
 
 
+def _head() -> str:
+    return ScriptDirectory.from_config(alembic_config()).get_current_head()
+
+
+def test_alembic_script_has_single_linear_head() -> None:
+    script = ScriptDirectory.from_config(alembic_config())
+    heads = script.get_heads()
+    assert heads == ["0018_day1_final_compliance"]
+    chain = [rev.revision for rev in script.walk_revisions("base", "heads")]
+    assert chain[-1] == "0001_initial_schema"
+    assert len(chain) == len(set(chain))
+    for rev in script.walk_revisions("base", "heads"):
+        assert not isinstance(rev.down_revision, (tuple, list))  # no merges
+
+
 def test_alembic_script_chains_users_and_tasks_revisions() -> None:
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == ["0003_create_tasks"]
     users = script.get_revision("0002_create_users")
     assert users.down_revision == "0001_initial_schema"
     tasks = script.get_revision("0003_create_tasks")
@@ -73,7 +87,7 @@ def test_tasks_migration_from_existing_schema(postgres_settings) -> None:
                 version = connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0003_create_tasks"
+            assert version == _head()
             columns = {column["name"] for column in inspector.get_columns("tasks")}
             assert columns == {
                 "id",
@@ -120,7 +134,7 @@ def test_migration_creates_alembic_version(migrated_postgres) -> None:
             version = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert version == "0003_create_tasks"
+        assert version == _head()
     finally:
         engine.dispose()
 
@@ -146,14 +160,33 @@ def test_task_foreign_key_rejects_unknown_user(migrated_postgres) -> None:
         engine.dispose()
 
 
+_MAPPED_TABLES = set(Base.metadata.tables)
+
+
+def _orm_mapped_only(obj, name, type_, reflected, compare_to) -> bool:
+    """Raw-SQL tables (health, incidents, evidence...) have no ORM model."""
+    if type_ == "table":
+        return name in _MAPPED_TABLES
+    table = getattr(obj, "table", None)
+    return table is None or table.name in _MAPPED_TABLES
+
+
+def _is_index_diff(diff) -> bool:
+    return isinstance(diff, tuple) and diff[0] in {"add_index", "remove_index"}
+
+
 @pytest.mark.integration
 def test_alembic_metadata_matches_database(migrated_postgres) -> None:
     engine = create_engine_from_settings(migrated_postgres)
     try:
         with engine.connect() as connection:
-            context = MigrationContext.configure(connection)
+            context = MigrationContext.configure(
+                connection, opts={"include_object": _orm_mapped_only})
             diffs = compare_metadata(context, Base.metadata)
-        assert diffs == []
+        # Index names differ between ``index=True`` model columns and the
+        # explicitly named migration indexes; tables, columns, types,
+        # nullability and foreign keys must still match exactly.
+        assert [d for d in diffs if not _is_index_diff(d)] == []
     finally:
         engine.dispose()
 

@@ -18,6 +18,8 @@ from websockets.asyncio.client import connect
 WS_URL = "wss://api.hyperliquid.xyz/ws"
 
 WORKER_ID = "public-market-primary"
+FEED_CHANNEL = "allMids"
+FEED_KEY = f"hyperliquid_ws:{FEED_CHANNEL}"
 ROLE = "market_data"
 
 INSTANCE_ID = (
@@ -144,6 +146,38 @@ def publish_state(
                 "worker_state": worker_state,
                 "stamp": timestamp,
                 "metadata": metadata,
+            },
+        )
+
+        # Feed-specific freshness: a connected socket is not evidence that
+        # this channel is still delivering data.
+        db.execute(
+            text("""
+                INSERT INTO market_feed_freshness
+                    (feed_key, source, channel, producer, socket_state,
+                     last_message_at, message_count, last_published_at,
+                     updated_at)
+                VALUES
+                    (:feed_key, 'hyperliquid_ws', :channel, :producer,
+                     :socket_state, :last_message, :count, :stamp, :stamp)
+                ON CONFLICT (feed_key) DO UPDATE SET
+                    producer = EXCLUDED.producer,
+                    socket_state = EXCLUDED.socket_state,
+                    last_message_at = GREATEST(
+                        market_feed_freshness.last_message_at,
+                        EXCLUDED.last_message_at),
+                    message_count = EXCLUDED.message_count,
+                    last_published_at = EXCLUDED.last_published_at,
+                    updated_at = EXCLUDED.updated_at
+            """),
+            {
+                "feed_key": FEED_KEY,
+                "channel": FEED_CHANNEL,
+                "producer": WORKER_ID,
+                "socket_state": state,
+                "last_message": last_message,
+                "count": message_count,
+                "stamp": timestamp,
             },
         )
 

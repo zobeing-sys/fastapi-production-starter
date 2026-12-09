@@ -19,6 +19,7 @@ from app.models.asset_registry import (
     initial_authorization,
     initial_risk_coverage,
 )
+from app.services.asset_risk_coverage import audit_asset_event
 
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
@@ -174,6 +175,20 @@ def register_asset(
         with session.begin_nested():
             session.add(asset)
             session.flush()
+            audit_asset_event(
+                session,
+                action="asset_registered",
+                asset_id=asset.id,
+                before=None,
+                after={
+                    "asset_symbol": asset.asset_symbol,
+                    "market_identifier": asset.market_identifier,
+                    "authorization_state": asset.authorization_state,
+                    "risk_state": asset.risk_state,
+                    "risk_coverage": asset.risk_coverage,
+                    "trading_enabled": False,
+                },
+            )
 
     except IntegrityError:
         existing = get_asset_by_market(

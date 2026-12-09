@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from app.db.session import create_engine_from_settings
 from app.services.service_incidents import global_health_evidence
-from tests.evidence_helpers import seed_all_verified
+from tests.evidence_helpers import seed_all_verified, set_feed
 
 LOCK_KEY = 74021002
 
@@ -68,6 +68,7 @@ def scenario(engine, lock_pid):
         connection.execute(text("DELETE FROM trader_watchlist"))
         connection.execute(text("DELETE FROM wallet_source_evidence"))
         connection.execute(text("DELETE FROM critical_evidence_checks"))
+        connection.execute(text("DELETE FROM market_feed_freshness"))
         connection.execute(text("""
             INSERT INTO worker_registry
                 (id, role, instance_id, state, heartbeat_at, started_at, metadata)
@@ -107,6 +108,7 @@ def test_verified_foundation_with_unverified_evidence_is_watch_not_healthy(
 
 @pytest.mark.integration
 def test_verified_feed_alone_never_yields_healthy(scenario):
+    set_feed(scenario, datetime.now(UTC))
     evidence = global_health_evidence(scenario, feed_status="VERIFIED")
 
     assert evidence["state"] == "WATCH"
