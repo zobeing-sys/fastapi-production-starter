@@ -16,8 +16,8 @@ import pytest
 from sqlalchemy import text
 
 from app.db.session import create_engine_from_settings
-from app.services import service_incidents
 from app.services.service_incidents import global_health_evidence
+from tests.evidence_helpers import seed_all_verified
 
 LOCK_KEY = 74021002
 
@@ -66,6 +66,8 @@ def scenario(engine, lock_pid):
             "WHERE risk_state = 'RISK_NORMAL'"
         ))
         connection.execute(text("DELETE FROM trader_watchlist"))
+        connection.execute(text("DELETE FROM wallet_source_evidence"))
+        connection.execute(text("DELETE FROM critical_evidence_checks"))
         connection.execute(text("""
             INSERT INTO worker_registry
                 (id, role, instance_id, state, heartbeat_at, started_at, metadata)
@@ -113,15 +115,9 @@ def test_verified_feed_alone_never_yields_healthy(scenario):
 
 
 @pytest.mark.integration
-def test_healthy_only_when_every_critical_item_verified(
-    scenario, monkeypatch
-):
-    """HEALTHY is reachable, but only with full verified evidence."""
-    monkeypatch.setattr(
-        service_incidents,
-        "UNPRODUCED_CRITICAL_EVIDENCE",
-        {name: "VERIFIED" for name in service_incidents.UNPRODUCED_CRITICAL_EVIDENCE},
-    )
+def test_healthy_only_when_every_critical_item_verified(scenario):
+    """HEALTHY is reachable, but only with full, real, verified evidence."""
+    seed_all_verified(scenario, datetime.now(UTC))
 
     assert global_health_evidence(scenario, feed_status="VERIFIED")["state"] == (
         "HEALTHY"

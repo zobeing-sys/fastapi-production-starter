@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from app.services.critical_evidence import collect_critical_evidence
 from app.services.trader_watchlist_service import capacity_evidence
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
@@ -26,15 +27,10 @@ GLOBAL_HEALTH_STATES = (
 # (the worker fails closed by writing FAILED; STOPPED is a clean shutdown).
 SAFE_MODE_WORKER_STATES = frozenset({"FAILED", "STOPPED"})
 
-# Critical evidence that has no producer in Day-1. These are reported
-# exactly as they are; they are never inferred or fabricated, and while any
-# of them is not VERIFIED, Global Health can never be HEALTHY.
-UNPRODUCED_CRITICAL_EVIDENCE = {
-    "source_state": "UNVERIFIED",
-    "reconciliation": "UNVERIFIED",
-    "clock": "UNVERIFIED",
-    "asset_risk": "NOT_AVAILABLE",
-}
+# Producer-backed critical evidence (see app.services.critical_evidence).
+# Each item is recomputed from persisted measurements on every read; while
+# any of them is not VERIFIED, Global Health can never be HEALTHY.
+PRODUCED_CRITICAL_EVIDENCE = ("source_state", "reconciliation", "clock", "asset_risk")
 
 
 def _audit(
@@ -261,7 +257,13 @@ def record_global_health_change(connection, state: str, evidence: dict) -> None:
     )
 
 
-def global_health_evidence(connection, *, feed_status: str | None = None) -> dict:
+def global_health_evidence(
+    connection,
+    *,
+    feed_status: str | None = None,
+    now: datetime | None = None,
+    thresholds=None,
+) -> dict:
     """Compute false-green-safe Global Health.
 
     HEALTHY requires EVERY critical evidence item to be VERIFIED: position
@@ -273,10 +275,13 @@ def global_health_evidence(connection, *, feed_status: str | None = None) -> dic
     the feed is proven connected and fresh); omitted means UNVERIFIED.
 
     States, most severe first:
-    - SAFE_MODE: the position worker has stopped/failed closed.
+    - SAFE_MODE: the position worker has stopped/failed closed, or the
+      measured clock offset is beyond the critical threshold.
     - REQUIRES_REVIEW: stored data or incidents need a human (an incident
-      flagged REQUIRES_REVIEW, watchlist capacity/ownership violations, or
-      an asset marked RISK_NORMAL without complete coverage).
+      flagged REQUIRES_REVIEW, an unresolved reconciliation mismatch,
+      watchlist capacity/ownership violations, an asset marked RISK_NORMAL
+      without complete coverage, or a LIVE_AUTHORIZED asset without
+      verified risk).
     - DEGRADED: foundation evidence failed (stale heartbeat, lock missing,
       watchdog not connected, unresolved critical incident).
     - WATCH: foundation is good but some critical evidence is unverified.
@@ -369,7 +374,26 @@ def global_health_evidence(connection, *, feed_status: str | None = None) -> dic
         """)
     ).scalar_one()
 
+    # LIVE_AUTHORIZED is never set automatically; any such asset without
+    # certified RISK_NORMAL complete coverage needs a human.
+    live_without_verified_risk = connection.execute(
+        text("""
+            SELECT count(*) FROM asset_registry
+            WHERE authorization_state = 'LIVE_AUTHORIZED'
+              AND NOT (
+                  risk_state = 'RISK_NORMAL'
+                  AND COALESCE(risk_coverage ->> 'status', '')
+                      = 'RISK_COVERAGE_COMPLETE'
+              )
+        """)
+    ).scalar_one()
+
     capacity = capacity_evidence(connection)
+    produced = collect_critical_evidence(
+        connection, now=now, thresholds=thresholds
+    )
+    reconciliation_mismatch = produced["reconciliation"]["status"] == "MISMATCH"
+    clock_critical = produced["clock"]["status"] == "CRITICAL"
 
     foundation_healthy = (
         worker_state == "ACTIVE"
@@ -388,7 +412,7 @@ def global_health_evidence(connection, *, feed_status: str | None = None) -> dic
             "VERIFIED" if watchdog_status == "CONNECTED" else watchdog_status
         ),
         "market_feed": feed_status or "UNVERIFIED",
-        **UNPRODUCED_CRITICAL_EVIDENCE,
+        **{name: produced[name]["status"] for name in PRODUCED_CRITICAL_EVIDENCE},
     }
     unverified = sorted(
         name for name, value in critical_evidence.items() if value != "VERIFIED"
@@ -405,16 +429,24 @@ def global_health_evidence(connection, *, feed_status: str | None = None) -> dic
         reasons.append("watchlist_capacity_integrity")
     if unverified_normal_assets:
         reasons.append("asset_risk_normal_without_coverage")
+    if live_without_verified_risk:
+        reasons.append("asset_live_authorized_without_verified_risk")
+    if reconciliation_mismatch:
+        reasons.append("reconciliation_mismatch")
+    if clock_critical:
+        reasons.append("clock_offset_critical")
     if not foundation_healthy:
         reasons.append("foundation_degraded")
     reasons.extend(f"unverified:{name}" for name in unverified)
 
-    if raw_worker_state in SAFE_MODE_WORKER_STATES:
+    if raw_worker_state in SAFE_MODE_WORKER_STATES or clock_critical:
         state = "SAFE_MODE"
     elif (
         review_count
         or capacity["integrity"] != "CONSISTENT"
         or unverified_normal_assets
+        or live_without_verified_risk
+        or reconciliation_mismatch
     ):
         state = "REQUIRES_REVIEW"
     elif not foundation_healthy:
@@ -436,9 +468,16 @@ def global_health_evidence(connection, *, feed_status: str | None = None) -> dic
         "incidents_requiring_review": review_count,
         "database_status": "CONNECTED",
         "critical_evidence": critical_evidence,
+        "critical_evidence_detail": produced,
         "unverified_critical_evidence": unverified,
+        # New copy risk is blocked unless every critical item is verified.
+        # Risk-reducing lifecycle handling is never blocked by this gate.
+        # Execution remains disabled regardless.
+        "new_risk_gate": "OPEN_EVIDENCE_ONLY" if state == "HEALTHY" else "BLOCKED",
+        "execution": "DISABLED",
         "watchlist_capacity": capacity,
         "assets_normal_without_coverage": unverified_normal_assets,
+        "assets_live_authorized_without_verified_risk": live_without_verified_risk,
         "reasons": reasons,
     }
     record_global_health_change(connection, state, evidence)

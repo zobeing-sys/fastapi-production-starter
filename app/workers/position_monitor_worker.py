@@ -48,9 +48,29 @@ from sqlalchemy import func, or_, select, text, update
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
 from app.models.trader_watchlist import MAX_ACTIVE_WALLETS, TraderWatchlist
+from app.services.asset_risk_health import (
+    register_observed_position_assets,
+    run_asset_risk_check,
+)
+from app.services.clock_health import run_clock_check
+from app.services.critical_evidence import (
+    load_thresholds,
+    record_reconciliation,
+    record_source_failure,
+    record_source_observation,
+)
 from app.services.hyperliquid_account_state import fetch_account_snapshot
+from app.services.hyperliquid_historical_fills import fetch_user_fills
+from app.services.position_reconciliation import (
+    ReconciliationUnavailable,
+    reconcile_after_gap,
+    reconciliation_plan,
+    record_continuous_reconciliation,
+)
 from app.services.position_snapshot_processor import (
+    get_candidate,
     process_account_snapshot,
+    snapshot_state_hash,
     validate_snapshot,
 )
 from app.services.trader_watchlist_service import (
@@ -191,7 +211,65 @@ def still_active(factory, owner: str, wallet: str) -> bool:
     return result is not None
 
 
-def observe_one(factory, owner: str, wallet: str) -> dict:
+def _record_source_failure_safely(factory, wallet: str, exc: Exception) -> None:
+    """Persist a failed observation attempt without masking the error."""
+    try:
+        with factory.begin() as session:
+            record_source_failure(
+                session,
+                wallet=wallet,
+                reason=f"{type(exc).__name__}: {exc}",
+            )
+    except Exception:
+        LOG.exception(
+            "Could not persist source-state failure wallet_suffix=%s",
+            wallet[-6:],
+        )
+
+
+def _record_reconciliation_unavailable(
+    session, snapshot, candidate, plan: dict, reason: str
+) -> dict:
+    """Fresh source state, but missed transitions could not be verified.
+
+    The baseline is NOT advanced: it stays at the durable checkpoint so the
+    next loop retries the backfill over the full gap. No diff events are
+    emitted, so missed OPEN / INCREASE are never replayed as live.
+    """
+    validated = validate_snapshot(snapshot)
+    record_source_observation(
+        session,
+        wallet=validated["wallet"],
+        trader_candidate_id=candidate.id if candidate is not None else None,
+        observed_at=validated["observed_at"],
+        source_time=validated["source_at"],
+        observation_status="RECONCILIATION_UNAVAILABLE",
+        state_hash=snapshot_state_hash(snapshot),
+        persisted=False,
+    )
+    record_reconciliation(
+        session,
+        wallet=validated["wallet"],
+        status="UNAVAILABLE",
+        method="FILL_BACKFILL",
+        detail={"reason": reason[:300], "gap_seconds": plan.get("gap_seconds")},
+    )
+    return {
+        "observation_status": "RECONCILIATION_UNAVAILABLE",
+        "initialized": False,
+        "events_created": 0,
+        "reconciliation_status": "UNAVAILABLE",
+    }
+
+
+def observe_one(
+    factory,
+    owner: str,
+    wallet: str,
+    *,
+    fills_reader=fetch_user_fills,
+    thresholds=None,
+) -> dict:
     """Fetch and process a public account snapshot under authorization.
 
     Authorization (ACTIVE + slot + unrevoked consent) is checked before the
@@ -199,7 +277,13 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
     with a row lock immediately before persistence. Revocation takes the
     same owner advisory lock, so it cannot commit between the final check
     and the snapshot write.
+
+    Every attempt produces per-wallet source-state evidence, and every
+    accepted observation is reconciled against current Hyperliquid state
+    (continuous snapshot diff, or a fill backfill after a gap). Network
+    reads (snapshot, fills) happen before any lock is taken.
     """
+    thresholds = thresholds or load_thresholds()
     if LOCK_LOST.is_set():
         raise RuntimeError(
             "Position worker no longer has authoritative lock evidence"
@@ -209,7 +293,12 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
             "observation_status": "SKIPPED_NOT_AUTHORIZED",
             "authorization_stage": "before_fetch",
         }
-    snapshot = fetch_account_snapshot(wallet)
+    try:
+        snapshot = fetch_account_snapshot(wallet)
+        validate_snapshot(snapshot)
+    except Exception as exc:
+        _record_source_failure_safely(factory, wallet, exc)
+        raise
     if LOCK_LOST.is_set():
         raise RuntimeError(
             "Position worker lost authoritative lock during fetch"
@@ -219,6 +308,20 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
             "observation_status": "SKIPPED_NOT_AUTHORIZED",
             "authorization_stage": "after_fetch",
         }
+    with factory() as session:
+        plan = reconciliation_plan(session, snapshot, thresholds)
+    fills = None
+    fills_error = None
+    if plan["required"]:
+        try:
+            fills = fills_reader(wallet, plan["start_ms"], plan["end_ms"])
+        except Exception as exc:
+            fills_error = f"{type(exc).__name__}: {exc}"
+            LOG.warning(
+                "Fill backfill unavailable wallet_suffix=%s error=%s",
+                wallet[-6:],
+                type(exc).__name__,
+            )
     with factory.begin() as session:
         session.execute(
             text(
@@ -243,8 +346,43 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
             raise RuntimeError(
                 "Position worker lost authoritative lock before persistence"
             )
-        result = process_account_snapshot(session, snapshot)
-        if result.get("observation_status") != "REJECTED_STALE":
+        validated = validate_snapshot(snapshot)
+        candidate = get_candidate(session, validated["wallet"])
+        if plan["required"]:
+            if fills_error is not None:
+                return _record_reconciliation_unavailable(
+                    session, snapshot, candidate, plan, fills_error
+                )
+            try:
+                with session.begin_nested():
+                    result = reconcile_after_gap(session, snapshot, plan, fills)
+            except ReconciliationUnavailable as exc:
+                return _record_reconciliation_unavailable(
+                    session, snapshot, candidate, plan, str(exc)
+                )
+        else:
+            result = process_account_snapshot(session, snapshot)
+            if result.get("observation_status") != "REJECTED_STALE":
+                record_continuous_reconciliation(
+                    session,
+                    wallet=validated["wallet"],
+                    method=plan["method"] or "CONTINUOUS_SNAPSHOT",
+                    snapshot=snapshot,
+                    result=result,
+                )
+        status = result.get("observation_status") or "OBSERVED"
+        accepted = status != "REJECTED_STALE"
+        record_source_observation(
+            session,
+            wallet=validated["wallet"],
+            trader_candidate_id=candidate.id if candidate is not None else None,
+            observed_at=validated["observed_at"],
+            source_time=validated["source_at"],
+            observation_status=status,
+            state_hash=snapshot_state_hash(snapshot),
+            persisted=accepted,
+        )
+        if accepted:
             # Per-wallet freshness evidence for real_time_monitored. Only a
             # successful, persisted observation refreshes it.
             session.execute(
@@ -252,7 +390,46 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
                 .where(TraderWatchlist.id == authorized.id)
                 .values(last_heartbeat_at=utc_now())
             )
+            # Observed assets enter the registry as RISK_UNKNOWN; each in its
+            # own savepoint so a bad symbol never rolls back observation.
+            registration = register_observed_position_assets(
+                session, [position.asset for position in snapshot.positions]
+            )
+            if registration["unregistrable"]:
+                LOG.warning(
+                    "Observed assets not registrable wallet_suffix=%s count=%d",
+                    wallet[-6:],
+                    len(registration["unregistrable"]),
+                )
         return result
+
+
+def run_evidence_producers(
+    engine,
+    factory,
+    *,
+    thresholds,
+    schedule: dict,
+    now: float | None = None,
+) -> dict:
+    """Run clock and asset-risk producers when due. Never raises."""
+    current = time.monotonic() if now is None else now
+    outcome: dict = {}
+    if current >= schedule.get("clock", 0):
+        try:
+            outcome["clock"] = run_clock_check(engine, thresholds=thresholds)
+        except Exception:
+            LOG.exception("Clock evidence producer failed")
+        schedule["clock"] = current + thresholds.clock_check_interval_seconds
+    if current >= schedule.get("asset_risk", 0):
+        try:
+            outcome["asset_risk"] = run_asset_risk_check(factory)
+        except Exception:
+            LOG.exception("Asset risk evidence producer failed")
+        schedule["asset_risk"] = (
+            current + thresholds.asset_risk_check_interval_seconds
+        )
+    return outcome
 
 
 def pending_activations(factory) -> list[tuple[str, str]]:
@@ -648,6 +825,8 @@ def run() -> None:
     LOCK_LOST.clear()
     terminal_state = "STOPPED"
     terminal_error = None
+    thresholds = load_thresholds()
+    evidence_schedule: dict = {}
     try:
         lock_connection = engine.connect()
         backend_pid = lock_connection.execute(
@@ -749,7 +928,9 @@ def run() -> None:
                 if STOP or LOCK_LOST.is_set():
                     break
                 try:
-                    result = observe_one(factory, owner, wallet)
+                    result = observe_one(
+                        factory, owner, wallet, thresholds=thresholds
+                    )
                     LOG.info(
                         "Snapshot wallet_suffix=%s result=%s",
                         wallet[-6:],
@@ -761,6 +942,13 @@ def run() -> None:
                         "Position observation failed wallet_suffix=%s",
                         wallet[-6:],
                     )
+            if not STOP and not LOCK_LOST.is_set():
+                run_evidence_producers(
+                    engine,
+                    factory,
+                    thresholds=thresholds,
+                    schedule=evidence_schedule,
+                )
             deadline = time.monotonic() + POLL_SECONDS
             while (
                 not STOP

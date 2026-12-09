@@ -11,6 +11,7 @@ from app.core.dependencies import (
     verify_backend_service_token,
 )
 from app.services.nansen_health import get_nansen_evidence
+from app.services.position_reconciliation import resolve_reconciliation_review
 from app.services.service_incidents import (
     global_health_evidence,
     transition_incident,
@@ -77,6 +78,36 @@ def incident_requires_review(
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Incident not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/reconciliation/{wallet}/resolve-review")
+def reconciliation_resolve_review(
+    wallet: str,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_bearer_token)],
+) -> dict:
+    """Operator review of a reconciliation mismatch (no trading effect).
+
+    Refused unless fresh verified source state was observed after the
+    mismatch, i.e. the baseline already converged to current state.
+    """
+    if (
+        not isinstance(wallet, str)
+        or len(wallet) != 42
+        or not wallet.lower().startswith("0x")
+        or any(c not in "0123456789abcdef" for c in wallet.lower()[2:])
+    ):
+        raise HTTPException(status_code=422, detail="Invalid wallet")
+    try:
+        return resolve_reconciliation_review(
+            request.app.state.engine, wallet, actor_id="authenticated-service"
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=404, detail="No reconciliation evidence"
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

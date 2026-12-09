@@ -32,6 +32,22 @@ from app.db.session import create_engine_from_settings
 from app.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def _no_network_evidence_producers(monkeypatch):
+    """Worker-loop tests must never reach Hyperliquid or commit evidence.
+
+    The clock and asset-risk producers are exercised directly (with
+    injected sources) in tests/test_critical_evidence_producers.py.
+    """
+    from app.workers import position_monitor_worker
+
+    def skipped(*_args, **_kwargs):
+        return {"status": "SKIPPED_IN_TESTS"}
+
+    monkeypatch.setattr(position_monitor_worker, "run_clock_check", skipped)
+    monkeypatch.setattr(position_monitor_worker, "run_asset_risk_check", skipped)
+
+
 @pytest.fixture
 def settings() -> Settings:
     return make_settings()

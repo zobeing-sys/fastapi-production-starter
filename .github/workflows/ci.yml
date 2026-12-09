@@ -75,6 +75,7 @@ jobs:
           python -m py_compile app/workers/position_monitor_worker.py
           python -m py_compile alembic/versions/0012_trader_watchlist.py
           python -m py_compile alembic/versions/0016_watchlist_monitoring_consent.py
+          python -m py_compile alembic/versions/0017_critical_evidence.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -84,6 +85,11 @@ jobs:
           python -c "import app.models.trader_watchlist"
           python -c "import app.services.trader_watchlist_service"
           python -c "import app.workers.position_monitor_worker"
+          python -c "import app.services.critical_evidence"
+          python -c "import app.services.clock_health"
+          python -c "import app.services.asset_risk_health"
+          python -c "import app.services.position_reconciliation"
+          python -c "import app.workers.position_worker_watchdog"
 
       - name: Run Ruff
         run: |
@@ -96,6 +102,13 @@ jobs:
           python -m ruff check app/api/routes/service.py
           python -m ruff check tests/test_watchlist_global_capacity.py
           python -m ruff check tests/test_global_health_states.py
+          python -m ruff check app/services/critical_evidence.py
+          python -m ruff check app/services/clock_health.py
+          python -m ruff check app/services/asset_risk_health.py
+          python -m ruff check app/services/position_reconciliation.py
+          python -m ruff check alembic/versions/0017_critical_evidence.py
+          python -m ruff check tests/test_critical_evidence_producers.py
+          python -m ruff check tests/evidence_helpers.py
 
       - name: Apply migrations
         run: |
@@ -156,6 +169,10 @@ jobs:
         run: |
           python -m pytest -v tests/test_global_health_states.py
           python -m pytest -v tests/test_health_endpoint_compatibility.py
+
+      - name: Run Critical Evidence producer PostgreSQL tests
+        run: |
+          python -m pytest -v tests/test_critical_evidence_producers.py
 
       - name: Run Watchlist API Bridge tests
         run: | 

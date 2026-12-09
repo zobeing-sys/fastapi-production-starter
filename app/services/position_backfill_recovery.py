@@ -12,6 +12,7 @@ from app.models.trader_position_backfill import TraderPositionBackfill
 from app.models.trader_position_event import TraderPositionEvent
 from app.models.trader_position_monitor_state import TraderPositionMonitorState
 from app.models.trader_position_snapshot import TraderPositionSnapshot
+from app.services.critical_evidence import RISK_INCREASING_EVENTS
 from app.services.hyperliquid_historical_fills import fetch_user_fills
 from app.services.position_event_detector import PositionState, detect_position_event
 from app.services.position_snapshot_processor import lock_trader, make_deduplication_key
@@ -76,10 +77,30 @@ def _state_from_fills(
     )
 
 
+def _exposure_hash(positions: dict[str, PositionState]) -> str:
+    """Hash asset/side/size only (entry price is derived and venue-rounded)."""
+    return _position_hash(
+        {
+            asset: PositionState(value.side, value.size, None)
+            for asset, value in positions.items()
+        }
+    )
+
+
 def recover_positions(
-    session, wallet: str, current_snapshot, *, fills_reader=fetch_user_fills
+    session,
+    wallet: str,
+    current_snapshot,
+    *,
+    fills_reader=fetch_user_fills,
+    match_entry_price: bool = True,
 ) -> dict:
     """Replay fills after the last snapshot checkpoint and reconcile atomically.
+
+    With match_entry_price=False the replay must match current exposure
+    (asset, side, size) exactly; entry-price agreement is still reported
+    (entry_price_matches) but a venue-rounded entry price alone is not a
+    mismatch.
 
     Caller owns the database transaction. RECOVERED is assigned only after the
     replayed state exactly matches the current validated public account snapshot.
@@ -181,6 +202,13 @@ def recover_positions(
                     "kind": "historical_fill",
                     "fill_identity": fill["identity"],
                     "fill": fill["raw"],
+                    # Missed risk-increasing transitions are history only and
+                    # must never be replayed as live signals.
+                    "replay_policy": (
+                        "HISTORICAL_NOT_ACTIONABLE"
+                        if event.event_type in RISK_INCREASING_EVENTS
+                        else "RISK_REDUCING_RECOVERED"
+                    ),
                 },
             )
         )
@@ -203,9 +231,14 @@ def recover_positions(
     }
     reconstructed_hash = _position_hash(positions)
     source_hash = _position_hash(current)
-    matches = reconstructed_hash == source_hash
+    entry_price_matches = reconstructed_hash == source_hash
+    exposure_matches = _exposure_hash(positions) == _exposure_hash(current)
+    matches = entry_price_matches if match_entry_price else exposure_matches
     result = {
         "matches_source": matches,
+        "exposure_matches": exposure_matches,
+        "entry_price_matches": entry_price_matches,
+        "match_entry_price": match_entry_price,
         "reconstructed_state_hash": reconstructed_hash,
         "source_state_hash": source_hash,
         "checkpoint_from": checkpoint_from.isoformat(),
