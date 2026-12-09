@@ -37,7 +37,11 @@ def test_revision_ids_fit_alembic_version_column():
 
 def test_consent_migration_is_single_head_after_service_incidents():
     script = ScriptDirectory.from_config(alembic_config())
-    assert script.get_heads() == [CONSENT_REVISION]
+    # 0017 (critical evidence) is the next linear revision; one head only.
+    assert script.get_heads() == ["0017_critical_evidence"]
+    assert script.get_revision("0017_critical_evidence").down_revision == (
+        CONSENT_REVISION
+    )
     assert script.get_revision(CONSENT_REVISION).down_revision == (
         PREVIOUS_REVISION
     )

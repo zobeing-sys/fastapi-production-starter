@@ -134,6 +134,15 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         and critical_verified
     )
     feed_age = websocket.get("feed_age_seconds")
+    detail = global_evidence.get("critical_evidence_detail")
+    detail = detail if isinstance(detail, dict) else {}
+    source_detail = detail.get("source_state")
+    source_detail = source_detail if isinstance(source_detail, dict) else {}
+    last_good_sync = (
+        source_detail.get("oldest_success_at")
+        if critical.get("source_state") == "VERIFIED"
+        else None
+    )
     return {
         "status": "healthy" if healthy else "degraded",
         "service": SERVICE_NAME,
@@ -152,7 +161,8 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         "asset_risk_service_status": critical.get("asset_risk", "NOT_AVAILABLE"),
         "clock_health": critical.get("clock", "UNVERIFIED"),
         "execution_readiness": "DISABLED",
-        "last_good_sync_at": "NOT_AVAILABLE",
+        "last_good_sync_at": last_good_sync or "NOT_AVAILABLE",
+        "new_risk_gate": global_evidence.get("new_risk_gate", "BLOCKED"),
         "critical_incident_count": (
             critical_count if isinstance(critical_count, int) else "UNAVAILABLE"
         ),
@@ -160,6 +170,7 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         "position_worker_state": worker_state,
         "global_health_state": global_state,
         "critical_evidence": critical,
+        "critical_evidence_detail": detail,
         "unverified_critical_evidence": (
             sorted(name for name, value in critical.items() if value != "VERIFIED")
             if critical
