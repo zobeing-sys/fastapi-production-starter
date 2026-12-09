@@ -183,7 +183,11 @@ def lock_global_capacity(session: Session) -> None:
     Serialize every slot reservation across all owners.
 
     Taken BEFORE the owner lock by request_monitoring (the only code path
-    that reserves a slot), so lock order is always capacity -> owner.
+    that reserves a slot) and by grant_monitoring_consent (which the API
+    runs in the same transaction), so lock order is always
+    capacity -> owner. Paths that only take the owner lock (release,
+    transition, heartbeat, worker) never take the capacity lock, so they
+    cannot participate in a lock-order cycle.
     """
 
     session.execute(
@@ -444,6 +448,11 @@ def grant_monitoring_consent(
     owner = normalize_owner(owner_id)
     wallet = normalize_wallet(wallet)
 
+    # Same lock order as request_monitoring (capacity -> owner). The API
+    # grants consent and reserves a slot in one transaction; taking the owner
+    # lock first here would invert the order and can deadlock against a
+    # concurrent reservation for the same owner.
+    lock_global_capacity(session)
     lock_owner(session, owner)
 
     trader = get_trader(session, wallet)

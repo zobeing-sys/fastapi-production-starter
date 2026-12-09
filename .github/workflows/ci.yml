@@ -155,6 +155,7 @@ jobs:
       - name: Run Global Health false-green PostgreSQL tests
         run: |
           python -m pytest -v tests/test_global_health_states.py
+          python -m pytest -v tests/test_health_endpoint_compatibility.py
 
       - name: Run Watchlist API Bridge tests
         run: | 

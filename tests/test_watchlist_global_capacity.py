@@ -8,6 +8,7 @@ Capacity is freed only when the worker confirms RELEASED.
 Isolated test database only. NO TRADING. NO SIGNING. NO ORDERS.
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Barrier
 from uuid import uuid4
@@ -251,3 +252,58 @@ def test_release_lifecycle_frees_capacity_only_after_confirmation(
         assert row.status == "RELEASED"
         assert row.slot_number is None
         assert row.consent_revoked_at is not None
+
+
+@pytest.mark.integration
+def test_api_path_and_direct_reservation_cannot_deadlock(factory, seeded):
+    """Consent grant and reservation share the capacity -> owner lock order.
+
+    Session A follows the API path (grant consent, then reserve) and holds
+    its locks while session B reserves directly for the same owner. With an
+    inverted lock order PostgreSQL would abort one with a deadlock.
+    """
+    baseline_used(factory)
+    first, second = seeded(2)
+    owner_id = owner()
+
+    with factory.begin() as session:
+        grant_monitoring_consent(session, owner_id=owner_id, wallet=second)
+
+    errors: list[str] = []
+    api_session = factory()
+    bounded(api_session)
+    grant_monitoring_consent(api_session, owner_id=owner_id, wallet=first)
+
+    def direct_reservation():
+        session = factory()
+        try:
+            bounded(session)
+            request_monitoring(session, owner_id=owner_id, wallet=second)
+            session.commit()
+        except Exception as exc:  # pragma: no cover - failure evidence
+            errors.append(type(exc).__name__)
+            session.rollback()
+        finally:
+            session.close()
+
+    thread = threading.Thread(target=direct_reservation)
+    thread.start()
+    thread.join(timeout=0.5)
+    assert thread.is_alive(), "direct reservation must wait for the locks"
+
+    try:
+        request_monitoring(api_session, owner_id=owner_id, wallet=first)
+        api_session.commit()
+    except Exception as exc:  # pragma: no cover - failure evidence
+        errors.append(type(exc).__name__)
+        api_session.rollback()
+    finally:
+        api_session.close()
+
+    thread.join(timeout=15)
+    assert not thread.is_alive()
+    assert errors == []
+
+    with factory() as session:
+        status = list_watchlist(session, owner_id)
+        assert status["reserved_slots"] == 2
