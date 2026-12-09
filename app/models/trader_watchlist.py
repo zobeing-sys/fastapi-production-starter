@@ -15,6 +15,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -50,12 +51,11 @@ class TraderWatchlist(Base):
     """
     Persistent watchlist authorization and lifecycle.
 
-    A followed trader is not automatically monitored.
+    Following a trader does not authorize monitoring.
 
-    Only an explicit monitoring request may initiate
-    the watchlist lifecycle.
+    Monitoring requires explicit owner consent.
 
-    This model does not authorize trading.
+    Monitoring never authorizes trading.
     """
 
     __tablename__ = "trader_watchlist"
@@ -83,6 +83,14 @@ class TraderWatchlist(Base):
             "slot_number IS NULL OR "
             "(slot_number >= 1 AND slot_number <= 10)",
             name="ck_trader_watchlist_slot_range",
+        ),
+        CheckConstraint(
+            "monitoring_authorized = FALSE "
+            "OR ("
+            "consent_granted_at IS NOT NULL "
+            "AND consent_revoked_at IS NULL"
+            ")",
+            name="ck_watchlist_monitoring_consent",
         ),
         Index(
             "uq_trader_watchlist_owner_slot",
@@ -132,6 +140,23 @@ class TraderWatchlist(Base):
 
     slot_number: Mapped[int | None] = mapped_column(
         Integer,
+        nullable=True,
+    )
+
+    monitoring_authorized: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+
+    consent_granted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    consent_revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
         nullable=True,
     )
 

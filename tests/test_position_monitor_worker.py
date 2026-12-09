@@ -32,7 +32,10 @@ from app.services.hyperliquid_account_state import (
 from app.services.position_snapshot_processor import (
     process_account_snapshot,
 )
+from app.services.trader_watchlist_service import release_monitoring
 from app.workers import position_monitor_worker as worker
+
+CONSENT_GRANTED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 @pytest.fixture
@@ -57,6 +60,8 @@ def watchlist_rows(worker_factory):
         slot: int | None = 1,
         owner: str | None = None,
         wallet: str | None = None,
+        consent: bool = True,
+        revoked: bool = False,
     ) -> tuple[str, str]:
         owner_id = owner or f"position-worker-{uuid4().hex}"
         wallet_address = wallet or (
@@ -78,6 +83,13 @@ def watchlist_rows(worker_factory):
                         wallet_address=wallet_address,
                         status=status,
                         slot_number=slot,
+                        monitoring_authorized=consent and not revoked,
+                        consent_granted_at=(
+                            CONSENT_GRANTED_AT if consent else None
+                        ),
+                        consent_revoked_at=(
+                            CONSENT_GRANTED_AT if revoked else None
+                        ),
                     )
                 )
         created_wallets.append(wallet_address)
@@ -478,3 +490,251 @@ def test_shutdown_signal_closes_connection_and_disposes_engine(
     assert worker.signal.SIGINT in handlers
     assert engine.connection.closed is True
     assert engine.disposed is True
+
+
+# --- Durable explicit monitoring consent -----------------------------------
+
+
+def _persisted_counts(factory, wallet: str) -> tuple[int, int]:
+    with factory() as session:
+        snapshots = session.scalar(
+            select(func.count())
+            .select_from(TraderPositionSnapshot)
+            .where(TraderPositionSnapshot.wallet_address == wallet)
+        )
+        events = session.scalar(
+            select(func.count())
+            .select_from(TraderPositionEvent)
+            .where(TraderPositionEvent.wallet_address == wallet)
+        )
+    return snapshots, events
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("consent", "revoked"),
+    [(False, False), (True, True)],
+    ids=["active-without-consent", "active-with-revoked-consent"],
+)
+def test_active_slot_without_valid_consent_is_never_observed(
+    worker_factory,
+    watchlist_rows,
+    monkeypatch,
+    consent,
+    revoked,
+):
+    authorized = watchlist_rows(status="ACTIVE", slot=1)
+    owner, wallet = watchlist_rows(
+        status="ACTIVE",
+        slot=2,
+        consent=consent,
+        revoked=revoked,
+    )
+    fetch = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    processor = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    monkeypatch.setattr(worker, "fetch_account_snapshot", fetch)
+    monkeypatch.setattr(worker, "process_account_snapshot", processor)
+
+    selected = worker.active_wallets(worker_factory)
+    assert (owner, wallet) not in selected
+    assert (authorized[0], authorized[1]) in selected
+    assert worker.still_active(worker_factory, owner, wallet) is False
+
+    result = worker.observe_one(worker_factory, owner, wallet)
+
+    assert result == {
+        "observation_status": "SKIPPED_NOT_AUTHORIZED",
+        "authorization_stage": "before_fetch",
+    }
+    # No public read is even attempted without consent.
+    fetch.assert_not_called()
+    processor.assert_not_called()
+
+
+@pytest.mark.integration
+def test_explicit_consent_allows_observation(
+    worker_factory,
+    watchlist_rows,
+    monkeypatch,
+):
+    owner, wallet = watchlist_rows(status="ACTIVE", slot=1)
+    processor = __import__("unittest.mock", fromlist=["Mock"]).Mock(
+        return_value={"observation_status": "PROCESSED"}
+    )
+    monkeypatch.setattr(
+        worker,
+        "fetch_account_snapshot",
+        lambda _wallet: make_snapshot(wallet),
+    )
+    monkeypatch.setattr(worker, "process_account_snapshot", processor)
+
+    assert worker.active_wallets(worker_factory) == [(owner, wallet)]
+    assert worker.observe_one(worker_factory, owner, wallet) == {
+        "observation_status": "PROCESSED"
+    }
+    processor.assert_called_once()
+
+
+@pytest.mark.integration
+def test_revocation_during_fetch_prevents_persistence(
+    worker_factory,
+    watchlist_rows,
+    monkeypatch,
+):
+    owner, wallet = watchlist_rows(status="ACTIVE", slot=1)
+    processor = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+
+    def fetch_while_owner_revokes(_wallet):
+        # The owner revokes through the real service (advisory lock path)
+        # while the public read is in flight.
+        with worker_factory.begin() as session:
+            release_monitoring(session, owner_id=owner, wallet=wallet)
+        return make_snapshot(wallet)
+
+    monkeypatch.setattr(
+        worker,
+        "fetch_account_snapshot",
+        fetch_while_owner_revokes,
+    )
+    monkeypatch.setattr(worker, "process_account_snapshot", processor)
+
+    result = worker.observe_one(worker_factory, owner, wallet)
+
+    assert result == {
+        "observation_status": "SKIPPED_NOT_AUTHORIZED",
+        "authorization_stage": "after_fetch",
+    }
+    processor.assert_not_called()
+    assert _persisted_counts(worker_factory, wallet) == (0, 0)
+
+
+@pytest.mark.integration
+def test_revocation_between_fetch_checks_is_caught_before_persistence(
+    worker_factory,
+    watchlist_rows,
+    monkeypatch,
+):
+    owner, wallet = watchlist_rows(status="ACTIVE", slot=1)
+    processor = __import__("unittest.mock", fromlist=["Mock"]).Mock()
+    real_still_active = worker.still_active
+    calls = {"count": 0}
+
+    def revoke_after_post_fetch_check(factory, check_owner, check_wallet):
+        calls["count"] += 1
+        allowed = real_still_active(factory, check_owner, check_wallet)
+        if calls["count"] == 2:
+            # Revocation commits right after the post-fetch check passed.
+            with worker_factory.begin() as session:
+                release_monitoring(session, owner_id=owner, wallet=wallet)
+        return allowed
+
+    monkeypatch.setattr(worker, "still_active", revoke_after_post_fetch_check)
+    monkeypatch.setattr(
+        worker,
+        "fetch_account_snapshot",
+        lambda _wallet: make_snapshot(wallet),
+    )
+    monkeypatch.setattr(worker, "process_account_snapshot", processor)
+
+    result = worker.observe_one(worker_factory, owner, wallet)
+
+    assert calls["count"] == 2
+    assert result == {
+        "observation_status": "SKIPPED_NOT_AUTHORIZED",
+        "authorization_stage": "before_persistence",
+    }
+    processor.assert_not_called()
+    assert _persisted_counts(worker_factory, wallet) == (0, 0)
+
+
+@pytest.mark.integration
+def test_service_revocation_waits_for_in_flight_persistence(
+    worker_factory,
+    watchlist_rows,
+    monkeypatch,
+):
+    """Owner revocation shares the owner advisory lock with persistence."""
+    owner, wallet = watchlist_rows(status="ACTIVE", slot=1)
+    processing = Event()
+    allow_persistence_to_finish = Event()
+    revocation_finished = Event()
+    errors: list[BaseException] = []
+
+    def hold_persistence(_session, _snapshot):
+        processing.set()
+        if not allow_persistence_to_finish.wait(timeout=5):
+            raise AssertionError("test did not release persistence")
+        return {"observation_status": "PROCESSED"}
+
+    monkeypatch.setattr(
+        worker,
+        "fetch_account_snapshot",
+        lambda _wallet: make_snapshot(wallet),
+    )
+    monkeypatch.setattr(worker, "process_account_snapshot", hold_persistence)
+
+    def observe():
+        try:
+            worker.observe_one(worker_factory, owner, wallet)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def revoke():
+        try:
+            with worker_factory.begin() as session:
+                release_monitoring(session, owner_id=owner, wallet=wallet)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            revocation_finished.set()
+
+    observer_thread = Thread(target=observe, daemon=True)
+    observer_thread.start()
+    assert processing.wait(timeout=5)
+
+    revoker_thread = Thread(target=revoke, daemon=True)
+    revoker_thread.start()
+    try:
+        assert not revocation_finished.wait(timeout=0.25)
+    finally:
+        allow_persistence_to_finish.set()
+
+    observer_thread.join(timeout=5)
+    revoker_thread.join(timeout=5)
+    assert errors == []
+    assert revocation_finished.is_set()
+
+    # After revocation commits, the next cycle observes nothing.
+    assert worker.active_wallets(worker_factory) == []
+    assert worker.observe_one(worker_factory, owner, wallet) == {
+        "observation_status": "SKIPPED_NOT_AUTHORIZED",
+        "authorization_stage": "before_fetch",
+    }
+
+
+def test_worker_exposes_no_trading_operations():
+    import inspect
+
+    forbidden = {
+        "order",
+        "orders",
+        "sign",
+        "execute",
+        "withdraw",
+        "transfer",
+        "trade",
+        "buy",
+        "sell",
+    }
+    functions = [
+        name
+        for name, value in inspect.getmembers(worker, inspect.isfunction)
+        if value.__module__ == worker.__name__
+    ]
+
+    assert "observe_one" in functions
+    assert not [
+        name
+        for name in functions
+        if forbidden & set(name.lower().split("_"))
+    ]

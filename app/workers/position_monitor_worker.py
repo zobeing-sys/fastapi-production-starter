@@ -2,6 +2,13 @@
 FomoCopy V1 - Day-1 Position Monitoring Worker.
 
 PUBLIC POSITION OBSERVATION ONLY. No signing, orders, or funds movement.
+
+A wallet is observed only while ALL of these hold in PostgreSQL:
+- status is ACTIVE
+- a monitoring slot is reserved
+- durable explicit owner consent exists and has not been revoked
+
+FOLLOW != MONITORING. MONITORING != TRADING.
 """
 
 from __future__ import annotations
@@ -45,13 +52,27 @@ def request_stop(_signum: int, _frame: object) -> None:
     STOP = True
 
 
+def monitoring_authorized_clauses() -> tuple:
+    """SQL predicates that must all hold before any observation step.
+
+    Consent is never inferred from ACTIVE or a reserved slot: the durable
+    explicit consent columns are checked on every authorization read.
+    """
+    return (
+        TraderWatchlist.status == "ACTIVE",
+        TraderWatchlist.slot_number.is_not(None),
+        TraderWatchlist.monitoring_authorized.is_(True),
+        TraderWatchlist.consent_granted_at.is_not(None),
+        TraderWatchlist.consent_revoked_at.is_(None),
+    )
+
+
 def active_wallets(factory) -> list[tuple[str, str]]:
     """Select only explicitly authorized monitoring wallets."""
     with factory() as session:
         rows = session.execute(
             select(TraderWatchlist.owner_id, TraderWatchlist.wallet_address)
-            .where(TraderWatchlist.status == "ACTIVE")
-            .where(TraderWatchlist.slot_number.is_not(None))
+            .where(*monitoring_authorized_clauses())
             .order_by(TraderWatchlist.owner_id, TraderWatchlist.slot_number)
         ).all()
     wallets = {(owner, wallet.lower()) for owner, wallet in rows}
@@ -63,31 +84,45 @@ def active_wallets(factory) -> list[tuple[str, str]]:
 
 
 def still_active(factory, owner: str, wallet: str) -> bool:
-    """Check whether monitoring remains authorized."""
+    """Check whether monitoring remains authorized, including consent."""
     with factory() as session:
         result = session.execute(
             select(TraderWatchlist.id)
             .where(TraderWatchlist.owner_id == owner)
             .where(TraderWatchlist.wallet_address == wallet)
-            .where(TraderWatchlist.status == "ACTIVE")
-            .where(TraderWatchlist.slot_number.is_not(None))
+            .where(*monitoring_authorized_clauses())
         ).first()
     return result is not None
 
 
 def observe_one(factory, owner: str, wallet: str) -> dict:
-    """Fetch and process a public account snapshot under authorization."""
+    """Fetch and process a public account snapshot under authorization.
+
+    Authorization (ACTIVE + slot + unrevoked consent) is checked before the
+    fetch, again after the fetch, and finally under the owner advisory lock
+    with a row lock immediately before persistence. Revocation takes the
+    same owner advisory lock, so it cannot commit between the final check
+    and the snapshot write.
+    """
     if LOCK_LOST.is_set():
         raise RuntimeError(
             "Position worker no longer has authoritative lock evidence"
         )
     if not still_active(factory, owner, wallet):
-        return {"observation_status": "SKIPPED_NOT_AUTHORIZED"}
+        return {
+            "observation_status": "SKIPPED_NOT_AUTHORIZED",
+            "authorization_stage": "before_fetch",
+        }
     snapshot = fetch_account_snapshot(wallet)
     if LOCK_LOST.is_set():
         raise RuntimeError(
             "Position worker lost authoritative lock during fetch"
         )
+    if not still_active(factory, owner, wallet):
+        return {
+            "observation_status": "SKIPPED_NOT_AUTHORIZED",
+            "authorization_stage": "after_fetch",
+        }
     with factory.begin() as session:
         session.execute(
             text(
@@ -100,12 +135,14 @@ def observe_one(factory, owner: str, wallet: str) -> dict:
             select(TraderWatchlist.id)
             .where(TraderWatchlist.owner_id == owner)
             .where(TraderWatchlist.wallet_address == wallet)
-            .where(TraderWatchlist.status == "ACTIVE")
-            .where(TraderWatchlist.slot_number.is_not(None))
+            .where(*monitoring_authorized_clauses())
             .with_for_update()
         ).first()
         if authorized is None:
-            return {"observation_status": "SKIPPED_NOT_AUTHORIZED"}
+            return {
+                "observation_status": "SKIPPED_NOT_AUTHORIZED",
+                "authorization_stage": "before_persistence",
+            }
         if LOCK_LOST.is_set():
             raise RuntimeError(
                 "Position worker lost authoritative lock before persistence"

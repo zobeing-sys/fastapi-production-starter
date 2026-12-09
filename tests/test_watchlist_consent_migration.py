@@ -1,0 +1,167 @@
+"""Migration 0016 consistency tests for explicit monitoring consent.
+
+PostgreSQL tests use only the guarded, disposable TEST_DATABASE_URL.
+FOLLOW != MONITORING != TRADING. No trading, signing, or funds movement.
+"""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.autogenerate import compare_metadata
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
+from sqlalchemy import inspect, text
+
+from app.db.base import Base
+from app.db.session import create_engine_from_settings
+from app.models.trader_watchlist import TraderWatchlist
+from tests.helpers import alembic_config
+
+CONSENT_REVISION = "0016_watchlist_consent"
+PREVIOUS_REVISION = "0015_service_incidents"
+
+
+def test_revision_ids_fit_alembic_version_column():
+    """alembic_version.version_num is VARCHAR(32)."""
+    script = ScriptDirectory.from_config(alembic_config())
+    too_long = [
+        revision.revision
+        for revision in script.walk_revisions()
+        if len(revision.revision) > 32
+    ]
+    assert too_long == []
+
+
+def test_consent_migration_is_single_head_after_service_incidents():
+    script = ScriptDirectory.from_config(alembic_config())
+    assert script.get_heads() == [CONSENT_REVISION]
+    assert script.get_revision(CONSENT_REVISION).down_revision == (
+        PREVIOUS_REVISION
+    )
+
+
+@pytest.mark.integration
+def test_trader_watchlist_model_matches_migrated_schema(migrated_postgres):
+    assert TraderWatchlist.__table__ is Base.metadata.tables["trader_watchlist"]
+    engine = create_engine_from_settings(migrated_postgres)
+    try:
+        with engine.connect() as connection:
+            context = MigrationContext.configure(
+                connection,
+                opts={
+                    "compare_type": True,
+                    "include_name": lambda name, type_, parent: (
+                        type_ != "table" or name == "trader_watchlist"
+                    ),
+                    "include_object": lambda obj, name, type_, *_: (
+                        type_ != "table" or name == "trader_watchlist"
+                    ),
+                },
+            )
+            diffs = compare_metadata(context, Base.metadata)
+        assert diffs == []
+
+        inspector = inspect(engine)
+        columns = {
+            column["name"]: column
+            for column in inspector.get_columns("trader_watchlist")
+        }
+        assert columns["monitoring_authorized"]["nullable"] is False
+        assert "false" in str(columns["monitoring_authorized"]["default"])
+        assert columns["consent_granted_at"]["nullable"] is True
+        assert columns["consent_revoked_at"]["nullable"] is True
+
+        model_checks = {
+            constraint.name
+            for constraint in TraderWatchlist.__table__.constraints
+            if constraint.__class__.__name__ == "CheckConstraint"
+        }
+        database_checks = {
+            constraint["name"]
+            for constraint in inspector.get_check_constraints(
+                "trader_watchlist"
+            )
+        }
+        assert "ck_watchlist_monitoring_consent" in model_checks
+        assert model_checks == database_checks
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.integration
+def test_upgrade_does_not_grant_consent_or_delete_existing_rows(
+    migrated_postgres,
+):
+    config = alembic_config()
+    engine = create_engine_from_settings(migrated_postgres)
+    owner = f"migration-consent-{uuid4().hex}"
+    wallet = "0x" + uuid4().hex + uuid4().hex[:8]
+    candidate_id = uuid4()
+    entry_id = uuid4()
+
+    try:
+        command.downgrade(config, PREVIOUS_REVISION)
+
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO trader_candidates "
+                    "(id, wallet_address, source, display_label) "
+                    "VALUES (:id, :wallet, 'migration_test', 'Migration')"
+                ),
+                {"id": candidate_id, "wallet": wallet},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO trader_watchlist "
+                    "(id, owner_id, trader_candidate_id, wallet_address, "
+                    " status, slot_number) "
+                    "VALUES (:id, :owner, :candidate, :wallet, 'ACTIVE', 1)"
+                ),
+                {
+                    "id": entry_id,
+                    "owner": owner,
+                    "candidate": candidate_id,
+                    "wallet": wallet,
+                },
+            )
+
+        command.upgrade(config, CONSENT_REVISION)
+
+        with engine.connect() as connection:
+            row = connection.execute(
+                text(
+                    "SELECT status, slot_number, monitoring_authorized, "
+                    "consent_granted_at, consent_revoked_at "
+                    "FROM trader_watchlist WHERE id = :id"
+                ),
+                {"id": entry_id},
+            ).one()
+
+        # The legacy ACTIVE row survives but is NOT authorized.
+        assert row.status == "ACTIVE"
+        assert row.slot_number == 1
+        assert row.monitoring_authorized is False
+        assert row.consent_granted_at is None
+        assert row.consent_revoked_at is None
+
+        # Downgrade drops only the consent columns, never the row.
+        command.downgrade(config, PREVIOUS_REVISION)
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT count(*) FROM trader_watchlist WHERE id = :id"),
+                {"id": entry_id},
+            ).scalar_one() == 1
+    finally:
+        try:
+            command.upgrade(config, "head")
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM trader_candidates WHERE id = :id"),
+                    {"id": candidate_id},
+                )
+        finally:
+            engine.dispose()
