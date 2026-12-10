@@ -511,6 +511,17 @@ def test_backfill_unavailable_keeps_checkpoint_and_retries(
         fill("a", "BTC", "B", "2", "100", checkpoint + timedelta(minutes=1)),
         fill("b", "SOL", "B", "5", "20", checkpoint + timedelta(minutes=2)),
     ]
+    # Bounded backoff: the very next cycle does not retry the backfill.
+    backing_off = observe(factory, owner, wallet, monkeypatch, later,
+                          fills_error=AssertionError("must not be called"))
+    assert backing_off["observation_status"] == "RECONCILIATION_UNAVAILABLE"
+    assert backing_off["backfill_backing_off"] is True
+    # Once the persisted backoff has elapsed, the retry converges.
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE wallet_source_evidence SET backfill_next_attempt_at = "
+            "now() - interval '1 second' WHERE wallet_address = :w"
+        ), {"w": wallet})
     retried = observe(factory, owner, wallet, monkeypatch, later, fills=fills)
     assert retried["observation_status"] == "RECONCILED_BACKFILL"
     assert evidence_row(engine, wallet)["reconciliation_status"] == "VERIFIED"

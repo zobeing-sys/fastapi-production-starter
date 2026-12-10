@@ -31,7 +31,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from app.api.routes.health import router as health_router
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
-from app.services import hyperliquid_account_state, rate_limit_priority
+from app.services import rate_limit_priority
 from app.services import trader_discovery as discovery
 from app.services.critical_evidence import EvidenceThresholds
 from app.services.day1_readiness import (
@@ -63,12 +63,9 @@ from app.services.rate_limit_priority import (
     HYPERLIQUID_INFO,
     NANSEN,
     NANSEN_DISCOVERY,
-    RECONCILIATION,
     SOURCE_MONITORING,
     WORK_CLASS_PRIORITY,
     ProviderRateLimiter,
-    RateLimitDenied,
-    get_limiter,
     persist_rate_limit_status,
     rate_limit_evidence,
     request_priority,
@@ -243,8 +240,8 @@ def incidents(tx, key):
 
 
 def seed_rate_limit_ok(tx, now, monkeypatch):
-    monkeypatch.setenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", "100")
-    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
+    monkeypatch.setenv("HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE", "600")
+    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test")
 
 
 def seed_market_worker_heartbeat(tx, now):
@@ -820,7 +817,7 @@ def test_worker_producers_evaluate_signals_and_persist_rate_limit(
 ):
     """run_evidence_producers (the real worker hook) never raises and
     writes signal and rate-limit evidence."""
-    monkeypatch.delenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", raising=False)
+    monkeypatch.delenv("HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE", raising=False)
     factory = create_session_factory(engine)
     try:
         outcome = position_monitor_worker.run_evidence_producers(
@@ -903,36 +900,6 @@ def test_active_recovery_pauses_p2_p3_and_throttle_pauses_all():
     assert limiter.try_acquire("RECONCILIATION").allowed
 
 
-def test_hyperliquid_requests_fail_closed_without_declared_limit(monkeypatch):
-    monkeypatch.delenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", raising=False)
-
-    def network_forbidden(*_args, **_kwargs):
-        raise AssertionError("no request may leave without admission")
-
-    monkeypatch.setattr(hyperliquid_account_state, "urlopen", network_forbidden)
-    with request_priority(RECONCILIATION):
-        with pytest.raises(RateLimitDenied) as denied:
-            hyperliquid_account_state.post_info_request({"type": "meta"})
-    assert denied.value.reason == "limit_unknown_fail_closed"
-    assert isinstance(denied.value, RuntimeError)  # worker records a failure
-
-
-def test_hyperliquid_429_throttles_every_priority(monkeypatch):
-    from urllib.error import HTTPError
-
-    monkeypatch.setenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", "100")
-
-    def throttled(*_args, **_kwargs):
-        raise HTTPError(hyperliquid_account_state.INFO_URL, 429, "Too Many",
-                        {"Retry-After": "30"}, None)
-
-    monkeypatch.setattr(hyperliquid_account_state, "urlopen", throttled)
-    with request_priority(SOURCE_MONITORING):
-        with pytest.raises(RuntimeError, match="HTTP 429"):
-            hyperliquid_account_state.post_info_request({"type": "meta"})
-    with request_priority(CURRENT_STATE_CONFIRMATION):
-        with pytest.raises(RateLimitDenied, match="provider_throttled"):
-            hyperliquid_account_state.post_info_request({"type": "meta"})
 
 
 def test_request_priority_rejects_unknown_class():
@@ -940,27 +907,6 @@ def test_request_priority_rejects_unknown_class():
         with request_priority("SOMETHING_NEW"):
             pass
 
-
-@pytest.mark.integration
-def test_rate_limit_evidence_states(tx, monkeypatch):
-    now = datetime.now(UTC)
-    assert rate_limit_evidence(tx, now=now)["status"] == "UNVERIFIED"
-    monkeypatch.delenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", raising=False)
-    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
-    assert rate_limit_evidence(tx, now=now)["status"] == "LIMIT_UNKNOWN"
-    monkeypatch.setenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE", "10")
-    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
-    assert rate_limit_evidence(tx, now=now)["status"] == "OK"
-    assert rate_limit_evidence(
-        tx, now=now + timedelta(seconds=500))["status"] == "STALE"
-    limiter = get_limiter(HYPERLIQUID_INFO)
-    for _ in range(11):
-        limiter.try_acquire("RECOVERY")
-    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
-    assert rate_limit_evidence(tx, now=now)["status"] == "P0_STARVED"
-    limiter.note_throttle(30)
-    persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
-    assert rate_limit_evidence(tx, now=now)["status"] == "THROTTLED"
 
 
 @pytest.mark.integration
@@ -1131,8 +1077,8 @@ def test_readiness_blockers_and_no_false_healthy(
 ):
     now, wallet = seed_ready(tx, lock_pid, monkeypatch)
     if defect == "rate_limit_unknown":
-        monkeypatch.delenv("HYPERLIQUID_INFO_MAX_REQUESTS_PER_MINUTE")
-        persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test", now=now)
+        monkeypatch.delenv("HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE")
+        persist_rate_limit_status(tx, HYPERLIQUID_INFO, producer="test")
     elif defect == "clock_warning":
         set_check(tx, "clock", now, status="WARNING")
     elif defect == "asset_risk_stale":

@@ -51,11 +51,16 @@ def _no_network_evidence_producers(monkeypatch):
 @pytest.fixture(autouse=True)
 def _fresh_rate_limiters():
     """Each test starts with empty in-process provider rate limiters."""
-    from app.services.rate_limit_priority import reset_rate_limiters
+    from app.services.rate_limit_priority import (
+        configure_rate_limit_store,
+        reset_rate_limiters,
+    )
 
     reset_rate_limiters()
+    configure_rate_limit_store(None, producer="tests")
     yield
     reset_rate_limiters()
+    configure_rate_limit_store(None, producer="tests")
 
 
 @pytest.fixture

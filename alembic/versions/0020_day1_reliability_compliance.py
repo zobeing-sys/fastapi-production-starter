@@ -13,9 +13,15 @@ Additive only. No existing row is modified and no evidence is seeded:
 - signal_states holds the current signal state per (feed_class, subject).
 - signal_state_transitions is the append-only history of meaningful state
   changes (one row per actual change, never one per evaluation).
-- provider_rate_limit_status persists the shared priority limiter's
-  evidence so health and execution readiness can read it. A provider with
-  no declared limit is stored with limit_known = false (fail closed).
+- provider_rate_limit_status is the shared control row per provider
+  (declared budget and unit, provider throttle, recovery flag, last P0
+  denial). A provider with no declared budget is stored with
+  limit_known = false (fail closed).
+- provider_rate_limit_ledger is the durable, cross-process consumption
+  ledger: every admitted provider request reserves its documented weight
+  here, so every worker process shares one budget.
+- wallet_source_evidence gains backfill retry state (failures, next
+  attempt, last error) so bounded exponential backoff survives restarts.
 
 OBSERVATION ONLY. NO TRADING.
 """
@@ -139,7 +145,8 @@ def upgrade() -> None:
         "provider_rate_limit_status",
         sa.Column("provider", sa.Text(), primary_key=True),
         sa.Column("limit_known", sa.Boolean(), nullable=False),
-        sa.Column("max_requests_per_window", sa.Integer(), nullable=True),
+        sa.Column("budget_per_window", sa.Integer(), nullable=True),
+        sa.Column("budget_unit", sa.Text(), nullable=False),
         sa.Column("window_seconds", sa.Integer(), nullable=False),
         sa.Column("used_in_window", sa.Integer(), nullable=False),
         sa.Column("recovery_active", sa.Boolean(), nullable=False),
@@ -156,12 +163,16 @@ def upgrade() -> None:
         sa.Column("producer", sa.Text(), nullable=False),
         sa.Column("updated_at", TS, nullable=False),
         sa.CheckConstraint(
-            "limit_known = (max_requests_per_window IS NOT NULL)",
+            "limit_known = (budget_per_window IS NOT NULL)",
             name="ck_provider_rate_limit_known",
         ),
         sa.CheckConstraint(
-            "max_requests_per_window IS NULL OR max_requests_per_window > 0",
+            "budget_per_window IS NULL OR budget_per_window > 0",
             name="ck_provider_rate_limit_positive",
+        ),
+        sa.CheckConstraint(
+            "budget_unit IN ('WEIGHT','REQUESTS')",
+            name="ck_provider_rate_limit_unit",
         ),
         sa.CheckConstraint(
             "window_seconds > 0 AND used_in_window >= 0",
@@ -170,7 +181,75 @@ def upgrade() -> None:
     )
 
 
+    op.create_table(
+        "provider_rate_limit_ledger",
+        sa.Column("id", sa.BigInteger(), sa.Identity(), primary_key=True),
+        sa.Column("provider", sa.Text(), nullable=False),
+        sa.Column("priority", sa.SmallInteger(), nullable=False),
+        sa.Column("work_class", sa.Text(), nullable=False),
+        sa.Column("request_type", sa.Text(), nullable=False),
+        # reserved_weight is taken before the request (worst case for
+        # response-size-dependent endpoints); weight is the settled charge.
+        sa.Column("reserved_weight", sa.Integer(), nullable=False),
+        sa.Column("weight", sa.Integer(), nullable=False),
+        sa.Column("settled", sa.Boolean(), nullable=False,
+                  server_default=sa.false()),
+        sa.Column("items", sa.Integer(), nullable=True),
+        sa.Column("producer", sa.Text(), nullable=False),
+        sa.Column("consumed_at", TS, nullable=False),
+        sa.CheckConstraint(
+            "priority BETWEEN 0 AND 3", name="ck_rate_limit_ledger_priority"
+        ),
+        sa.CheckConstraint(
+            "weight >= 0 AND reserved_weight > 0 AND (items IS NULL OR items >= 0)",
+            name="ck_rate_limit_ledger_weights",
+        ),
+    )
+    op.create_index(
+        "ix_rate_limit_ledger_window",
+        "provider_rate_limit_ledger",
+        ["provider", "consumed_at"],
+    )
+
+    op.add_column(
+        "wallet_source_evidence",
+        sa.Column(
+            "backfill_failures", sa.Integer(), nullable=False, server_default="0"
+        ),
+    )
+    op.add_column(
+        "wallet_source_evidence",
+        sa.Column("backfill_next_attempt_at", TS, nullable=True),
+    )
+    op.add_column(
+        "wallet_source_evidence",
+        sa.Column("backfill_last_failure_at", TS, nullable=True),
+    )
+    op.add_column(
+        "wallet_source_evidence",
+        sa.Column("backfill_last_error", sa.Text(), nullable=True),
+    )
+    op.create_check_constraint(
+        "ck_wallet_source_evidence_backfill",
+        "wallet_source_evidence",
+        "backfill_failures >= 0 AND (backfill_last_error IS NULL "
+        "OR length(backfill_last_error) <= 500)",
+    )
+
+
 def downgrade() -> None:
+    op.drop_constraint(
+        "ck_wallet_source_evidence_backfill",
+        "wallet_source_evidence",
+        type_="check",
+    )
+    for column in ("backfill_last_error", "backfill_last_failure_at",
+                   "backfill_next_attempt_at", "backfill_failures"):
+        op.drop_column("wallet_source_evidence", column)
+    op.drop_index(
+        "ix_rate_limit_ledger_window", table_name="provider_rate_limit_ledger"
+    )
+    op.drop_table("provider_rate_limit_ledger")
     op.drop_table("provider_rate_limit_status")
     op.drop_index(
         "ix_signal_state_transitions_subject",

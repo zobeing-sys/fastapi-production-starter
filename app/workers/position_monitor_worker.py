@@ -52,6 +52,13 @@ from app.services.asset_risk_health import (
     register_observed_position_assets,
     run_asset_risk_check,
 )
+from app.services.backfill_retry import (
+    backfill_due,
+    backfill_retry_state,
+    clear_backfill_retry,
+    record_backfill_failure,
+    retry_after_from,
+)
 from app.services.clock_health import run_clock_check
 from app.services.critical_evidence import (
     load_thresholds,
@@ -80,7 +87,9 @@ from app.services.rate_limit_priority import (
     RECONCILIATION,
     SOURCE_MONITORING,
     WATCHLIST_SUBSCRIPTION,
-    get_limiter,
+    DurableRateLimiter,
+    configure_rate_limit_store,
+    declared_hyperliquid_budget,
     persist_rate_limit_status,
     request_priority,
 )
@@ -348,17 +357,32 @@ def observe_one(
         plan = reconciliation_plan(session, snapshot, thresholds)
     fills = None
     fills_error = None
+    fills_exc = None
+    backing_off = False
     if plan["required"]:
-        try:
-            with request_priority(RECONCILIATION):
-                fills = fills_reader(wallet, plan["start_ms"], plan["end_ms"])
-        except Exception as exc:
-            fills_error = f"{type(exc).__name__}: {exc}"
-            LOG.warning(
-                "Fill backfill unavailable wallet_suffix=%s error=%s",
-                wallet[-6:],
-                type(exc).__name__,
+        # Bounded exponential backoff: a failed backfill is never retried
+        # on the next cycle. No network request while backing off.
+        with factory() as session:
+            retry = backfill_retry_state(session, wallet)
+        if not backfill_due(retry):
+            backing_off = True
+            fills_error = (
+                "backfill_backoff_until "
+                f"{retry['next_attempt_at'].isoformat()} "
+                f"after {retry['failures']} failure(s)"
             )
+        else:
+            try:
+                with request_priority(RECONCILIATION):
+                    fills = fills_reader(wallet, plan["start_ms"], plan["end_ms"])
+            except Exception as exc:
+                fills_exc = exc
+                fills_error = f"{type(exc).__name__}: {exc}"
+                LOG.warning(
+                    "Fill backfill unavailable wallet_suffix=%s error=%s",
+                    wallet[-6:],
+                    type(exc).__name__,
+                )
     with factory.begin() as session:
         session.execute(
             text(
@@ -387,17 +411,34 @@ def observe_one(
         candidate = get_candidate(session, validated["wallet"])
         if plan["required"]:
             if fills_error is not None:
-                return _record_reconciliation_unavailable(
+                next_attempt = None
+                if not backing_off:
+                    next_attempt = record_backfill_failure(
+                        session, wallet, error=fills_error,
+                        retry_after_seconds=retry_after_from(fills_exc),
+                    )
+                outcome = _record_reconciliation_unavailable(
                     session, snapshot, candidate, plan, fills_error
                 )
+                outcome["backfill_backing_off"] = backing_off
+                if next_attempt is not None:
+                    outcome["backfill_next_attempt_at"] = next_attempt.isoformat()
+                return outcome
             try:
                 with session.begin_nested():
                     result = reconcile_after_gap(session, snapshot, plan, fills)
             except ReconciliationUnavailable as exc:
-                return _record_reconciliation_unavailable(
+                next_attempt = record_backfill_failure(
+                    session, wallet, error=f"ReconciliationUnavailable: {exc}",
+                )
+                outcome = _record_reconciliation_unavailable(
                     session, snapshot, candidate, plan, str(exc)
                 )
+                outcome["backfill_next_attempt_at"] = next_attempt.isoformat()
+                return outcome
+            clear_backfill_retry(session, wallet)
         else:
+            clear_backfill_retry(session, wallet)
             result = process_account_snapshot(session, snapshot)
             if result.get("observation_status") != "REJECTED_STALE":
                 record_continuous_reconciliation(
@@ -461,7 +502,10 @@ def run_evidence_producers(
             signals = evaluate_and_persist_signal_states(
                 connection, thresholds=thresholds
             )
-        get_limiter(HYPERLIQUID_INFO).set_recovery_active(signals["recovery_active"])
+        DurableRateLimiter(
+            engine, HYPERLIQUID_INFO, declared_hyperliquid_budget(),
+            producer=WORKER_ID,
+        ).set_recovery_active(signals["recovery_active"])
         outcome["signal_states"] = {
             "subjects": signals["subjects"],
             "transitions": signals["transitions"],
@@ -880,6 +924,9 @@ def run() -> None:
     signal.signal(signal.SIGINT, request_stop)
     engine = create_engine_from_settings(get_settings())
     factory = create_session_factory(engine)
+    # Every Hyperliquid request from this process reserves weight in the
+    # shared durable budget.
+    configure_rate_limit_store(engine, producer=WORKER_ID)
     lock_connection = None
     heartbeat_stop = threading.Event()
     heartbeat_thread = None

@@ -104,6 +104,7 @@ jobs:
           python -c "import app.services.signal_state"
           python -c "import app.services.rate_limit_priority"
           python -c "import app.services.day1_readiness"
+          python -c "import app.services.backfill_retry"
 
       - name: Run Ruff
         run: |
@@ -139,6 +140,8 @@ jobs:
           python -m ruff check app/services/rate_limit_priority.py
           python -m ruff check app/services/day1_readiness.py
           python -m ruff check tests/test_day1_reliability_compliance.py
+          python -m ruff check app/services/backfill_retry.py
+          python -m ruff check tests/test_day1_rate_limit_backfill.py
 
       - name: Apply migrations
         run: |
@@ -215,6 +218,7 @@ jobs:
       - name: Run Day-1 reliability and controlled failure PostgreSQL tests
         run: |
           python -m pytest -v tests/test_day1_reliability_compliance.py
+          python -m pytest -v tests/test_day1_rate_limit_backfill.py
 
       - name: Run legacy migration, user, task and root/docs tests
         run: |
