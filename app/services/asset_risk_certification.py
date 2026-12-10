@@ -111,15 +111,15 @@ def hard_flag_categories() -> frozenset:
 # ---------------------------------------------------------------------------
 
 
-def latest_snapshot(connection, asset_id, *, lock: bool = False) -> dict | None:
-    row = connection.execute(text(f"""
+def latest_snapshot(connection, asset_id) -> dict | None:
+    row = connection.execute(text("""
         SELECT id, asset_registry_id, policy_version, source, producer,
                source_time, collected_at, expires_at, outcome, checks,
                raw_inputs, content_sha256
         FROM asset_risk_evidence_snapshots
         WHERE asset_registry_id = :asset
         ORDER BY collected_at DESC, id DESC
-        LIMIT 1 {"FOR SHARE" if lock else ""}
+        LIMIT 1
     """), {"asset": asset_id}).mappings().first()
     return dict(row) if row else None
 
@@ -342,13 +342,14 @@ def _apply(session, request: ReviewRequest, auth: dict) -> dict:
     from app.services.asset_risk_service import lock_asset_row
 
     policy = load_policy()  # server policy only, never from the request
+    # Lock order (same as revocation): reviewer key, then asset row.
+    reviewer = get_reviewer(session, request.reviewer_id, lock="share")
+    if reviewer is None or reviewer["status"] != "ACTIVE":
+        raise ReviewRejected("reviewer_revoked")
     asset = session.get(AssetRegistry, request.asset_id)
     if asset is None:
         raise ReviewRejected("unknown_asset", status=404)
     lock_asset_row(session, asset)
-    reviewer = get_reviewer(session, request.reviewer_id, lock="share")
-    if reviewer is None or reviewer["status"] != "ACTIVE":
-        raise ReviewRejected("reviewer_revoked")
     now = db_now(session)
     if request.policy_version != RISK_POLICY_VERSION:
         raise ReviewRejected("policy_version_mismatch",
@@ -357,7 +358,8 @@ def _apply(session, request: ReviewRequest, auth: dict) -> dict:
         raise ReviewRejected("policy_not_approved_for_scope",
                              f"{RISK_POLICY_VERSION} is not approved for "
                              f"{request.approval_scope}", status=409)
-    snapshot = latest_snapshot(session, asset.id, lock=True)
+    # Snapshots are immutable (append-only); no row lock needed or allowed.
+    snapshot = latest_snapshot(session, asset.id)
     if snapshot is None or snapshot["id"] != request.snapshot_id:
         raise ReviewRejected("snapshot_not_latest", status=409)
     if snapshot["content_sha256"] != request.snapshot_sha256:

@@ -139,12 +139,26 @@ def register_reviewer(session, *, reviewer_id: str, display_name: str,
             "permissions": permissions}
 
 
+def lock_reviewer(session, reviewer_id: str, *, exclusive: bool) -> None:
+    """Transaction-scoped advisory lock on one reviewer key.
+
+    Reviews take it shared, revocation takes it exclusive, so a revocation
+    waits for in-flight reviews and later reviews see REVOKED. An advisory
+    lock (not SELECT ... FOR SHARE) because the runtime role has SELECT only
+    on risk_reviewers, and row locks need UPDATE privilege.
+    """
+    function = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    session.execute(text(f"SELECT {function}(hashtextextended(:key, 0))"),
+                    {"key": f"fomocopy:risk_reviewer:{reviewer_id}"})
+
+
 def get_reviewer(session, reviewer_id: str, *, lock: str | None = None) -> dict | None:
-    clause = {"share": "FOR SHARE", "update": "FOR UPDATE"}.get(lock or "", "")
-    row = session.execute(text(f"""
+    if lock in ("share", "update"):
+        lock_reviewer(session, reviewer_id, exclusive=lock == "update")
+    row = session.execute(text("""
         SELECT reviewer_id, display_name, public_key, key_fingerprint,
                permissions, status, revoked_at
-        FROM risk_reviewers WHERE reviewer_id = :id {clause}
+        FROM risk_reviewers WHERE reviewer_id = :id
     """), {"id": reviewer_id}).mappings().first()
     return dict(row) if row else None
 
@@ -152,8 +166,8 @@ def get_reviewer(session, reviewer_id: str, *, lock: str | None = None) -> dict 
 def revoke_reviewer(session, *, reviewer_id: str, revoked_by: str, reason: str) -> dict:
     """Revoke a reviewer key and lapse every asset it currently certifies.
 
-    Takes the reviewer row lock (FOR UPDATE), which serializes with any
-    in-flight certification (FOR SHARE), so no certification by this key
+    Takes the reviewer lock exclusively, which serializes with any
+    in-flight certification (shared lock), so no certification by this key
     can commit after revocation. Idempotent. Caller controls the transaction.
     """
     from app.models.asset_registry import AssetRegistry

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- PostgreSQL role separation (no new migration):
+  - Alembic and the operator tools use `MIGRATION_DATABASE_URL`. It is required when `ENVIRONMENT=production` and must use a different database user from `DATABASE_URL`. Outside production it falls back to `DATABASE_URL`. `DATABASE_URL` is for the API and workers only.
+  - `DB_OWNER_ROLE`: the migration connection runs `SET ROLE <owner>`, so a NOLOGIN owner role owns every object. Migrations refuse to run if the role switch did not happen.
+  - `DB_RUNTIME_ROLE`: Alembic re-applies the least-privilege runtime grants (`app/db/privileges.py`) after every upgrade. The runtime role gets DML on operational tables; INSERT and SELECT only on `audit_events`, certifications, nonces and evidence snapshots; SELECT only on `risk_reviewers` and `alembic_version`; no TRUNCATE, TRIGGER, grant option or schema CREATE.
+  - `python -m app.db.privileges inspect | show-grants | show-ownership` provides a read-only privilege check and prints the operator SQL.
+  - Reviewer and snapshot row locks (`FOR SHARE`) are replaced by advisory locks, because the runtime role cannot take row locks on tables it may only read. The lock order is now reviewer, then asset, for both certification and revocation.
+  - The reviewer CLI uses the migration/owner connection.
+  - Production plan: `docs/operations/postgres-role-separation.md`.
+
 - Signed Asset Risk certification (migration `0023_asset_risk_signed_cert`); replaces the unsigned `certify_risk_normal` / `review_elevated_risk` calls described below:
   - Per-reviewer Ed25519 public-key allowlist (`risk_reviewers`, permissions CERTIFY / REVIEW). Keys are registered and revoked only with the operator CLI `python -m app.services.asset_risk_reviewer_cli` (no HTTP route), which refuses private key files. The server never generates, receives or stores a private key; reviewers sign locally with `tools/reviewer/asset_risk_review_sign.py`, which is outside the `app` package and not copied into any image.
   - `POST /service/assets/{id}/risk-reviews` needs the service token AND a reviewer signature over reviewer, asset, decision, evidence snapshot id + content hash, policy version, approval scope (SHADOW / MAINNET), review note hash, UUIDv4 nonce and issue time. Validity window is the database clock (120 s old, 30 s ahead at most). Nonces are single use and consumed before any risk precondition is checked. Unknown, revoked, unpermitted, expired, replayed or invalid requests are refused and audited. `GET /service/assets/{id}/risk-evidence/latest` returns what a reviewer signs.

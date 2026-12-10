@@ -1,7 +1,8 @@
 """
 FomoCopy V1 - Asset Risk reviewer key administration (operator CLI).
 
-Reviewer keys are managed ONLY here, by an operator with database access;
+Reviewer keys are managed ONLY here, by an operator using the migration /
+owner connection (MIGRATION_DATABASE_URL, DB_OWNER_ROLE);
 there is no HTTP route for it. This tool never generates, receives or stores
 a private key on the server side.
 
@@ -51,10 +52,12 @@ def public_key_b64_from_file(path: str) -> str:
 
 
 def _factory():
+    """Operator connection: MIGRATION_DATABASE_URL (as DB_OWNER_ROLE when
+    set). The runtime role can only read the reviewer allowlist."""
     from app.core.config import get_settings
-    from app.db.session import create_engine_from_settings, create_session_factory
+    from app.db.session import create_migration_engine, create_session_factory
 
-    return create_session_factory(create_engine_from_settings(get_settings()))
+    return create_session_factory(create_migration_engine(get_settings()))
 
 
 def main(argv=None) -> int:
