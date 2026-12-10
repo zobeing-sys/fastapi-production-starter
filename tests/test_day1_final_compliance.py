@@ -27,6 +27,8 @@ from app.services.asset_risk_coverage import (
     ensure_category_rows,
     record_category_coverage,
 )
+from app.services.asset_risk_market_evidence import persist_asset_evidence
+from app.services.asset_risk_policy import CRITICAL_CHECK_NAMES, AssetRiskPolicy
 from app.services.asset_risk_service import (
     CRITICAL_COVERAGE_CATEGORIES,
     certify_risk_normal,
@@ -380,16 +382,14 @@ def test_invalid_category_coverage_is_refused(session, kwargs):
 def test_warning_and_certification_are_audited_with_category_evidence(session):
     asset = new_asset(session)
     now = datetime.now(UTC)
-    coverage = {
-        category: {"status": "VERIFIED", "source": "integration_test",
-                   "verified_at": (now - timedelta(minutes=1)).isoformat(),
-                   "reference": f"ref-{category}"}
-        for category in CRITICAL_COVERAGE_CATEGORIES
-    }
+    policy = AssetRiskPolicy()
+    checks = {name: {"outcome": "PASS"} for name in CRITICAL_CHECK_NAMES}
+    persist_asset_evidence(session, asset, checks=checks,
+                           source_time=now - timedelta(seconds=30),
+                           collected_at=now - timedelta(seconds=30), policy=policy)
     certify_risk_normal(
-        session, asset=asset, coverage_inputs=coverage,
-        source="integration_test", evidence_summary="All categories verified",
-        certified_at=now, max_evidence_age=timedelta(hours=1))
+        session, asset=asset, reviewed_by="integration-reviewer",
+        review_note="All critical checks reviewed", now=now, policy=policy)
     session.flush()
     rows = coverage_rows(session, asset)
     assert {k for k, v in rows.items() if v == "VERIFIED"} == set(
@@ -452,4 +452,4 @@ def test_0018_downgrade_maps_high_to_critical_and_upgrade_restores(
     with engine.connect() as connection:
         version = connection.execute(text(
             "SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0021_day1_recovery_gap"
+    assert version == "0022_asset_risk_evidence"

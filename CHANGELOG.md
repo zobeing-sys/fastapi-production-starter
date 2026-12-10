@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Asset Risk final compliance (migration `0022_asset_risk_evidence`, policy `asset-risk-v1.0.0`):
+  - Asset Authorization, Asset Risk State and Risk Coverage stay separate. RISK_NORMAL now requires a reviewed certification (`certify_risk_normal(reviewed_by, review_note)`) that reads persisted evidence only and refuses unless the latest evidence snapshot is current, produced under the current policy version and every critical check passed, every critical coverage category is VERIFIED and unexpired, and no unresolved non-INFO risk event exists. The former caller-supplied `coverage_inputs` certification is removed. Certifications expire after `certification_ttl_seconds` (24 h default) and lapse to RISK_UNKNOWN (audited, `CERTIFICATION_EXPIRED`).
+  - Critical checks for a reviewed RISK_NORMAL: asset identity, market availability, market suspension, price integrity, liquidity, order-book depth, spread and execution feasibility (7 risk categories). The other 9 categories stay visible with their actual coverage; while any lacks evidence the asset carries RISK_COVERAGE_INCOMPLETE and coverage level PARTIALLY_SUPPORTED (Master §21 vocabulary). Nothing claims an asset is fully screened. Thresholds are env-overridable policy values (`FOMOCOPY_ASSET_RISK_*`).
+  - Read-only evidence producer from Hyperliquid `metaAndAssetCtxs` (weight 20, once per run) and `l2Book` (weight 2 per asset, at most 10 assets per run) through the shared weighted limiter under work class ASSET_RISK_REFRESH (P2). Evidence snapshots record policy version, source, source time, collection time, expiry and every check with its inputs. Failing checks escalate risk (deduplicated, escalate only); unavailable evidence records NOT_AVAILABLE and never changes risk state.
+  - `review_elevated_risk` (ACKNOWLEDGE / RESOLVE_TO_UNKNOWN) gives a controlled, audited way down from CAUTION/HIGH/BLOCKED, only to RISK_UNKNOWN and only while current evidence no longer fails.
+  - Per-asset Asset Risk gate (`asset_risk_gate`, `GET /service/assets/{id}/risk-gate`): NEW_OPEN_LIVE / INCREASE / AUTO_FALLBACK require LIVE_AUTHORIZED + certified RISK_NORMAL + fresh passing critical evidence + no hard blocker; REDUCE / FULL_CLOSE / RECOVERY_CLOSE / RECONCILIATION are never blocked by asset risk. Execution stays DISABLED.
+  - Global Health `asset_risk` now means the Asset Risk service is available and fresh (Master §56). Per-asset coverage and the gate summary are reported separately (`asset_risk_coverage`, `asset_risk_gate`) and never make an asset safe. RISK_NORMAL without a reviewed certification still forces REQUIRES_REVIEW.
+  - A credible manipulation warning is a hard flag (at least RISK_HIGH).
+
 ### Fixed
 
 - Day-1 recovery final safety (migration `0021_day1_recovery_gap`):

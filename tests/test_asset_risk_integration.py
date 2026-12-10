@@ -265,8 +265,14 @@ def test_registration_does_not_authorize_trading(
 import threading  # noqa: E402
 from datetime import timedelta  # noqa: E402
 
+from app.services import asset_risk_market_evidence as market  # noqa: E402
 from app.services.asset_registry_service import (  # noqa: E402
     get_mainnet_eligibility,
+)
+from app.services.asset_risk_policy import (  # noqa: E402
+    CRITICAL_CHECK_NAMES,
+    CRITICAL_COVERAGE_VERIFIED,
+    AssetRiskPolicy,
 )
 from app.services.asset_risk_service import (  # noqa: E402
     CERTIFICATION_CATEGORY,
@@ -275,31 +281,27 @@ from app.services.asset_risk_service import (  # noqa: E402
     certify_risk_normal,
 )
 
-
-def full_coverage(at):
-    return {
-        category: {
-            "status": "VERIFIED",
-            "source": "integration_test",
-            "verified_at": at.isoformat(),
-            "reference": f"ref-{category}",
-        }
-        for category in CRITICAL_COVERAGE_CATEGORIES
-    }
+POLICY = AssetRiskPolicy()
 
 
-def certify(session, asset, at, coverage=None):
+def seed_evidence(session, asset, at, overrides=None):
+    """Persist one evidence snapshot (all critical checks PASS unless
+    overridden) through the real producer persistence path."""
+    checks = {name: {"outcome": "PASS"} for name in CRITICAL_CHECK_NAMES}
+    checks.update(overrides or {})
+    market.persist_asset_evidence(session, asset, checks=checks, source_time=at,
+                                  collected_at=at, policy=POLICY)
+
+
+def certify(session, asset, at, overrides=None, evidence_at=None):
+    seed_evidence(session, asset, evidence_at or at, overrides)
     return certify_risk_normal(
         session,
         asset=asset,
-        coverage_inputs=(
-            full_coverage(at) if coverage is None else coverage
-        ),
-        source="integration_test",
-        evidence_summary="All critical categories verified",
-        certified_at=at,
-        max_evidence_age=timedelta(hours=1),
-        source_reference=f"cert-{uuid4().hex}",
+        reviewed_by="integration-reviewer",
+        review_note="All critical checks reviewed",
+        now=at,
+        policy=POLICY,
     )
 
 
@@ -352,25 +354,16 @@ def test_certification_requires_complete_coverage(
     asset = create_test_asset(session)
     now = datetime.now(UTC)
 
-    coverage = full_coverage(now)
-    coverage.pop("PRICE_INTEGRITY_RISK")
+    unavailable = {"outcome": "UNAVAILABLE", "reason": "test"}
 
-    with pytest.raises(RiskCertificationRefused):
-        certify(session, asset, now, coverage)
+    with pytest.raises(RiskCertificationRefused, match="expired"):
+        certify(session, asset, now, evidence_at=now - timedelta(hours=2))
 
-    coverage = full_coverage(now)
-    coverage["SECURITY_RISK"]["status"] = "UNVERIFIED"
+    with pytest.raises(RiskCertificationRefused, match="PRICE_INTEGRITY"):
+        certify(session, asset, now, {"PRICE_INTEGRITY": unavailable})
 
-    with pytest.raises(RiskCertificationRefused):
-        certify(session, asset, now, coverage)
-
-    with pytest.raises(RiskCertificationRefused):
-        certify(
-            session,
-            asset,
-            now,
-            full_coverage(now - timedelta(hours=2)),
-        )
+    with pytest.raises(RiskCertificationRefused, match="SPREAD"):
+        certify(session, asset, now, {"SPREAD": unavailable})
 
     session.refresh(asset)
     assert asset.risk_state == "RISK_UNKNOWN"
@@ -418,10 +411,11 @@ def test_verified_certification_reaches_normal_with_audit(
     session.refresh(asset)
 
     assert asset.risk_state == "RISK_NORMAL"
-    assert asset.risk_coverage["status"] == "RISK_COVERAGE_COMPLETE"
-    assert set(asset.risk_coverage["inputs"]) == set(
+    assert asset.risk_coverage["status"] == CRITICAL_COVERAGE_VERIFIED
+    assert set(asset.risk_coverage["critical_categories"]) == set(
         CRITICAL_COVERAGE_CATEGORIES
     )
+    assert asset.risk_coverage["coverage_level"] == "PARTIALLY_SUPPORTED"
     assert asset.risk_recheck_at is not None
 
     # Authorization is independent and untouched.

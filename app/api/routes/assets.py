@@ -235,3 +235,34 @@ def get_asset_risk_events(
         "count": len(data),
         "trading": "disabled",
     }
+
+
+@router.get(
+    "/{asset_id}/risk-gate",
+    summary="Per-asset Asset Risk gate decision (evidence only)",
+)
+def get_asset_risk_gate(
+    asset_id: str,
+    request: Request,
+    action: str = Query(default="NEW_OPEN_LIVE"),
+) -> dict[str, Any]:
+    """Read-only. Separate from Global Health: a healthy Asset Risk service
+    never implies that this asset is safe. Execution stays disabled."""
+    from uuid import UUID
+
+    from app.services.asset_risk_gate import ACTIONS, evaluate_asset_risk_gate
+
+    if action not in ACTIONS:
+        raise HTTPException(status_code=422, detail="Unknown action")
+    try:
+        key = UUID(asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Asset not found") from exc
+    with request.app.state.engine.connect() as connection:
+        decision = evaluate_asset_risk_gate(connection, asset_id=key, action=action)
+    if action not in ("REDUCE", "FULL_CLOSE", "RECOVERY_CLOSE", "RECONCILIATION") and (
+        "asset_not_registered" in decision.get("reasons", [])
+    ):
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return {"gate": serialize_value(decision), "trading": "disabled"}
+

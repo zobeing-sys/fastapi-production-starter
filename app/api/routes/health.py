@@ -170,6 +170,17 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         "reconciliation_status": critical.get("reconciliation", "UNVERIFIED"),
         "watchdog_status": watchdog_status,
         "asset_risk_service_status": critical.get("asset_risk", "NOT_AVAILABLE"),
+        # Per-asset coverage and gate, reported separately from service
+        # availability: a healthy service never implies a safe asset.
+        "asset_risk_coverage": {
+            key: (detail.get("asset_risk") or {}).get(key)
+            for key in ("observed_assets", "registered_assets", "risk_states",
+                        "critical_coverage_verified_assets", "critical_categories",
+                        "per_category", "risk_approval", "asset_safety_implied",
+                        "policy_version")
+        } if isinstance(detail.get("asset_risk"), dict) else {},
+        "asset_risk_gate": global_evidence.get(
+            "asset_risk_gate", {"status": "UNAVAILABLE", "execution": "DISABLED"}),
         "clock_health": critical.get("clock", "UNVERIFIED"),
         "execution_readiness": "DISABLED",
         # Informational Day-1 foundation readiness; never enables trading.

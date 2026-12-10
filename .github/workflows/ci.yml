@@ -80,6 +80,7 @@ jobs:
           python -m py_compile alembic/versions/0019_day1_discovery_lifecycle_audit.py
           python -m py_compile alembic/versions/0020_day1_reliability_compliance.py
           python -m py_compile alembic/versions/0021_day1_recovery_gap.py
+          python -m py_compile alembic/versions/0022_asset_risk_evidence.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -106,6 +107,10 @@ jobs:
           python -c "import app.services.rate_limit_priority"
           python -c "import app.services.day1_readiness"
           python -c "import app.services.backfill_retry"
+          python -c "import app.services.asset_risk_policy"
+          python -c "import app.services.asset_risk_market_evidence"
+          python -c "import app.services.asset_risk_certification"
+          python -c "import app.services.asset_risk_gate"
 
       - name: Run Ruff
         run: |
@@ -145,6 +150,12 @@ jobs:
           python -m ruff check app/services/backfill_retry.py
           python -m ruff check tests/test_day1_rate_limit_backfill.py
           python -m ruff check tests/test_day1_recovery_final_safety.py
+          python -m ruff check alembic/versions/0022_asset_risk_evidence.py
+          python -m ruff check app/services/asset_risk_policy.py
+          python -m ruff check app/services/asset_risk_market_evidence.py
+          python -m ruff check app/services/asset_risk_certification.py
+          python -m ruff check app/services/asset_risk_gate.py
+          python -m ruff check tests/test_day1_asset_risk_final_compliance.py
 
       - name: Apply migrations
         run: |
@@ -223,6 +234,10 @@ jobs:
           python -m pytest -v tests/test_day1_reliability_compliance.py
           python -m pytest -v tests/test_day1_rate_limit_backfill.py
           python -m pytest -v tests/test_day1_recovery_final_safety.py
+
+      - name: Run Asset Risk final compliance PostgreSQL tests
+        run: |
+          python -m pytest -v tests/test_day1_asset_risk_final_compliance.py
 
       - name: Run legacy migration, user, task and root/docs tests
         run: |

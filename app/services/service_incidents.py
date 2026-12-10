@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -21,6 +22,8 @@ from app.services.feed_freshness import collect_feed_freshness, feed_class_summa
 from app.services.rate_limit_priority import rate_limit_evidence
 from app.services.signal_state import read_signal_states
 from app.services.trader_watchlist_service import capacity_evidence
+
+LOG = logging.getLogger("fomocopy.service_incidents")
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
 # Incident severities, least severe first. HIGH blocks HEALTHY but does not
@@ -342,6 +345,18 @@ def record_global_health_change(connection, state: str, evidence: dict) -> None:
     )
 
 
+def _asset_risk_gate_summary(connection, now) -> dict:
+    from app.services.asset_risk_gate import gate_summary
+
+    try:
+        with connection.begin_nested():
+            return {**gate_summary(connection, now=now),
+                    "basis": "PER_ASSET_SEPARATE_FROM_GLOBAL_HEALTH"}
+    except Exception as exc:
+        LOG.warning("Asset risk gate summary unavailable: %s", type(exc).__name__)
+        return {"status": "UNAVAILABLE", "execution": "DISABLED"}
+
+
 def global_health_evidence(
     connection,
     *,
@@ -457,14 +472,15 @@ def global_health_evidence(
         """)
     ).scalar_one()
 
-    # Assets marked RISK_NORMAL without certified complete coverage (for
-    # example rows promoted by the former INFO -> RISK_NORMAL defect).
+    # Assets marked RISK_NORMAL without a reviewed critical-coverage
+    # certification (for example rows promoted by the former INFO ->
+    # RISK_NORMAL defect). A critical integrity incident, not asset coverage.
     unverified_normal_assets = connection.execute(
         text("""
             SELECT count(*) FROM asset_registry
             WHERE risk_state = 'RISK_NORMAL'
               AND COALESCE(risk_coverage ->> 'status', '')
-                  <> 'RISK_COVERAGE_COMPLETE'
+                  NOT IN ('CRITICAL_COVERAGE_VERIFIED', 'RISK_COVERAGE_COMPLETE')
         """)
     ).scalar_one()
 
@@ -477,12 +493,13 @@ def global_health_evidence(
               AND NOT (
                   risk_state = 'RISK_NORMAL'
                   AND COALESCE(risk_coverage ->> 'status', '')
-                      = 'RISK_COVERAGE_COMPLETE'
+                      IN ('CRITICAL_COVERAGE_VERIFIED', 'RISK_COVERAGE_COMPLETE')
               )
         """)
     ).scalar_one()
 
     capacity = capacity_evidence(connection)
+    asset_gate = _asset_risk_gate_summary(connection, now)
     produced = collect_critical_evidence(
         connection, now=now, thresholds=thresholds
     )
@@ -589,6 +606,9 @@ def global_health_evidence(
         "watchlist_capacity": capacity,
         "assets_normal_without_coverage": unverified_normal_assets,
         "assets_live_authorized_without_verified_risk": live_without_verified_risk,
+        # Per-asset gate, reported separately: never part of the HEALTHY
+        # decision and never implied by it.
+        "asset_risk_gate": asset_gate,
         "reasons": reasons,
         "feed_freshness": day1["feed_freshness"],
         "feed_class_status": day1["feed_class_status"],
