@@ -813,13 +813,13 @@ def test_observed_assets_register_as_risk_unknown_and_stay_unknown(
         assert produced["asset_risk"]["risk_approval"] == "NOT_GRANTED_BY_HEALTH"
         assert produced["asset_risk"]["asset_safety_implied"] is False
     finally:
-        with factory.begin() as session:
-            session.execute(text(
-                "DELETE FROM asset_risk_events WHERE asset_registry_id IN "
-                "(SELECT id FROM asset_registry WHERE market_identifier = :m)"
-            ), {"m": f"hyperliquid-perp:{asset}"})
-            session.execute(delete(AssetRegistry).where(
-                AssetRegistry.market_identifier == f"hyperliquid-perp:{asset}"))
+        from tests.asset_risk_review_helpers import purge_asset_risk_rows
+
+        with factory() as session:
+            ids = session.execute(select(AssetRegistry.id).where(
+                AssetRegistry.market_identifier == f"hyperliquid-perp:{asset}"
+            )).scalars().all()
+        purge_asset_risk_rows(engine, asset_ids=ids)
 
 
 @pytest.mark.integration

@@ -56,6 +56,10 @@ from app.services.rate_limit_priority import ASSET_RISK_REFRESH, request_priorit
 
 LOG = logging.getLogger("fomocopy.asset_risk_market_evidence")
 ACTOR = "asset-risk-market-evidence"
+# Producer identity recorded on every snapshot. Certification only accepts
+# snapshots carrying this producer and source, a content hash that matches,
+# and raw provider inputs from which every check is recomputed.
+COLLECTOR_ID = "asset-risk-market-evidence/v1"
 CERTIFICATION_EXPIRED = "CERTIFICATION_EXPIRED"
 SEVERITY_RANK = {"INFO": 0, "WARNING": 1, "HIGH": 2, "CRITICAL": 3}
 BPS = Decimal(10000)
@@ -314,6 +318,85 @@ def evaluate_market_checks(
     return checks
 
 
+def evaluate_from_raw(
+    market_name: str,
+    meta_index: dict[str, list[dict]] | None,
+    raw_book: Any,
+    collected_at: datetime,
+    policy: AssetRiskPolicy,
+    *,
+    meta_error: str | None = None,
+    book_error: str | None = None,
+) -> dict:
+    """Parse, validate and evaluate one asset from raw provider data.
+
+    The single evaluation path used by the collector AND by certification
+    (which recomputes every check from the stored raw inputs with the
+    server's own policy). Returns checks, parsed book, source time and the
+    raw inputs to persist.
+    """
+    book = None
+    if raw_book is not None:
+        try:
+            book = parse_l2_book(raw_book, market_name)
+        except ValueError as exc:
+            book_error = f"invalid_book:{exc}"[:120]
+    if book is not None and abs(
+        (collected_at - book["time"]).total_seconds()
+    ) > policy.source_time_max_skew_seconds:
+        book, book_error = None, "book_time_outside_skew"
+    checks = evaluate_market_checks(market_name, meta_index, book, policy,
+                                    meta_error=meta_error, book_error=book_error)
+    raw_inputs = {
+        "market": market_name,
+        "meta_available": meta_index is not None,
+        "universe_matches": (meta_index or {}).get(market_name, []),
+        "case_insensitive_matches": sorted(
+            n for n in (meta_index or {}) if n.lower() == market_name.lower()
+        )[:5],
+        "book": raw_book if isinstance(raw_book, dict) else None,
+        "meta_error": meta_error,
+        "book_error": book_error,
+    }
+    return {"checks": checks, "book": book,
+            "source_time": book["time"] if book is not None else None,
+            "raw_inputs": raw_inputs}
+
+
+def recompute_checks_from_raw(raw_inputs: Any, collected_at: datetime,
+                              policy: AssetRiskPolicy) -> dict[str, dict] | None:
+    """Re-evaluate stored raw provider inputs; None if they are unusable."""
+    if not isinstance(raw_inputs, dict) or not raw_inputs.get("meta_available"):
+        return None
+    market_name = raw_inputs.get("market")
+    matches = raw_inputs.get("universe_matches")
+    if not isinstance(market_name, str) or not isinstance(matches, list):
+        return None
+    try:
+        index = parse_meta_and_asset_ctxs([
+            {"universe": [m.get("meta") for m in matches]},
+            [m.get("ctx") for m in matches],
+        ]) if matches else {}
+    except (ValueError, AttributeError):
+        return None
+    return evaluate_from_raw(market_name, index, raw_inputs.get("book"),
+                             collected_at, policy)["checks"]
+
+
+def evaluate_and_persist(session, asset: AssetRegistry, *, meta_payload: Any,
+                         book_payload: Any, collected_at: datetime,
+                         policy: AssetRiskPolicy) -> dict:
+    """Collector path for already fetched provider payloads (one asset)."""
+    market_name = asset.market_identifier[len(MARKET_IDENTIFIER_PREFIX):]
+    meta_index = parse_meta_and_asset_ctxs(meta_payload)
+    evaluation = evaluate_from_raw(market_name, meta_index, book_payload,
+                                   collected_at, policy)
+    return persist_asset_evidence(
+        session, asset, checks=evaluation["checks"],
+        source_time=evaluation["source_time"], collected_at=collected_at,
+        policy=policy, raw_inputs=evaluation["raw_inputs"])
+
+
 def aggregate_outcome(checks: dict[str, dict]) -> str:
     outcomes = {item["outcome"] for item in checks.values()}
     for outcome in (FAIL_HARD, FAIL_SOFT, UNAVAILABLE):
@@ -356,21 +439,69 @@ def _has_unresolved_at_least(session, asset_id, category: str, severity: str) ->
     return any(SEVERITY_RANK.get(s, 0) >= SEVERITY_RANK[severity] for s in rows)
 
 
+def _ts(value) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def snapshot_content_sha256(row: dict) -> str:
+    """Deterministic SHA-256 of a snapshot's evidence content.
+
+    Covers asset, policy version, source, producer, source/collection/expiry
+    times, outcome, every check and the raw provider inputs. Recomputed from
+    the stored row before any certification.
+    """
+    from hashlib import sha256
+
+    content = {
+        "asset_registry_id": str(row["asset_registry_id"]),
+        "policy_version": row["policy_version"],
+        "source": row["source"],
+        "producer": row["producer"],
+        "source_time": _ts(row["source_time"]),
+        "collected_at": _ts(row["collected_at"]),
+        "expires_at": _ts(row["expires_at"]),
+        "outcome": row["outcome"],
+        "checks": row["checks"],
+        "raw_inputs": row["raw_inputs"],
+    }
+    encoded = json.dumps(content, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True)
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _insert_snapshot(session, asset, *, policy, source_time, collected_at,
-                     checks, outcome) -> int:
+                     checks, outcome, raw_inputs=None) -> int:
+    expires = collected_at + timedelta(seconds=policy.evidence_ttl_seconds)
+    # Round-trip through JSON so the hash covers exactly what jsonb stores.
+    checks = json.loads(json.dumps(checks))
+    raw_inputs = json.loads(json.dumps(raw_inputs)) if raw_inputs is not None else None
+    content_hash = snapshot_content_sha256({
+        "asset_registry_id": asset.id, "policy_version": RISK_POLICY_VERSION,
+        "source": EVIDENCE_SOURCE, "producer": COLLECTOR_ID,
+        "source_time": source_time, "collected_at": collected_at,
+        "expires_at": expires, "outcome": outcome, "checks": checks,
+        "raw_inputs": raw_inputs,
+    })
     return session.execute(text("""
         INSERT INTO asset_risk_evidence_snapshots
-            (asset_registry_id, policy_version, source, source_time,
-             collected_at, expires_at, outcome, checks)
-        VALUES (:asset, :version, :source, :source_time, :collected,
-                :expires, :outcome, CAST(:checks AS jsonb))
+            (asset_registry_id, policy_version, source, producer, source_time,
+             collected_at, expires_at, outcome, checks, raw_inputs,
+             content_sha256)
+        VALUES (:asset, :version, :source, :producer, :source_time, :collected,
+                :expires, :outcome, CAST(:checks AS jsonb),
+                CAST(:raw AS jsonb), :hash)
         RETURNING id
     """), {
         "asset": asset.id, "version": RISK_POLICY_VERSION,
-        "source": EVIDENCE_SOURCE, "source_time": source_time,
-        "collected": collected_at,
-        "expires": collected_at + timedelta(seconds=policy.evidence_ttl_seconds),
-        "outcome": outcome, "checks": json.dumps(checks),
+        "source": EVIDENCE_SOURCE, "producer": COLLECTOR_ID,
+        "source_time": source_time, "collected": collected_at,
+        "expires": expires, "outcome": outcome, "checks": json.dumps(checks),
+        "raw": json.dumps(raw_inputs) if raw_inputs is not None else None,
+        "hash": content_hash,
     }).scalar_one()
 
 
@@ -422,8 +553,13 @@ def persist_asset_evidence(
     source_time: datetime | None,
     collected_at: datetime,
     policy: AssetRiskPolicy,
+    raw_inputs: dict | None = None,
 ) -> dict:
-    """Write one asset's evidence, coverage and escalations (caller's txn)."""
+    """Write one asset's evidence, coverage and escalations (caller's txn).
+
+    Without raw_inputs the snapshot is recorded but can never support a
+    certification (provenance cannot be recomputed).
+    """
     from app.services.asset_risk_service import record_risk_warning
 
     _lock(session, asset)
@@ -432,7 +568,7 @@ def persist_asset_evidence(
     snapshot_id = _insert_snapshot(session, asset, policy=policy,
                                    source_time=source_time,
                                    collected_at=collected_at, checks=checks,
-                                   outcome=outcome)
+                                   outcome=outcome, raw_inputs=raw_inputs)
     reference = f"asset_risk_evidence_snapshots:{snapshot_id}"
     coverage = category_coverage(checks)
     for category, status in coverage.items():
@@ -551,31 +687,29 @@ def run_asset_market_evidence(
     results, book_failures = [], 0
     for asset_id, identifier in targets:
         market_name = identifier[len(MARKET_IDENTIFIER_PREFIX):]
-        book, book_error = None, None
+        raw_book, book_error = None, None
         if meta_index is not None and len(meta_index.get(market_name, [])) == 1:
             with request_priority(ASSET_RISK_REFRESH):
                 try:
-                    book = parse_l2_book(
-                        fetch({"type": "l2Book", "coin": market_name}), market_name)
+                    raw_book = fetch({"type": "l2Book", "coin": market_name})
                 except Exception as exc:
                     book_error = _error_name(exc)
-                    book_failures += 1
         collected_at = now().astimezone(UTC)
-        if book is not None and abs(
-            (collected_at - book["time"]).total_seconds()
-        ) > policy.source_time_max_skew_seconds:
-            book, book_error = None, "book_time_outside_skew"
+        evaluation = evaluate_from_raw(
+            market_name, meta_index, raw_book, collected_at, policy,
+            meta_error=meta_error, book_error=book_error)
+        if evaluation["book"] is None and meta_index is not None and (
+            len(meta_index.get(market_name, [])) == 1
+        ):
             book_failures += 1
-        checks = evaluate_market_checks(market_name, meta_index, book, policy,
-                                        meta_error=meta_error,
-                                        book_error=book_error)
-        source_time = book["time"] if book is not None else None
         try:
             with factory.begin() as session:
                 asset = session.get(AssetRegistry, asset_id)
                 results.append(persist_asset_evidence(
-                    session, asset, checks=checks, source_time=source_time,
-                    collected_at=collected_at, policy=policy))
+                    session, asset, checks=evaluation["checks"],
+                    source_time=evaluation["source_time"],
+                    collected_at=collected_at, policy=policy,
+                    raw_inputs=evaluation["raw_inputs"]))
         except Exception as exc:
             LOG.exception("Asset risk evidence could not be persisted")
             results.append({"asset": identifier, "outcome": "PERSIST_FAILED",

@@ -357,6 +357,19 @@ def _asset_risk_gate_summary(connection, now) -> dict:
         return {"status": "UNAVAILABLE", "execution": "DISABLED"}
 
 
+def _certification_integrity(connection) -> dict:
+    """Re-verify the signed certification hash chain (fail closed)."""
+    from app.services.asset_risk_reviewers import verify_certification_chain
+
+    try:
+        with connection.begin_nested():
+            return verify_certification_chain(connection)
+    except Exception as exc:
+        LOG.warning("Certification integrity check unavailable: %s",
+                    type(exc).__name__)
+        return {"status": "UNVERIFIED", "error": type(exc).__name__}
+
+
 def global_health_evidence(
     connection,
     *,
@@ -477,10 +490,17 @@ def global_health_evidence(
     # RISK_NORMAL defect). A critical integrity incident, not asset coverage.
     unverified_normal_assets = connection.execute(
         text("""
-            SELECT count(*) FROM asset_registry
-            WHERE risk_state = 'RISK_NORMAL'
-              AND COALESCE(risk_coverage ->> 'status', '')
-                  NOT IN ('CRITICAL_COVERAGE_VERIFIED', 'RISK_COVERAGE_COMPLETE')
+            SELECT count(*) FROM asset_registry a
+            WHERE a.risk_state = 'RISK_NORMAL'
+              AND NOT EXISTS (
+                  SELECT 1 FROM asset_risk_certifications c
+                  WHERE c.asset_registry_id = a.id
+                    AND c.decision = 'CERTIFY_RISK_NORMAL'
+                    AND COALESCE(a.risk_coverage ->> 'status', '')
+                        = 'CRITICAL_COVERAGE_VERIFIED'
+                    AND c.id = CAST(NULLIF(
+                        a.risk_coverage ->> 'certification_record_id', '')
+                        AS bigint))
         """)
     ).scalar_one()
 
@@ -488,18 +508,27 @@ def global_health_evidence(
     # certified RISK_NORMAL complete coverage needs a human.
     live_without_verified_risk = connection.execute(
         text("""
-            SELECT count(*) FROM asset_registry
-            WHERE authorization_state = 'LIVE_AUTHORIZED'
+            SELECT count(*) FROM asset_registry a
+            WHERE a.authorization_state = 'LIVE_AUTHORIZED'
               AND NOT (
-                  risk_state = 'RISK_NORMAL'
-                  AND COALESCE(risk_coverage ->> 'status', '')
-                      IN ('CRITICAL_COVERAGE_VERIFIED', 'RISK_COVERAGE_COMPLETE')
+                  a.risk_state = 'RISK_NORMAL'
+                  AND COALESCE(a.risk_coverage ->> 'status', '')
+                      = 'CRITICAL_COVERAGE_VERIFIED'
+                  AND EXISTS (
+                      SELECT 1 FROM asset_risk_certifications c
+                      WHERE c.asset_registry_id = a.id
+                        AND c.decision = 'CERTIFY_RISK_NORMAL'
+                        AND c.id = CAST(NULLIF(
+                            a.risk_coverage ->> 'certification_record_id', '')
+                            AS bigint))
               )
         """)
     ).scalar_one()
 
     capacity = capacity_evidence(connection)
     asset_gate = _asset_risk_gate_summary(connection, now)
+    certification_integrity = _certification_integrity(connection)
+    integrity_failed = certification_integrity.get("status") != "VERIFIED"
     produced = collect_critical_evidence(
         connection, now=now, thresholds=thresholds
     )
@@ -553,6 +582,8 @@ def global_health_evidence(
         reasons.append("asset_risk_normal_without_coverage")
     if live_without_verified_risk:
         reasons.append("asset_live_authorized_without_verified_risk")
+    if integrity_failed:
+        reasons.append("asset_risk_certification_integrity")
     if reconciliation_mismatch:
         reasons.append("reconciliation_mismatch")
     if clock_critical:
@@ -573,6 +604,7 @@ def global_health_evidence(
         or capacity["integrity"] != "CONSISTENT"
         or unverified_normal_assets
         or live_without_verified_risk
+        or integrity_failed
         or reconciliation_mismatch
     ):
         state = "REQUIRES_REVIEW"
@@ -609,6 +641,7 @@ def global_health_evidence(
         # Per-asset gate, reported separately: never part of the HEALTHY
         # decision and never implied by it.
         "asset_risk_gate": asset_gate,
+        "asset_risk_certification_integrity": certification_integrity,
         "reasons": reasons,
         "feed_freshness": day1["feed_freshness"],
         "feed_class_status": day1["feed_class_status"],

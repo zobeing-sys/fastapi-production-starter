@@ -118,12 +118,31 @@ EXTERNAL_ONLY_HARD_FLAG_CATEGORIES = (
     "EXTERNAL_SCAM_WARNING",
 )
 
-# risk_coverage.status values written by a reviewed certification. The
-# legacy value came from the former all-16-categories certification, which
-# was strictly stronger, so it stays accepted.
+# risk_coverage.status written by a signed, reviewed certification. The
+# former caller-supplied value RISK_COVERAGE_COMPLETE is NOT accepted: it did
+# not come from verified collector evidence or an authenticated reviewer.
 CRITICAL_COVERAGE_VERIFIED = "CRITICAL_COVERAGE_VERIFIED"
 LEGACY_COVERAGE_COMPLETE = "RISK_COVERAGE_COMPLETE"
-CERTIFIED_COVERAGE_STATUSES = (CRITICAL_COVERAGE_VERIFIED, LEGACY_COVERAGE_COMPLETE)
+CERTIFIED_COVERAGE_STATUSES = (CRITICAL_COVERAGE_VERIFIED,)
+
+# Policy approval. A policy version is approved for Mainnet only by a
+# reviewed code change adding it here; there is deliberately no environment
+# switch. asset-risk-v1.0.0 is provisionally accepted for SHADOW testing only
+# (product owner, 2026-12-10).
+SHADOW = "SHADOW"
+MAINNET = "MAINNET"
+APPROVAL_SCOPES = (SHADOW, MAINNET)
+SHADOW_APPROVED_POLICY_VERSIONS: frozenset[str] = frozenset({"asset-risk-v1.0.0"})
+MAINNET_APPROVED_POLICY_VERSIONS: frozenset[str] = frozenset()
+
+
+def policy_approved_for(scope: str, version: str = None) -> bool:
+    version = version or RISK_POLICY_VERSION
+    if scope == MAINNET:
+        return version in MAINNET_APPROVED_POLICY_VERSIONS
+    if scope == SHADOW:
+        return version in SHADOW_APPROVED_POLICY_VERSIONS
+    return False
 RISK_COVERAGE_INCOMPLETE = "RISK_COVERAGE_INCOMPLETE"
 
 # Internal per-category status -> Master §21 coverage vocabulary.

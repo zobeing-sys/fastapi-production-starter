@@ -141,10 +141,7 @@ def candidates(factory):
                     TraderCandidate.wallet_address.in_(created)
                 )
             )
-            session.execute(
-                text("DELETE FROM audit_events WHERE target = ANY(:t)"),
-                {"t": created},
-            )
+            # audit_events is append-only (migration 0023): rows stay.
 
 
 def add_watch(
@@ -682,11 +679,7 @@ def test_backfill_event_versioning_duplicate_audit_and_run_evidence(
     assert duplicate["after_state"]["channel"] == "BACKFILL"
     assert duplicate["after_state"]["source_fill_id"] == "777"
     assert duplicate["after_state"]["original_event_id"] == str(event.id)
-    with factory.begin() as session:
-        session.execute(
-            text("DELETE FROM audit_events WHERE target = :t"),
-            {"t": str(event.id)},
-        )
+    # audit_events is append-only (migration 0023): the row stays.
 
 
 @pytest.mark.integration
@@ -730,11 +723,7 @@ def test_live_duplicate_records_duplicate_ignored_without_second_effect(
     assert len(_events(factory, wallet)) == 1
     (duplicate,) = audits(factory, str(event.id), "DUPLICATE_IGNORED")
     assert duplicate["after_state"]["channel"] == "LIVE_SNAPSHOT"
-    with factory.begin() as session:
-        session.execute(
-            text("DELETE FROM audit_events WHERE target = :t"),
-            {"t": str(event.id)},
-        )
+    # audit_events is append-only (migration 0023): the row stays.
 
 
 # ---------------------------------------------------------------------------

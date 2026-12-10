@@ -26,9 +26,7 @@ from app.services.asset_registry_service import register_asset
 from app.services.asset_risk_certification import (
     RiskCertificationRefused,
     RiskReviewRefused,
-    certify_risk_normal,
     critical_evidence_status,
-    review_elevated_risk,
 )
 from app.services.asset_risk_coverage import ensure_category_rows
 from app.services.asset_risk_gate import evaluate_asset_risk_gate
@@ -44,6 +42,7 @@ from app.services.asset_risk_policy import (
     UNAVAILABLE,
     AssetRiskPolicy,
 )
+from app.services.asset_risk_reviewers import ReviewRejected
 from app.services.asset_risk_service import record_risk_warning
 from app.services.critical_evidence import (
     MARKET_IDENTIFIER_PREFIX,
@@ -54,9 +53,16 @@ from app.services.rate_limit_priority import (
     HYPERLIQUID_INFO,
     configure_rate_limit_store,
 )
+from tests.asset_risk_review_helpers import (
+    make_reviewer,
+    purge_asset_risk_rows,
+    submit,
+)
 
 POLICY = AssetRiskPolicy()
-REVIEWER = "risk-reviewer@test"
+REVIEWER = "risk-reviewer-final"
+SHADOW_ONLY_REASONS = {"policy_not_approved_for_mainnet", "certification_scope:SHADOW"}
+_REVIEWERS: dict = {}
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +144,21 @@ def factory(engine):
     return create_session_factory(engine)
 
 
+@pytest.fixture(autouse=True)
+def reviewer(request):
+    """One allowlisted test reviewer (in-memory Ed25519 key) per test."""
+    if "integration" not in request.keywords:
+        yield None
+        return
+    engine = request.getfixturevalue("engine")
+    factory = request.getfixturevalue("factory")
+    purge_asset_risk_rows(engine, reviewer_ids=[REVIEWER])
+    _REVIEWERS["default"] = make_reviewer(factory, reviewer_id=REVIEWER)
+    yield _REVIEWERS["default"]
+    _REVIEWERS.clear()
+    purge_asset_risk_rows(engine, reviewer_ids=[REVIEWER])
+
+
 @pytest.fixture
 def assets(factory, engine):
     """Create committed, uniquely named Hyperliquid perp assets."""
@@ -154,14 +175,7 @@ def assets(factory, engine):
             return asset.id, coin
 
     yield add
-    if created:
-        with engine.begin() as connection:
-            connection.execute(text(
-                "DELETE FROM asset_risk_events WHERE asset_registry_id = ANY(:ids)"
-            ), {"ids": created})
-            connection.execute(text(
-                "DELETE FROM asset_registry WHERE id = ANY(:ids)"
-            ), {"ids": created})
+    purge_asset_risk_rows(engine, asset_ids=created)
 
 
 def produce(factory, asset_id, fetch, *, now=None, policy=POLICY):
@@ -181,12 +195,14 @@ def state(factory, asset_id):
         return asset.risk_state, asset.authorization_state, asset.risk_coverage
 
 
-def certify(factory, asset_id, *, now=None, reviewer=REVIEWER):
-    with factory.begin() as session:
-        asset = session.get(AssetRegistry, asset_id)
-        return certify_risk_normal(session, asset=asset, reviewed_by=reviewer,
-                                   review_note="Reviewed fixture evidence",
-                                   now=now, policy=POLICY).id
+def certify(factory, asset_id, **kwargs):
+    """Signed CERTIFY_RISK_NORMAL by the test reviewer; returns the event id."""
+    return submit(factory, _REVIEWERS["default"], asset_id, **kwargs)["event_id"]
+
+
+def review(factory, asset_id, decision, note="reviewed"):
+    return submit(factory, _REVIEWERS["default"], asset_id, decision=decision,
+                  note=note)
 
 
 def gate(engine, asset_id, action="NEW_OPEN_LIVE", now=None):
@@ -314,7 +330,8 @@ def test_unknown_asset_is_blocked_and_never_normal(engine, factory, assets):
 @pytest.mark.integration
 def test_missing_evidence_refuses_certification(engine, factory, assets):
     asset_id, _ = assets()
-    with pytest.raises(RiskCertificationRefused, match="evidence_snapshot:none"):
+    # No collector snapshot exists, so nothing can be signed against.
+    with pytest.raises(ReviewRejected, match="snapshot_not_latest"):
         certify(factory, asset_id)
     assert state(factory, asset_id)[0] == "RISK_UNKNOWN"
 
@@ -369,7 +386,8 @@ def test_expired_evidence_refuses_certification_and_blocks_gate(
     produce(factory, asset_id, FixtureHyperliquid(coin))
     certify(factory, asset_id)
     set_authorization(engine, asset_id, "LIVE_AUTHORIZED")
-    assert gate(engine, asset_id)["decision"] == "ALLOWED_EVIDENCE_ONLY"
+    # Shadow-only certification and a policy not approved for Mainnet.
+    assert set(gate(engine, asset_id)["reasons"]) == SHADOW_ONLY_REASONS
     later = datetime.now(UTC) + timedelta(seconds=POLICY.evidence_ttl_seconds + 1)
     decision = gate(engine, asset_id, now=later)
     assert decision["decision"] == "BLOCKED"
@@ -487,11 +505,6 @@ def test_hard_blocker_overrides_passing_scores(engine, factory, assets):
 def test_reviewed_certification_is_explicit_and_audited(engine, factory, assets):
     asset_id, coin = assets()
     produce(factory, asset_id, FixtureHyperliquid(coin))
-    with factory.begin() as session:
-        asset = session.get(AssetRegistry, asset_id)
-        with pytest.raises(ValueError, match="reviewer"):
-            certify_risk_normal(session, asset=asset, reviewed_by=" ",
-                                review_note="x", policy=POLICY)
     event_id = certify(factory, asset_id)
     risk, authorization, coverage = state(factory, asset_id)
     assert risk == "RISK_NORMAL"
@@ -509,17 +522,20 @@ def test_reviewed_certification_is_explicit_and_audited(engine, factory, assets)
     assert event["previous_risk_state"] == "RISK_UNKNOWN"
     assert event["new_risk_state"] == "RISK_NORMAL"
     assert event["source"] == f"review:{REVIEWER}"
-    assert event["source_reference"].startswith("asset_risk_evidence_snapshots:")
-    assert audit["actor_id"] == REVIEWER
+    assert event["source_reference"].startswith("asset_risk_certifications:")
+    assert audit["actor_id"] == f"reviewer:{REVIEWER}"
     assert audit["after_state"]["authorization_unchanged"] is True
 
     # Certified but not LIVE_AUTHORIZED: the gate still blocks a live open.
     decision = gate(engine, asset_id)
     assert decision["decision"] == "BLOCKED"
-    assert decision["reasons"] == ["authorization:SHADOW_ONLY"]
+    assert set(decision["reasons"]) == (
+        {"authorization:SHADOW_ONLY"} | SHADOW_ONLY_REASONS)
     set_authorization(engine, asset_id, "LIVE_AUTHORIZED")
     decision = gate(engine, asset_id)
-    assert decision["decision"] == "ALLOWED_EVIDENCE_ONLY"
+    # Mainnet policy approval defaults to FALSE: still blocked.
+    assert decision["decision"] == "BLOCKED"
+    assert set(decision["reasons"]) == SHADOW_ONLY_REASONS
     assert decision["execution"] == "DISABLED"
 
 
@@ -533,10 +549,7 @@ def test_no_automatic_asset_authorization(engine, factory, assets):
     certify(factory, btc_like_id)
     produce(factory, btc_like_id, FixtureHyperliquid(
         coin, book_payload=book(coin, bid="98000", ask="102000")))
-    with factory.begin() as session:
-        review_elevated_risk(session, asset=session.get(AssetRegistry, btc_like_id),
-                             reviewed_by=REVIEWER, decision="ACKNOWLEDGE",
-                             note="seen", policy=POLICY)
+    review(factory, btc_like_id, "ACKNOWLEDGE_ELEVATED_RISK", "seen")
     assert state(factory, btc_like_id)[1] == before
     with engine.connect() as connection:
         assert connection.execute(text(
@@ -591,22 +604,15 @@ def test_risk_recovery_requires_review_then_recertification(engine, factory, ass
     assert state(factory, asset_id)[0] == "RISK_CAUTION"
 
     # Evidence still failing: the review cannot resolve it.
-    with factory.begin() as session, pytest.raises(RiskReviewRefused,
-                                                    match="LIQUIDITY_RISK"):
-        review_elevated_risk(session, asset=session.get(AssetRegistry, asset_id),
-                             reviewed_by=REVIEWER, decision="RESOLVE_TO_UNKNOWN",
-                             note="looks fine", policy=POLICY)
+    with pytest.raises(RiskReviewRefused, match="LIQUIDITY_RISK"):
+        review(factory, asset_id, "RESOLVE_TO_UNKNOWN", "looks fine")
     # Healthy evidence alone never lowers risk.
     produce(factory, asset_id, FixtureHyperliquid(coin))
     assert state(factory, asset_id)[0] == "RISK_CAUTION"
     with pytest.raises(RiskCertificationRefused, match="RISK_CAUTION"):
         certify(factory, asset_id)
 
-    with factory.begin() as session:
-        outcome = review_elevated_risk(
-            session, asset=session.get(AssetRegistry, asset_id),
-            reviewed_by=REVIEWER, decision="RESOLVE_TO_UNKNOWN",
-            note="Volume recovered", policy=POLICY)
+    outcome = review(factory, asset_id, "RESOLVE_TO_UNKNOWN", "Volume recovered")
     assert outcome["risk_state"] == "RISK_UNKNOWN"
     assert state(factory, asset_id)[0] == "RISK_UNKNOWN"
     certify(factory, asset_id)
@@ -684,7 +690,7 @@ def test_concurrent_deterioration_wins_over_certification(engine, factory, asset
             try:
                 certify(factory, asset_id)
                 outcome["result"] = "certified"
-            except RiskCertificationRefused as exc:
+            except ReviewRejected as exc:
                 outcome["result"] = str(exc)
 
         thread = threading.Thread(target=run_certifier)
@@ -695,7 +701,8 @@ def test_concurrent_deterioration_wins_over_certification(engine, factory, asset
         thread.join(timeout=10)
     finally:
         producer.close()
-    assert "RISK_HIGH" in outcome["result"]
+    # The request was signed against the snapshot the deterioration replaced.
+    assert outcome["result"] == "snapshot_not_latest"
     assert state(factory, asset_id)[0] == "RISK_HIGH"
 
 

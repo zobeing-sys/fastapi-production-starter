@@ -33,13 +33,15 @@ from sqlalchemy import text
 from app.services.asset_risk_certification import (
     UNRESOLVED_REVIEW_STATES,
     critical_evidence_status,
+    current_certification,
 )
 from app.services.asset_risk_policy import (
     CERTIFIED_COVERAGE_STATUSES,
-    CRITICAL_COVERAGE_VERIFIED,
+    MAINNET,
     RISK_POLICY_VERSION,
     AssetRiskPolicy,
     load_policy,
+    policy_approved_for,
 )
 
 RISK_INCREASING = ("NEW_OPEN_LIVE", "INCREASE", "AUTO_FALLBACK")
@@ -108,10 +110,11 @@ def evaluate_asset_risk_gate(
     unresolved = connection.execute(text("""
         SELECT risk_category, severity, review_status, observed_at
         FROM asset_risk_events
-        WHERE asset_registry_id = :asset AND severity <> 'INFO'
+        WHERE asset_registry_id = :asset
+          AND (severity <> 'INFO' OR risk_category = ANY(:hard))
           AND review_status = ANY(:states)
         ORDER BY observed_at
-    """), {"asset": asset["id"],
+    """), {"asset": asset["id"], "hard": sorted(_hard_flag_categories()),
            "states": list(UNRESOLVED_REVIEW_STATES)}).mappings().all()
     # Master §22 hard flags: any unresolved HIGH/CRITICAL event, or any
     # non-INFO event in a hard-flag category, whatever the scores say.
@@ -124,6 +127,7 @@ def evaluate_asset_risk_gate(
     coverage = coverage if isinstance(coverage, dict) else {}
     certification_status = coverage.get("status")
     recheck = _aware(asset["risk_recheck_at"])
+    certification = current_certification(connection, dict(asset), now)
 
     detail = {
         "asset_id": str(asset["id"]),
@@ -135,6 +139,10 @@ def evaluate_asset_risk_gate(
         "certification_status": certification_status,
         "certification_expires_at": recheck.isoformat() if recheck else None,
         "certification_policy_version": coverage.get("policy_version"),
+        "certification_valid": certification["valid"],
+        "certification_problems": certification["problems"],
+        "certification_record": certification["record"],
+        "policy_mainnet_approved": policy_approved_for(MAINNET, RISK_POLICY_VERSION),
         "hard_blockers": hard_blockers,
         "unresolved_events": len(unresolved),
         "critical_evidence_sufficient": evidence["sufficient"],
@@ -163,15 +171,19 @@ def evaluate_asset_risk_gate(
         reasons.append("unresolved_risk_warnings")
     if risk_state == "RISK_NORMAL":
         if certification_status not in CERTIFIED_COVERAGE_STATUSES:
-            reasons.append("certification:missing")
+            reasons.append("certification:missing_or_legacy")
+        else:
+            reasons.extend(certification["problems"])
         if recheck is None or recheck <= now:
             reasons.append("certification:expired")
-        if (
-            certification_status == CRITICAL_COVERAGE_VERIFIED
-            and coverage.get("policy_version") != RISK_POLICY_VERSION
-        ):
-            reasons.append("certification:policy_version_changed")
     reasons.extend(f"critical_evidence:{m}" for m in evidence["missing"])
+    # Mainnet approval of the policy is FALSE by default (code change only),
+    # and a live action needs a certification signed for MAINNET scope.
+    if not policy_approved_for(MAINNET, RISK_POLICY_VERSION):
+        reasons.append("policy_not_approved_for_mainnet")
+    record = certification.get("record") or {}
+    if risk_state == "RISK_NORMAL" and record.get("approval_scope") != MAINNET:
+        reasons.append(f"certification_scope:{record.get('approval_scope')}")
     if asset["authorization_state"] != "LIVE_AUTHORIZED":
         reasons.append(f"authorization:{asset['authorization_state']}")
     decision = "BLOCKED" if reasons else "ALLOWED_EVIDENCE_ONLY"

@@ -40,16 +40,18 @@ def audit_asset_event(
     before: dict | None,
     after: dict,
     actor_id: str = DEFAULT_ACTOR,
+    actor_type: str = "service",
 ) -> None:
     """Append one asset-risk audit record in the caller's transaction."""
     session.execute(
         text("""
             INSERT INTO audit_events
                 (actor_type, actor_id, action, target, before_state, after_state)
-            VALUES ('service', :actor, :action, :target,
+            VALUES (:actor_type, :actor, :action, :target,
                     CAST(:before AS jsonb), CAST(:after AS jsonb))
         """),
         {
+            "actor_type": actor_type,
             "actor": actor_id,
             "action": action,
             "target": f"asset:{asset_id}",

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Signed Asset Risk certification (migration `0023_asset_risk_signed_cert`); replaces the unsigned `certify_risk_normal` / `review_elevated_risk` calls described below:
+  - Per-reviewer Ed25519 public-key allowlist (`risk_reviewers`, permissions CERTIFY / REVIEW). Keys are registered and revoked only with the operator CLI `python -m app.services.asset_risk_reviewer_cli` (no HTTP route), which refuses private key files. The server never generates, receives or stores a private key; reviewers sign locally with `tools/reviewer/asset_risk_review_sign.py`, which is outside the `app` package and not copied into any image.
+  - `POST /service/assets/{id}/risk-reviews` needs the service token AND a reviewer signature over reviewer, asset, decision, evidence snapshot id + content hash, policy version, approval scope (SHADOW / MAINNET), review note hash, UUIDv4 nonce and issue time. Validity window is the database clock (120 s old, 30 s ahead at most). Nonces are single use and consumed before any risk precondition is checked. Unknown, revoked, unpermitted, expired, replayed or invalid requests are refused and audited. `GET /service/assets/{id}/risk-evidence/latest` returns what a reviewer signs.
+  - Evidence is trusted only if the authoritative collector wrote it: snapshots now store the raw provider inputs, producer and a content hash; certification recomputes every critical check from the raw inputs with the server policy and refuses on any mismatch. Caller clock, thresholds and provenance are never used.
+  - Legacy RISK_COVERAGE_COMPLETE and any RISK_NORMAL without a matching, unexpired, unsuperseded signed record under the current policy from an ACTIVE reviewer are rejected by the gate and by Global Health; the migration lapses existing unsigned RISK_NORMAL assets to RISK_UNKNOWN (audited).
+  - Append-only audit: database triggers reject UPDATE / DELETE / TRUNCATE on `audit_events`, evidence snapshots, nonces and certification records; reviewer rows only allow ACTIVE to REVOKED. Accepted decisions form a SHA-256 hash chain; Global Health re-verifies links, hashes and every signature and reports REQUIRES_REVIEW on any integrity failure.
+  - Reviewer revocation locks the reviewer row (serialized with in-flight certifications) and lapses every asset certified by that key to RISK_UNKNOWN.
+  - Mainnet asset-risk policy approval defaults to FALSE (`MAINNET_APPROVED_POLICY_VERSIONS` is empty; changeable only in code, no environment switch). `asset-risk-v1.0.0` is approved for SHADOW only. Live actions are blocked with `policy_not_approved_for_mainnet` and need a MAINNET-scope certification. Execution stays DISABLED.
+  - New dependency: `cryptography==51.0.1`.
+
 ### Changed
 
 - Asset Risk final compliance (migration `0022_asset_risk_evidence`, policy `asset-risk-v1.0.0`):

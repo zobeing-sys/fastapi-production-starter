@@ -248,7 +248,7 @@ from app.services.asset_risk_policy import (  # noqa: E402
 from app.services.asset_risk_service import (  # noqa: E402
     CRITICAL_COVERAGE_CATEGORIES,
     LEVELS,
-    certify_risk_normal,
+    submit_signed_review,
     warning_target_state,
 )
 
@@ -336,9 +336,9 @@ def test_critical_coverage_is_the_reviewed_subset() -> None:
 def test_certification_api_has_no_caller_supplied_evidence() -> None:
     import inspect
 
-    params = inspect.signature(certify_risk_normal).parameters
-    assert "coverage_inputs" not in params
-    assert "reviewed_by" in params and "review_note" in params
+    params = inspect.signature(submit_signed_review).parameters
+    # Only a signed request: no caller evidence, clock or policy.
+    assert list(params) == ["factory", "request"]
 
 
 def test_coverage_level_vocabulary() -> None:

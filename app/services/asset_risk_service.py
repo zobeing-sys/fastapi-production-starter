@@ -29,8 +29,7 @@ from app.services.asset_risk_certification import (  # noqa: F401  (re-export)
     UNRESOLVED_REVIEW_STATES,
     RiskCertificationRefused,
     RiskReviewRefused,
-    certify_risk_normal,
-    review_elevated_risk,
+    submit_signed_review,
 )
 from app.services.asset_risk_coverage import audit_asset_event
 from app.services.asset_risk_policy import (  # noqa: F401  (re-export)
@@ -49,8 +48,8 @@ BLOCKING = frozenset({
 # INFO implies NO risk state. An informational observation is not evidence
 # that an asset is safe, so it must never promote RISK_UNKNOWN (or anything
 # else) to RISK_NORMAL. RISK_NORMAL is reachable only through
-# certify_risk_normal(), a reviewed certification that requires fresh,
-# passing evidence for every critical check (asset_risk_policy).
+# submit_signed_review(), a certification signed by an allowlisted reviewer
+# key over fresh, passing collector evidence (asset_risk_certification).
 LEVELS: dict[str, str | None] = {
     "INFO": None,
     "WARNING": "RISK_CAUTION",
