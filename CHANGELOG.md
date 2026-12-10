@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Day-1 recovery final safety (migration `0021_day1_recovery_gap`):
+  - The position worker now exits non-zero (1) whenever monitoring ends unexpectedly (lost PostgreSQL, lost advisory lock, supervision failure) and exits 0 only after an intentional SIGTERM/SIGINT, so a Railway restart policy of "On Failure" or "Always" restarts it. Previously a database failure ended the process with exit code 0. A restarted worker must re-acquire the advisory lock and reconcile before it observes again.
+  - Every checkpoint gap that forces the worker to recover (fill backfill) is persisted on `wallet_source_evidence` (`recovery_gap_started_at`, `recovery_gap_detected_at`) in the same transaction as the backfill outcome, and opens a signal outage (RECONCILING, then RECOVERED only after a reconciliation newer than the recovery start, then LIVE), however short the gap was. The signal evaluator gap is aligned with the worker catch-up threshold (`min(reconciliation_gap_seconds, reconciliation_stale_seconds)`, 60 s by default instead of 120 s). Previously outages between 60 and 120 seconds were reconciled without any outage record.
+
 ### Added
 
 - Day-1 reliability remediation (migration `0020_day1_reliability`):

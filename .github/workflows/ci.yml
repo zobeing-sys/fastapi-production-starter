@@ -79,6 +79,7 @@ jobs:
           python -m py_compile alembic/versions/0018_day1_final_compliance.py
           python -m py_compile alembic/versions/0019_day1_discovery_lifecycle_audit.py
           python -m py_compile alembic/versions/0020_day1_reliability_compliance.py
+          python -m py_compile alembic/versions/0021_day1_recovery_gap.py
           python -m compileall -q app
 
       - name: Check service imports
@@ -135,6 +136,7 @@ jobs:
           python -m ruff check app/workers/trader_discovery_worker.py
           python -m ruff check tests/test_day1_discovery_lifecycle_audit.py
           python -m ruff check alembic/versions/0020_day1_reliability_compliance.py
+          python -m ruff check alembic/versions/0021_day1_recovery_gap.py
           python -m ruff check app/services/feed_freshness.py
           python -m ruff check app/services/signal_state.py
           python -m ruff check app/services/rate_limit_priority.py
@@ -142,6 +144,7 @@ jobs:
           python -m ruff check tests/test_day1_reliability_compliance.py
           python -m ruff check app/services/backfill_retry.py
           python -m ruff check tests/test_day1_rate_limit_backfill.py
+          python -m ruff check tests/test_day1_recovery_final_safety.py
 
       - name: Apply migrations
         run: |
@@ -219,6 +222,7 @@ jobs:
         run: |
           python -m pytest -v tests/test_day1_reliability_compliance.py
           python -m pytest -v tests/test_day1_rate_limit_backfill.py
+          python -m pytest -v tests/test_day1_recovery_final_safety.py
 
       - name: Run legacy migration, user, task and root/docs tests
         run: |

@@ -20,8 +20,10 @@ Rules enforced here:
 - A connected transport with stale data is SUSPECTED_STALE, then DEGRADED.
 - Any outage (DEGRADED / DISCONNECTED / RECONNECTING / BACKFILLING /
   RECONCILING), any interruption seen since the last evaluation (a fast
-  disconnect + reconnect, a failed poll) and any evaluator gap (worker
-  restart) opens an outage that can only be closed through RECOVERED.
+  disconnect + reconnect, a failed poll), any evaluator gap longer than the
+  worker's catch-up threshold (worker restart, database outage) and any
+  checkpoint gap that forced the worker to backfill (recovery_gap_*
+  evidence) opens an outage that can only be closed through RECOVERED.
 - RECOVERED requires reconciliation VERIFIED with a verification time at or
   after recovery_started_at (which is itself after the outage began). It is
   never assigned before that, and the database enforces that RECOVERED rows
@@ -130,6 +132,10 @@ class SignalObservation:
     interruption_at: datetime | None = None
     reason: str | None = None
     detail: dict | None = None
+    # A checkpoint gap that forced a recovery (fill backfill): when the gap
+    # started and when the worker detected it. Durable producer evidence.
+    recovery_gap_started_at: datetime | None = None
+    recovery_gap_detected_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +175,17 @@ def next_signal_state(
         if interruption is not None and interruption > last_eval:
             outage = outage or interruption
             reason = reason or "interruption_since_last_evaluation"
+    gap_detected = _aware(obs.recovery_gap_detected_at)
+    if gap_detected is not None and (
+        prev is None or gap_detected > _aware(prev.evaluated_at)
+    ):
+        # The worker found a checkpoint gap and had to recover (backfill):
+        # that is an outage however short it was. Any recovery already in
+        # progress restarts, so only a reconciliation newer than this
+        # evaluation can close it.
+        outage = outage or _aware(obs.recovery_gap_started_at) or gap_detected
+        recovery = None
+        reason = reason or "recovery_gap_detected"
 
     if obs.transport == TRANSPORT_DISCONNECTED:
         state, outage, recovery = DISCONNECTED, outage or now, None
@@ -330,8 +347,12 @@ def wallet_observation(
         == "RECONCILIATION_UNAVAILABLE",
         interruption_at=row.get("last_failure_at"),
         reason=reason,
+        recovery_gap_started_at=row.get("recovery_gap_started_at"),
+        recovery_gap_detected_at=row.get("recovery_gap_detected_at"),
         detail={
             "last_observation_status": row.get("last_observation_status"),
+            "recovery_gap_started_at": _iso(row.get("recovery_gap_started_at")),
+            "recovery_gap_detected_at": _iso(row.get("recovery_gap_detected_at")),
             "success_age_seconds": success_age,
             "consecutive_failures": row.get("consecutive_failures"),
             "reconciliation_status": reconciliation,
@@ -356,7 +377,8 @@ def _observations(connection, now, policies, thresholds) -> list[tuple]:
         SELECT m.wallet_address, e.last_attempt_at, e.last_success_at,
                e.last_source_time, e.last_failure_at, e.consecutive_failures,
                e.last_observation_status, e.reconciliation_status,
-               e.reconciliation_checked_at
+               e.reconciliation_checked_at, e.recovery_gap_started_at,
+               e.recovery_gap_detected_at
         FROM ({MONITORED_WALLETS_SQL}) m
         LEFT JOIN wallet_source_evidence e ON e.wallet_address = m.wallet_address
         ORDER BY m.wallet_address
@@ -388,7 +410,14 @@ def _stored(connection, *, for_update: bool) -> dict[tuple[str, str], SignalReco
 
 
 def _gap_seconds(thresholds: EvidenceThresholds) -> int:
-    return thresholds.reconciliation_stale_seconds
+    """Evaluator gap that counts as an outage.
+
+    Aligned with the worker's catch-up threshold: a gap long enough to make
+    the worker backfill (reconciliation_gap_seconds) is also long enough to
+    open an outage here. Never longer than reconciliation_stale_seconds.
+    """
+    return min(thresholds.reconciliation_gap_seconds,
+               thresholds.reconciliation_stale_seconds)
 
 
 def _summarize(states: dict[tuple[str, str], dict]) -> dict:
