@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Day-1 reliability remediation (migration `0020_day1_reliability`):
+  - Feed classes with their own freshness policy (`freshness_target`, `warning_threshold`, `critical_threshold`, `last_update_at`, `health_status`, `recovery_condition`): INFRASTRUCTURE_HEARTBEAT, MARKET_DATA_FEED, SOURCE_USER_FEED, RECONCILIATION_JOB, ASSET_RISK_DATA_FEED, and USER_ACCOUNT_FEED prepared as NOT_APPLICABLE_DAY_1. No universal inactivity threshold; critical thresholds never exceed the existing Global Health evidence thresholds.
+  - Signal state machine (LIVE, SUSPECTED_STALE, DEGRADED, DISCONNECTED, RECONNECTING, BACKFILLING, RECONCILING, RECOVERED) for the market feed and every monitored wallet. Zombie connections (socket open, no data; provider serving an old state; silent producer) are detected from data, not from the socket. Outages, fast reconnects between evaluations and evaluator gaps (worker restart, database outage) can only close through RECOVERED, which requires reconciliation verified after the recovery started (also enforced by a database constraint). Transitions are persisted only when the state changes; signal-loss incidents are deduplicated per subject and resolved only on RECOVERED or when monitoring ends.
+  - Shared provider rate-limit priority policy (P0-P3) with P0 capacity protection, anti-starvation and HTTP 429 back-off, applied to every Hyperliquid `/info` request and to Nansen discovery admission. Unknown provider limits fail closed. Nansen credit budgets are unchanged.
+  - Public reconciliation vocabulary (CONSISTENT, MISMATCH_DETECTED, RECONCILING, RECONCILED, REQUIRES_REVIEW) projected from unchanged internal reconciliation statuses.
+  - Informational execution readiness states (NOT_APPLICABLE_DAY_1, FOUNDATION_READY, BLOCKED_*) in Global Health and `GET /health/trading`. Trading and execution remain DISABLED.
+  - The public market worker records `last_connected_at`, `last_disconnected_at` and `disconnect_count`.
+
 - Day-1 remediation (migration `0019_discovery_lifecycle_audit`):
   - Unfollow revokes the unfollowing owner's monitoring consent in the same transaction and moves that owner's watchlist entry to RELEASING; the authoritative position worker confirms RELEASED, which alone frees the slot. `DELETE /service/traders/{wallet}/follow` accepts an optional `owner_id` that requires a Base44 owner signature; without it only the Follow owner's own entry is revoked. Another owner's monitoring is never touched and consent is never restored automatically.
   - Source events persist `source_normalization_version`, `processing_status` (APPLIED / RECOVERED / CONVERGED), and `source_fill_id`, `source_order_id` and `detected_price` when Hyperliquid supplied them. Historical rows keep a NULL version; their status and fill identifiers are derived only from evidence they already stored.

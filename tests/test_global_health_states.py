@@ -69,6 +69,8 @@ def scenario(engine, lock_pid):
         connection.execute(text("DELETE FROM wallet_source_evidence"))
         connection.execute(text("DELETE FROM critical_evidence_checks"))
         connection.execute(text("DELETE FROM market_feed_freshness"))
+        connection.execute(text("DELETE FROM signal_states"))
+        connection.execute(text("DELETE FROM provider_rate_limit_status"))
         connection.execute(text("""
             INSERT INTO worker_registry
                 (id, role, instance_id, state, heartbeat_at, started_at, metadata)

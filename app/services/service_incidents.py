@@ -8,7 +8,18 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
-from app.services.critical_evidence import collect_critical_evidence
+from app.services.critical_evidence import (
+    collect_critical_evidence,
+    load_thresholds,
+    utc_now,
+)
+from app.services.day1_readiness import (
+    execution_readiness,
+    reconciliation_vocabulary,
+)
+from app.services.feed_freshness import collect_feed_freshness, feed_class_summary
+from app.services.rate_limit_priority import rate_limit_evidence
+from app.services.signal_state import read_signal_states
 from app.services.trader_watchlist_service import capacity_evidence
 
 UNRESOLVED_STATUSES = ("OPEN", "ACKNOWLEDGED", "REQUIRES_REVIEW")
@@ -475,6 +486,12 @@ def global_health_evidence(
     produced = collect_critical_evidence(
         connection, now=now, thresholds=thresholds
     )
+    day1 = _day1_reliability_evidence(connection, now=now, thresholds=thresholds)
+    signals_not_live = sorted(
+        feed_class
+        for feed_class, value in day1["signal_states"].items()
+        if not value.get("all_live_or_recovered")
+    )
     reconciliation_mismatch = produced["reconciliation"]["status"] == "MISMATCH"
     clock_critical = produced["clock"]["status"] == "CRITICAL"
 
@@ -528,6 +545,9 @@ def global_health_evidence(
     if not foundation_healthy:
         reasons.append("foundation_degraded")
     reasons.extend(f"unverified:{name}" for name in unverified)
+    # An open socket or a single fresh value is not enough: every signal
+    # must be LIVE (or RECOVERED after verified reconciliation).
+    reasons.extend(f"signal_not_live:{name}" for name in signals_not_live)
 
     if raw_worker_state in SAFE_MODE_WORKER_STATES or clock_critical:
         state = "SAFE_MODE"
@@ -541,7 +561,7 @@ def global_health_evidence(
         state = "REQUIRES_REVIEW"
     elif not foundation_healthy:
         state = "DEGRADED"
-    elif unverified or high_count:
+    elif unverified or high_count or signals_not_live:
         state = "WATCH"
     else:
         state = "HEALTHY"
@@ -570,6 +590,67 @@ def global_health_evidence(
         "assets_normal_without_coverage": unverified_normal_assets,
         "assets_live_authorized_without_verified_risk": live_without_verified_risk,
         "reasons": reasons,
+        "feed_freshness": day1["feed_freshness"],
+        "feed_class_status": day1["feed_class_status"],
+        "signal_states": day1["signal_states"],
+        "reconciliation_vocabulary": day1["reconciliation"],
+        "reconciliation_state": day1["reconciliation"].get("state"),
+        "rate_limit": day1["rate_limit"],
     }
-    record_global_health_change(connection, state, evidence)
+    readiness = execution_readiness(
+        global_state=state,
+        database_available=True,
+        critical=critical_evidence,
+        feed_freshness=day1["feed_freshness"],
+        signal_states=day1["signal_states"],
+        reconciliation=day1["reconciliation"],
+        rate_limit=day1["rate_limit"],
+    )
+    evidence["execution_readiness_state"] = readiness["state"]
+    evidence["execution_readiness_detail"] = readiness
+    record_global_health_change(
+        connection,
+        state,
+        {k: v for k, v in evidence.items() if k not in _UNAUDITED_EVIDENCE},
+    )
     return evidence
+
+
+# Large, frequently changing detail kept out of the health-change audit row.
+_UNAUDITED_EVIDENCE = frozenset({
+    "feed_freshness", "signal_states", "reconciliation_vocabulary",
+    "rate_limit", "execution_readiness_detail",
+})
+
+
+def _day1_reliability_evidence(connection, *, now=None, thresholds=None) -> dict:
+    """Feed-class freshness, signal states, reconciliation vocabulary and
+    rate-limit evidence. Every part fails closed independently."""
+    current = now or utc_now()
+    thresholds = thresholds or load_thresholds()
+    freshness = collect_feed_freshness(
+        connection, now=current, thresholds=thresholds
+    )
+    signals = read_signal_states(connection, now=current, thresholds=thresholds)
+    wallet_signals = {
+        suffix: value["state"]
+        for suffix, value in (
+            signals.get("SOURCE_USER_FEED", {}).get("subjects") or {}
+        ).items()
+    }
+    try:
+        with connection.begin_nested():
+            reconciliation = reconciliation_vocabulary(
+                connection, now=current, thresholds=thresholds,
+                signal_subject_states=wallet_signals,
+            )
+    except Exception:
+        reconciliation = {"state": "RECONCILING", "wallets": {},
+                          "reason": "reconciliation_read_failed"}
+    return {
+        "feed_freshness": freshness,
+        "feed_class_status": feed_class_summary(freshness),
+        "signal_states": signals,
+        "reconciliation": reconciliation,
+        "rate_limit": rate_limit_evidence(connection, now=current),
+    }

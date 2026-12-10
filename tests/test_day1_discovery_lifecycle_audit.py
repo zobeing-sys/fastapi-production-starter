@@ -882,6 +882,8 @@ ENABLED_ENV = {
     "NANSEN_DISCOVERY_MAX_DAILY_CREDITS": "1000",
     "NANSEN_DISCOVERY_PAGE_SIZE": "40",
     "NANSEN_API_KEY": "test-key-never-sent",
+    # Declared request limit for the shared rate-limit policy (synthetic).
+    "NANSEN_MAX_REQUESTS_PER_MINUTE": "600",
 }
 
 

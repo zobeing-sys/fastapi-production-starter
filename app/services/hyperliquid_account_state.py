@@ -6,12 +6,13 @@ Only public /info requests are made. No key, signing, orders, or DB writes.
 
 import json
 import re
-
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from app.services.rate_limit_priority import HYPERLIQUID_INFO, admit, get_limiter
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
 WALLET_PATTERN = re.compile(r"^0x[0-9a-f]{40}$")
@@ -119,8 +120,23 @@ def parse_clearinghouse_state(wallet, payload):
     return AccountSnapshot(wallet, tuple(positions), source_time_ms, utc_now())
 
 
+def _retry_after_seconds(exc):
+    raw = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def post_info_request(request_body):
-    """Make one bounded public request to Hyperliquid's read-only /info API."""
+    """Make one bounded public request to Hyperliquid's read-only /info API.
+
+    Every request is admitted by the shared priority rate-limit policy first
+    (fail closed when no provider limit is declared). The caller's work
+    class comes from rate_limit_priority.request_priority().
+    """
+    admit(HYPERLIQUID_INFO)
     request = Request(
         INFO_URL,
         data=json.dumps(request_body).encode("utf-8"),
@@ -133,6 +149,8 @@ def post_info_request(request_body):
                 raise RuntimeError("Hyperliquid public info request failed")
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
+        if exc.code == 429:
+            get_limiter(HYPERLIQUID_INFO).note_throttle(_retry_after_seconds(exc))
         raise RuntimeError(f"Hyperliquid HTTP {exc.code}") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise RuntimeError("Hyperliquid public info unavailable") from exc

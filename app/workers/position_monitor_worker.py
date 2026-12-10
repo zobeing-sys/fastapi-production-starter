@@ -73,6 +73,23 @@ from app.services.position_snapshot_processor import (
     snapshot_state_hash,
     validate_snapshot,
 )
+from app.services.rate_limit_priority import (
+    CLOCK_HEALTH,
+    CURRENT_STATE_CONFIRMATION,
+    HYPERLIQUID_INFO,
+    RECONCILIATION,
+    SOURCE_MONITORING,
+    WATCHLIST_SUBSCRIPTION,
+    get_limiter,
+    persist_rate_limit_status,
+    request_priority,
+)
+from app.services.signal_state import (
+    NEEDS_RECOVERY_STATES,
+    SOURCE_USER_FEED,
+    evaluate_and_persist_signal_states,
+    stored_signal_state,
+)
 from app.services.trader_watchlist_service import (
     WatchlistInvalidInput,
     confirm_release,
@@ -262,6 +279,23 @@ def _record_reconciliation_unavailable(
     }
 
 
+def snapshot_work_class(factory, wallet: str) -> str:
+    """Rate-limit class of a wallet snapshot.
+
+    While the wallet's signal is lost or recovering, its snapshot is
+    current-state confirmation for recovery (P0); otherwise it is routine
+    source monitoring (P1). Unknown state falls back to P1.
+    """
+    try:
+        with factory() as session:
+            state = stored_signal_state(session, SOURCE_USER_FEED, wallet.lower())
+    except Exception:
+        return SOURCE_MONITORING
+    if state in NEEDS_RECOVERY_STATES:
+        return CURRENT_STATE_CONFIRMATION
+    return SOURCE_MONITORING
+
+
 def observe_one(
     factory,
     owner: str,
@@ -293,8 +327,10 @@ def observe_one(
             "observation_status": "SKIPPED_NOT_AUTHORIZED",
             "authorization_stage": "before_fetch",
         }
+    work_class = snapshot_work_class(factory, wallet)
     try:
-        snapshot = fetch_account_snapshot(wallet)
+        with request_priority(work_class):
+            snapshot = fetch_account_snapshot(wallet)
         validate_snapshot(snapshot)
     except Exception as exc:
         _record_source_failure_safely(factory, wallet, exc)
@@ -314,7 +350,8 @@ def observe_one(
     fills_error = None
     if plan["required"]:
         try:
-            fills = fills_reader(wallet, plan["start_ms"], plan["end_ms"])
+            with request_priority(RECONCILIATION):
+                fills = fills_reader(wallet, plan["start_ms"], plan["end_ms"])
         except Exception as exc:
             fills_error = f"{type(exc).__name__}: {exc}"
             LOG.warning(
@@ -412,12 +449,37 @@ def run_evidence_producers(
     schedule: dict,
     now: float | None = None,
 ) -> dict:
-    """Run clock and asset-risk producers when due. Never raises."""
+    """Run evidence producers. Never raises.
+
+    Every loop: signal-state evaluation (and the limiter's recovery flag)
+    and the rate-limit evidence snapshot. When due: clock and asset risk.
+    """
     current = time.monotonic() if now is None else now
     outcome: dict = {}
+    try:
+        with engine.begin() as connection:
+            signals = evaluate_and_persist_signal_states(
+                connection, thresholds=thresholds
+            )
+        get_limiter(HYPERLIQUID_INFO).set_recovery_active(signals["recovery_active"])
+        outcome["signal_states"] = {
+            "subjects": signals["subjects"],
+            "transitions": signals["transitions"],
+            "recovery_active": signals["recovery_active"],
+        }
+    except Exception:
+        LOG.exception("Signal state evaluation failed")
+    try:
+        with engine.begin() as connection:
+            outcome["rate_limit"] = persist_rate_limit_status(
+                connection, HYPERLIQUID_INFO, producer=WORKER_ID
+            )
+    except Exception:
+        LOG.exception("Rate limit evidence producer failed")
     if current >= schedule.get("clock", 0):
         try:
-            outcome["clock"] = run_clock_check(engine, thresholds=thresholds)
+            with request_priority(CLOCK_HEALTH):
+                outcome["clock"] = run_clock_check(engine, thresholds=thresholds)
         except Exception:
             LOG.exception("Clock evidence producer failed")
         schedule["clock"] = current + thresholds.clock_check_interval_seconds
@@ -493,7 +555,8 @@ def activate_one(
     if not _pending_activation_exists(factory, owner, wallet):
         return _skipped_activation("SKIPPED_NOT_AUTHORIZED", "before_fetch")
 
-    snapshot = fetch_account_snapshot(wallet)
+    with request_priority(WATCHLIST_SUBSCRIPTION):
+        snapshot = fetch_account_snapshot(wallet)
     validated = validate_snapshot(snapshot)
     if validated["wallet"] != wallet.lower():
         raise RuntimeError("Hyperliquid snapshot wallet mismatch")

@@ -48,6 +48,16 @@ def _no_network_evidence_producers(monkeypatch):
     monkeypatch.setattr(position_monitor_worker, "run_asset_risk_check", skipped)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_rate_limiters():
+    """Each test starts with empty in-process provider rate limiters."""
+    from app.services.rate_limit_priority import reset_rate_limiters
+
+    reset_rate_limiters()
+    yield
+    reset_rate_limiters()
+
+
 @pytest.fixture
 def settings() -> Settings:
     return make_settings()
