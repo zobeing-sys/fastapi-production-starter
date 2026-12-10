@@ -38,6 +38,7 @@ import json
 import logging
 import signal
 import socket
+import sys
 import threading
 import time
 from datetime import UTC, datetime
@@ -57,6 +58,7 @@ from app.services.backfill_retry import (
     backfill_retry_state,
     clear_backfill_retry,
     record_backfill_failure,
+    record_recovery_gap,
     retry_after_from,
 )
 from app.services.clock_health import run_clock_check
@@ -118,6 +120,16 @@ HEARTBEAT_SECONDS = 5
 MAX_WALLETS = MAX_ACTIVE_WALLETS
 STOP = False
 LOCK_LOST = threading.Event()
+# Why the heartbeat thread set LOCK_LOST (database failure or lost lock).
+LOCK_LOST_REASON: str | None = None
+
+# Process exit codes. Intentional shutdown (SIGTERM/SIGINT) exits 0; any
+# unexpected end of monitoring (database failure, lost advisory lock,
+# supervision failure) exits non-zero so a platform restart policy of
+# "On Failure" or "Always" restarts the worker, which must then re-acquire
+# the advisory lock and reconcile before it observes again.
+EXIT_OK = 0
+EXIT_FAILURE = 1
 
 
 def utc_now() -> datetime:
@@ -410,6 +422,11 @@ def observe_one(
         validated = validate_snapshot(snapshot)
         candidate = get_candidate(session, validated["wallet"])
         if plan["required"]:
+            # Durable outage evidence for every gap-triggered recovery,
+            # written with the backfill outcome (success or failure).
+            record_recovery_gap(
+                session, wallet, gap_started_at=plan["checkpoint_from"]
+            )
             if fills_error is not None:
                 next_attempt = None
                 if not backing_off:
@@ -863,6 +880,13 @@ def publish_heartbeat(
     return lock_held
 
 
+def _mark_lock_lost(reason: str) -> None:
+    global LOCK_LOST_REASON
+    if LOCK_LOST_REASON is None:
+        LOCK_LOST_REASON = reason
+    LOCK_LOST.set()
+
+
 def _heartbeat_loop(
     engine,
     backend_pid: int,
@@ -881,14 +905,14 @@ def _heartbeat_loop(
                 status="ACTIVE" if not LOCK_LOST.is_set() else "FAILED",
                 last_error=last_error,
             ):
-                LOCK_LOST.set()
                 last_error = "Authoritative PostgreSQL advisory lock is not held"
+                _mark_lock_lost(last_error)
             else:
                 last_error = None
         except Exception as exc:
             # Fail closed if heartbeat or database evidence is lost.
-            LOCK_LOST.set()
             last_error = f"{type(exc).__name__}: {exc}"[:500]
+            _mark_lock_lost(last_error)
             LOG.exception("Position worker heartbeat failed")
         stop_event.wait(HEARTBEAT_SECONDS)
 
@@ -913,9 +937,16 @@ def _write_terminal_state(
         LOG.exception("Could not persist position worker terminal state")
 
 
-def run() -> None:
-    """Run the observer with a separate durable heartbeat thread."""
-    global STOP
+def run() -> int:
+    """Run the observer with a separate durable heartbeat thread.
+
+    Returns the process exit code: EXIT_OK only after an intentional
+    shutdown request; EXIT_FAILURE whenever monitoring ended for any other
+    reason (database failure, lost advisory lock, supervision failure).
+    Exceptions (standby, startup database failure) propagate and also end
+    the process non-zero.
+    """
+    global STOP, LOCK_LOST_REASON
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -933,6 +964,7 @@ def run() -> None:
     backend_pid = None
     started_at = utc_now()
     LOCK_LOST.clear()
+    LOCK_LOST_REASON = None
     terminal_state = "STOPPED"
     terminal_error = None
     thresholds = load_thresholds()
@@ -1066,6 +1098,14 @@ def run() -> None:
                 and time.monotonic() < deadline
             ):
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        if LOCK_LOST.is_set() and terminal_state == "STOPPED":
+            # The loop ended because the heartbeat lost the database or
+            # the advisory lock, not because a stop was requested: this
+            # is a failure even if a shutdown signal arrived meanwhile.
+            terminal_state = "FAILED"
+            terminal_error = terminal_error or LOCK_LOST_REASON or (
+                "Authoritative lock evidence lost"
+            )
     except Exception as exc:
         terminal_error = f"{type(exc).__name__}: {exc}"[:500]
         if terminal_state != "STANDBY":
@@ -1086,9 +1126,14 @@ def run() -> None:
         if lock_connection is not None:
             lock_connection.close()
         engine.dispose()
-        LOG.info("Position observer stopped")
+        LOG.info(
+            "Position observer stopped state=%s exit_code=%s",
+            terminal_state,
+            EXIT_OK if terminal_state == "STOPPED" else EXIT_FAILURE,
+        )
         STOP = False
+    return EXIT_OK if terminal_state == "STOPPED" else EXIT_FAILURE
 
 
 if __name__ == "__main__":
-    run()
+    sys.exit(run())

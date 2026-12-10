@@ -155,3 +155,30 @@ def clear_backfill_retry(connection, wallet: str) -> None:
         WHERE wallet_address = :wallet
           AND (backfill_failures <> 0 OR backfill_next_attempt_at IS NOT NULL)
     """), {"wallet": wallet.lower()})
+
+
+def record_recovery_gap(
+    connection,
+    wallet: str,
+    *,
+    gap_started_at: datetime,
+    detected_at: datetime | None = None,
+) -> None:
+    """Persist that a checkpoint gap forced a recovery for this wallet.
+
+    Written in the same transaction as the backfill outcome (success or
+    failure), so the signal-state evaluator can open an outage for every
+    gap-triggered recovery, however short the gap was.
+    """
+    detected_at = detected_at or utc_now()
+    wallet = wallet.lower()
+    connection.execute(text("""
+        INSERT INTO wallet_source_evidence (wallet_address, updated_at)
+        VALUES (:wallet, :now) ON CONFLICT (wallet_address) DO NOTHING
+    """), {"wallet": wallet, "now": detected_at})
+    connection.execute(text("""
+        UPDATE wallet_source_evidence SET
+            recovery_gap_started_at = LEAST(:started, :detected),
+            recovery_gap_detected_at = :detected
+        WHERE wallet_address = :wallet
+    """), {"started": gap_started_at, "detected": detected_at, "wallet": wallet})
