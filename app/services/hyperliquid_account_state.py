@@ -6,12 +6,17 @@ Only public /info requests are made. No key, signing, orders, or DB writes.
 
 import json
 import re
-
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from app.services.rate_limit_priority import (
+    admit_hyperliquid_info,
+    settle_hyperliquid_failure,
+    settle_hyperliquid_info,
+)
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
 WALLET_PATTERN = re.compile(r"^0x[0-9a-f]{40}$")
@@ -119,8 +124,43 @@ def parse_clearinghouse_state(wallet, payload):
     return AccountSnapshot(wallet, tuple(positions), source_time_ms, utc_now())
 
 
+def _retry_after_seconds(exc):
+    raw = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+class HyperliquidHTTPError(RuntimeError):
+    """Non-200 HTTP response from Hyperliquid (message kept stable)."""
+
+    def __init__(self, code, retry_after_seconds=None):
+        super().__init__(f"Hyperliquid HTTP {code}")
+        self.code = code
+        self.retry_after_seconds = retry_after_seconds
+
+
 def post_info_request(request_body):
-    """Make one bounded public request to Hyperliquid's read-only /info API."""
+    """Make one bounded public request to Hyperliquid's read-only /info API.
+
+    Every request first reserves its documented REST weight in the shared,
+    durable budget (fail closed when the budget is missing or cannot be
+    verified) and settles the response-size-dependent weight afterwards.
+    The caller's work class comes from rate_limit_priority.request_priority().
+    """
+    reservation = admit_hyperliquid_info(request_body)
+    try:
+        payload = _send_info_request(request_body)
+    except BaseException:
+        settle_hyperliquid_failure(reservation)
+        raise
+    settle_hyperliquid_info(reservation, payload)
+    return payload
+
+
+def _send_info_request(request_body):
     request = Request(
         INFO_URL,
         data=json.dumps(request_body).encode("utf-8"),
@@ -133,7 +173,12 @@ def post_info_request(request_body):
                 raise RuntimeError("Hyperliquid public info request failed")
             body = response.read(MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
-        raise RuntimeError(f"Hyperliquid HTTP {exc.code}") from exc
+        retry_after = _retry_after_seconds(exc)
+        if exc.code == 429:
+            from app.services.rate_limit_priority import hyperliquid_limiter
+
+            hyperliquid_limiter().note_throttle(retry_after)
+        raise HyperliquidHTTPError(exc.code, retry_after) from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise RuntimeError("Hyperliquid public info unavailable") from exc
     if len(body) > MAX_RESPONSE_BYTES:

@@ -37,6 +37,8 @@ def neutralize_shared_state(connection) -> None:
     connection.execute(text("DELETE FROM critical_evidence_checks"))
     connection.execute(text("DELETE FROM market_feed_freshness"))
     connection.execute(text("DELETE FROM asset_risk_category_coverage"))
+    connection.execute(text("DELETE FROM signal_states"))
+    connection.execute(text("DELETE FROM provider_rate_limit_status"))
 
 
 def seed_verified_foundation(connection, lock_pid: int, now: datetime) -> None:

@@ -38,6 +38,7 @@ from sqlalchemy import select, text
 from app.models.trader_candidate import TraderCandidate
 from app.models.trader_discovery_refresh import TraderDiscoveryRefresh
 from app.models.trader_metrics_snapshot import TraderMetricsSnapshot
+from app.services.rate_limit_priority import NANSEN, NANSEN_DISCOVERY, get_limiter
 
 NANSEN_URL = (
     "https://api.nansen.ai/api/v1/perp-leaderboard"
@@ -633,6 +634,21 @@ def run_discovery_once(
                     "credits_reserved_24h": used,
                     "credits_required": reservation,
                     "max_daily_credits": config["max_daily_credits"],
+                    "records_saved": 0,
+                }
+
+            # Shared provider rate-limit policy (P3). The credit budget
+            # above is unchanged; this only adds request admission, and
+            # fails closed when no Nansen request limit is declared.
+            admission = get_limiter(NANSEN, environ).try_acquire(
+                NANSEN_DISCOVERY, pages_planned
+            )
+
+            if not admission.allowed:
+                return {
+                    "result": "SKIPPED_RATE_LIMIT",
+                    "reason": admission.reason,
+                    "priority": admission.priority,
                     "records_saved": 0,
                 }
 

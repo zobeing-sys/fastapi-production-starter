@@ -30,6 +30,9 @@ LOCK_KEY = 74021001
 
 HEARTBEAT_SECONDS = 10
 STALE_SECONDS = 45
+# Socket states that mean the transport is lost (zombie sockets are closed
+# by monitor() and published as DEGRADED).
+LOST_SOCKET_STATES = ("DEGRADED", "FAILED", "UNAVAILABLE", "DISCONNECTED")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -156,13 +159,37 @@ def publish_state(
                 INSERT INTO market_feed_freshness
                     (feed_key, source, channel, producer, socket_state,
                      last_message_at, message_count, last_published_at,
-                     updated_at)
+                     updated_at, last_connected_at, last_disconnected_at,
+                     disconnect_count)
                 VALUES
                     (:feed_key, 'hyperliquid_ws', :channel, :producer,
-                     :socket_state, :last_message, :count, :stamp, :stamp)
+                     :socket_state, :last_message, :count, :stamp, :stamp,
+                     CASE WHEN :socket_state = 'CONNECTED'
+                          THEN CAST(:stamp AS timestamptz) END,
+                     CASE WHEN :socket_state IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED')
+                          THEN CAST(:stamp AS timestamptz) END,
+                     CASE WHEN :socket_state IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED') THEN 1 ELSE 0 END)
                 ON CONFLICT (feed_key) DO UPDATE SET
                     producer = EXCLUDED.producer,
                     socket_state = EXCLUDED.socket_state,
+                    -- Connection events: a reconnect between two signal
+                    -- evaluations must still be visible as an outage.
+                    last_connected_at = CASE
+                        WHEN EXCLUDED.socket_state = 'CONNECTED'
+                         AND market_feed_freshness.socket_state
+                             IS DISTINCT FROM 'CONNECTED'
+                        THEN EXCLUDED.updated_at
+                        ELSE market_feed_freshness.last_connected_at END,
+                    last_disconnected_at = CASE
+                        WHEN EXCLUDED.socket_state IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED')
+                         AND COALESCE(market_feed_freshness.socket_state, '') NOT IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED')
+                        THEN EXCLUDED.updated_at
+                        ELSE market_feed_freshness.last_disconnected_at END,
+                    disconnect_count = market_feed_freshness.disconnect_count
+                        + CASE WHEN EXCLUDED.socket_state IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED')
+                                AND COALESCE(market_feed_freshness.socket_state, '')
+                                    NOT IN ('DEGRADED','FAILED','UNAVAILABLE','DISCONNECTED')
+                               THEN 1 ELSE 0 END,
                     last_message_at = GREATEST(
                         market_feed_freshness.last_message_at,
                         EXCLUDED.last_message_at),

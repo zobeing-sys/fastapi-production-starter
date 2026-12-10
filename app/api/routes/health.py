@@ -8,6 +8,7 @@ from sqlalchemy import inspect, text
 
 from app import __version__
 from app.core.dependencies import verify_backend_bearer_token
+from app.services.day1_readiness import unavailable_readiness
 from app.services.nansen_health import get_nansen_evidence
 from app.services.service_incidents import global_health_evidence
 
@@ -134,6 +135,16 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         and critical_verified
     )
     feed_age = websocket.get("feed_age_seconds")
+    readiness = global_evidence.get("execution_readiness_detail")
+    if not isinstance(readiness, dict):
+        readiness = unavailable_readiness(
+            "database_unavailable" if database_status != "CONNECTED"
+            else "readiness_unavailable"
+        )
+    signals = global_evidence.get("signal_states")
+    signals = signals if isinstance(signals, dict) else {}
+    rate_limit = global_evidence.get("rate_limit")
+    rate_limit = rate_limit if isinstance(rate_limit, dict) else {}
     detail = global_evidence.get("critical_evidence_detail")
     detail = detail if isinstance(detail, dict) else {}
     source_detail = detail.get("source_state")
@@ -161,6 +172,25 @@ def trading_health_payload(global_evidence: dict, websocket: dict) -> dict:
         "asset_risk_service_status": critical.get("asset_risk", "NOT_AVAILABLE"),
         "clock_health": critical.get("clock", "UNVERIFIED"),
         "execution_readiness": "DISABLED",
+        # Informational Day-1 foundation readiness; never enables trading.
+        "execution_readiness_state": readiness.get("state", "BLOCKED_SAFE_MODE"),
+        "execution_readiness_blocked_by": readiness.get("blocked_by", []),
+        "execution_readiness_components": readiness.get("components", {}),
+        "execution_readiness_blockers": readiness.get("blockers", {}),
+        "feed_class_status": global_evidence.get("feed_class_status", {}),
+        "feed_class_freshness": global_evidence.get("feed_freshness", {}),
+        "signal_states": {
+            name: value.get("state")
+            for name, value in signals.items()
+            if isinstance(value, dict)
+        },
+        "signal_state_detail": signals,
+        "reconciliation_state": global_evidence.get("reconciliation_state"),
+        "reconciliation_vocabulary": global_evidence.get(
+            "reconciliation_vocabulary", {}
+        ),
+        "rate_limit_status": rate_limit.get("status", "UNVERIFIED"),
+        "rate_limit": rate_limit,
         "last_good_sync_at": last_good_sync or "NOT_AVAILABLE",
         "new_risk_gate": global_evidence.get("new_risk_gate", "BLOCKED"),
         "critical_incident_count": (
