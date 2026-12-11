@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Global Health `asset_risk` now means the Asset Risk service is available and fresh (Master §56). Per-asset coverage and the gate summary are reported separately (`asset_risk_coverage`, `asset_risk_gate`) and never make an asset safe. RISK_NORMAL without a reviewed certification still forces REQUIRES_REVIEW.
   - A credible manipulation warning is a hard flag (at least RISK_HIGH).
 
+### Documentation
+
+- ADR-001 Amendment 1 (`docs/architecture/ADR-001-watchlist-capacity.md`, Section 13): FOLLOW offers signed monitoring consent and never grants consent, reserves a slot, activates monitoring or authorizes trading by itself. The temporary global 10-wallet MVP policy is unchanged. The ADR now points to the stored Master (`docs/specs/PROMPT_1_MASTER.md`).
+- Shadow API contract v1 for Base44 (`docs/architecture/shadow-api-contract-v1.md`), approved for Shadow only and not implemented. Authorized capital limited to $100 / $500 / $1,000; override presets Base Unit and Fallback Max; at most one explicit, audited override per pending entry that always passes revalidation and the Risk Engine, never uses the Management Reserve automatically and never enables real trading.
+
 ### Fixed
 
 - Day-1 recovery final safety (migration `0021_day1_recovery_gap`):
