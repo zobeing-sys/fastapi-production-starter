@@ -29,6 +29,11 @@ from .solana_pump import (
     TOKEN_PROGRAM_ID,
     normalize_transaction,
 )
+from .solana_tx import (
+    MAX_SUPPORTED_TRANSACTION_VERSION,
+    UnreadableTransaction,
+    validate_transaction,
+)
 
 SIM_VERSION = "sol-replay-0.1.0-proposed"
 BPS = Decimal(10_000)
@@ -357,17 +362,23 @@ def ingest_wallet(
     events: list[ActivityEvent] = []
     failed = unverified = 0
     for s in sigs:
-        tx = source.get_transaction(s["signature"])
+        try:
+            tx = source.get_transaction(s["signature"])
+            version = None if tx is None else validate_transaction(tx, s["signature"])
+        except UnreadableTransaction:
+            tx = None  # research replay: never guess, stop before it like an unavailable tx
         if tx is None:
-            # Not yet available at finalized: stop here so the cursor never skips it.
+            # Not yet available (or unreadable) at finalized: stop so the cursor never skips it.
             sigs = sigs[: sigs.index(s)]
             break
         ev = Evidence(
             source=EvidenceSource.FIXTURE,
             stands_in_for=EvidenceSource.SOLANA_RPC_FINALIZED,
-            method="rpc:getTransaction(finalized,jsonParsed,maxSupportedTransactionVersion=0)",
+            method="rpc:getTransaction(finalized,jsonParsed,"
+            f"maxSupportedTransactionVersion={MAX_SUPPORTED_TRANSACTION_VERSION})",
             retrieved_at=retrieved_at,
-            payload={"signature": s["signature"], "slot": tx["slot"]},
+            payload={"signature": s["signature"], "slot": tx["slot"],
+                     "transaction_version": version},
         )
         norm = normalize_transaction(tx, ev)
         failed += int(norm.failed)

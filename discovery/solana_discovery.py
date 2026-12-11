@@ -26,6 +26,11 @@ from discovery.core.evidence import Evidence, EvidenceSource
 from discovery.core.identity import Chain, WalletRef
 from discovery.core.solana_pump import normalize_transaction
 from discovery.core.solana_shadow import SolanaReadSource
+from discovery.core.solana_tx import (
+    MAX_SUPPORTED_TRANSACTION_VERSION,
+    UnreadableTransaction,
+    validate_transaction,
+)
 from discovery.store import DiscoveryStore
 
 SOLANA_MAX_LAG = timedelta(seconds=120)  # FD-15
@@ -34,15 +39,30 @@ MAX_PROMOTIONS_PER_RUN = 20
 MAX_WINDOW_TXS = 200
 
 
+GET_TRANSACTION_METHOD = (
+    "rpc:getTransaction(finalized,jsonParsed,"
+    f"maxSupportedTransactionVersion={MAX_SUPPORTED_TRANSACTION_VERSION})"
+)
+
+
 def _evidence(sig: str, slot: int, source_kind: EvidenceSource, retrieved_at: datetime,
-              fixture: bool) -> Evidence:
+              fixture: bool, version: object = "legacy") -> Evidence:
     return Evidence(
         source=EvidenceSource.FIXTURE if fixture else source_kind,
         stands_in_for=source_kind if fixture else None,
-        method="rpc:getTransaction(finalized,jsonParsed,maxSupportedTransactionVersion=0)",
+        method=GET_TRANSACTION_METHOD,
         retrieved_at=retrieved_at,
-        payload={"signature": sig, "slot": slot},
+        payload={"signature": sig, "slot": slot, "transaction_version": version},
     )
+
+
+def _read_tx(source: SolanaReadSource, signature: str) -> tuple[dict | None, object]:
+    """(tx, version). None = not yet available. Raises UnreadableTransaction when the
+    transaction exists but its version is unsupported or it fails validation."""
+    tx = source.get_transaction(signature)
+    if tx is None:
+        return None, None
+    return tx, validate_transaction(tx, signature)
 
 
 @dataclass
@@ -51,6 +71,7 @@ class IngestReport:
     inserted: int = 0
     duplicates: int = 0
     failed_txs: int = 0
+    unreadable_txs: int = 0
     unverified_events: int = 0
     coverage_complete: bool = False
     stopped_reason: str | None = None
@@ -102,13 +123,22 @@ def ingest_wallet(
             rep.failed_txs += 1
             processed.append(s)
             continue
-        tx = source.get_transaction(s["signature"])
+        try:
+            tx, version = _read_tx(source, s["signature"])
+        except UnreadableTransaction as exc:
+            # Exists at finalized but cannot be read: record it explicitly, emit no event,
+            # and mark this stream's coverage incomplete (it may have held a trade).
+            store.record_unreadable(Chain.SOLANA_MAINNET.value, s["signature"], skey,
+                                    exc.reason, s.get("slot"))
+            rep.unreadable_txs += 1
+            processed.append(s)
+            continue
         if tx is None:  # not yet retrievable at finalized: never skip past it
             rep.stopped_reason = "transaction_not_yet_finalized"
             reached = False
             break
         ev = _evidence(s["signature"], tx["slot"], EvidenceSource.SOLANA_RPC_FINALIZED, now,
-                       fixture)
+                       fixture, version)
         norm = normalize_transaction(tx, ev)
         rep.failed_txs += int(norm.failed)
         for e in norm.events:
@@ -124,7 +154,7 @@ def ingest_wallet(
         cursor = cp["cursor"]
     else:
         cursor = None
-    rep.coverage_complete = reached and rep.stopped_reason is None
+    rep.coverage_complete = reached and rep.stopped_reason is None and rep.unreadable_txs == 0
     if cursor is not None:
         rep.inserted, rep.duplicates = store.ingest(
             skey, rep.events, cursor,
@@ -185,13 +215,20 @@ def discover_after_leader_buy(
     obs = 0
     now = datetime.now(UTC)
     for s in in_window:
-        tx = source.get_transaction(s["signature"])
+        try:
+            tx, version = _read_tx(source, s["signature"])
+        except UnreadableTransaction as exc:
+            store.record_unreadable(Chain.SOLANA_MAINNET.value, s["signature"],
+                                    f"window|{leader_event.event_id}", exc.reason, s.get("slot"))
+            store.mark_window(leader_event.event_id, "INCOMPLETE", f"unreadable tx: {exc.reason}")
+            return WindowReport(leader_event.event_id, "INCOMPLETE", obs,
+                                f"unreadable tx: {exc.reason}")
         if tx is None:
             store.mark_window(leader_event.event_id, "INCOMPLETE", "tx not yet finalized")
             return WindowReport(leader_event.event_id, "INCOMPLETE", obs, "tx not finalized")
         norm = normalize_transaction(
             tx, _evidence(s["signature"], tx["slot"], EvidenceSource.SOLANA_RPC_FINALIZED, now,
-                          fixture))
+                          fixture, version))
         for e in norm.events:
             if (e.wallet != leader_event.wallet and e.instrument == leader_event.instrument
                     and e.opens_or_adds and e.extra.get("consistency") == "VERIFIED"):

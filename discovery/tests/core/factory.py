@@ -16,6 +16,7 @@ from discovery.core.solana_pump import (
     TOKEN_PROGRAM_ID,
     TRADE_EVENT_DISCRIMINATOR,
 )
+from discovery.core.solana_tx import UnreadableTransaction
 
 T0 = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 RETRIEVED = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
@@ -178,6 +179,7 @@ def pump_tx(
     extra_accounts=None,
     tx_index=-1,
     decimals=6,
+    version="legacy",
 ):
     data = base64.b64encode(
         encode_trade_event(
@@ -202,6 +204,10 @@ def pump_tx(
         f"Program {PUMP_PROGRAM_ID} consumed 50000 of 200000 compute units",
         f"Program {PUMP_PROGRAM_ID} success",
     ]
+    if version == 1:
+        # SIMD-0385 v1: compute budget lives in message.transactionConfig, so there are no
+        # ComputeBudget program instructions (and no ComputeBudget log lines).
+        logs = [ln for ln in logs if "ComputeBudget" not in ln]
     if truncate:
         logs = logs[:4] + ["Log truncated"]
     pre_b = [token_balance(user, mint, pre, decimals)] if pre is not None else []
@@ -210,13 +216,20 @@ def pump_tx(
         pre_b.append(token_balance(user, mint, acc[0], decimals, idx=2))
         post_b.append(token_balance(user, mint, acc[1], decimals, idx=2))
     sig = b58encode(hashlib.sha512(sig_label.encode()).digest())
-    return {
+    message: dict = {"accountKeys": [{"pubkey": user, "signer": True}]}
+    if version == 1:
+        message["transactionConfig"] = {"computeUnitLimit": 200_000, "heapSize": None,
+                                        "loadedAccountsDataSizeLimit": None,
+                                        "priorityFee": 5_000}
+    if version in (0, 1):
+        message["addressTableLookups"] = []
+    out = {
         "slot": slot,
         "blockTime": int(t.timestamp()),
         "txIndexInBlock": tx_index,
         "transaction": {
             "signatures": [sig],
-            "message": {"accountKeys": [{"pubkey": user, "signer": True}]},
+            "message": message,
         },
         "meta": {
             "err": err,
@@ -225,6 +238,9 @@ def pump_tx(
             "postTokenBalances": post_b,
         },
     }
+    if version != "legacy":
+        out["version"] = version
+    return out
 
 
 class FixtureSolanaSource:
@@ -235,6 +251,7 @@ class FixtureSolanaSource:
         self.by_address: dict[str, list[str]] = {}  # newest first
         self.accounts: dict[str, dict] = {}
         self.hidden: set[str] = set()
+        self.unreadable: dict[str, str] = {}  # signature -> reason (e.g. RPC -32015)
         self.calls: list[str] = []
 
     def add_tx(self, address: str, tx: dict) -> str:
@@ -267,6 +284,8 @@ class FixtureSolanaSource:
 
     def get_transaction(self, signature):
         self.calls.append("getTransaction")
+        if signature in self.unreadable:
+            raise UnreadableTransaction(signature, self.unreadable[signature])
         return None if signature in self.hidden else self.txs.get(signature)
 
     def get_account_info(self, address):

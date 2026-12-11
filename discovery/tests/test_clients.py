@@ -138,7 +138,9 @@ def test_solana_reader_uses_finalized_and_budget(tmp_path):
 
     def transport(url, payload):
         seen.append(payload)
-        return {"result": {"value": None} if payload["method"] == "getAccountInfo" else []}
+        m = payload["method"]
+        return {"result": {"value": None} if m == "getAccountInfo"
+                else None if m == "getTransaction" else []}
 
     r = SolanaRpcReader(budget, environ=HELIUS_ENV, transport=transport)
     r.get_signatures_for_address("A", before="b", until="u", limit=5000)
@@ -146,7 +148,7 @@ def test_solana_reader_uses_finalized_and_budget(tmp_path):
     r.get_account_info("acc")
     assert all(p["params"][1]["commitment"] == "finalized" for p in seen)
     assert seen[0]["params"][1]["limit"] == 1000
-    assert seen[1]["params"][1]["maxSupportedTransactionVersion"] == 0
+    assert seen[1]["params"][1]["maxSupportedTransactionVersion"] == 1
     assert budget.snapshot()["used_month"] == 3
 
 

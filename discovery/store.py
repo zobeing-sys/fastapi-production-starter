@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS builder_fill_links (
     evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id),
     PRIMARY KEY (chain, trade_ref, builder)
 );
+CREATE TABLE IF NOT EXISTS unreadable_transactions (
+    chain TEXT NOT NULL, signature TEXT NOT NULL, context TEXT NOT NULL,
+    slot INTEGER, reason TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (chain, signature, context)
+);
 CREATE TABLE IF NOT EXISTS optin_challenges (
     challenge_id TEXT PRIMARY KEY, handle TEXT NOT NULL, wallet_key TEXT NOT NULL,
     nonce TEXT NOT NULL UNIQUE, message TEXT NOT NULL, created_at REAL NOT NULL,
@@ -411,6 +417,27 @@ class DiscoveryStore:
             "SELECT l.*, v.source, v.effective_source, v.method, v.retrieved_at, v.payload_json "
             "FROM builder_fill_links l JOIN evidence v USING (evidence_id) "
             "WHERE chain = ? AND trade_ref = ?", (chain, trade_ref)))
+
+    def record_unreadable(self, chain: str, signature: str, context: str, reason: str,
+                          slot: int | None = None) -> None:
+        """Explicit record of a finalized transaction that could not be read. Never an event."""
+        now = _now_iso()
+        with self.tx() as db:
+            db.execute(
+                "INSERT INTO unreadable_transactions VALUES (?,?,?,?,?,?,?,1) "
+                "ON CONFLICT (chain, signature, context) DO UPDATE SET "
+                "reason = excluded.reason, last_seen = excluded.last_seen, "
+                "attempts = attempts + 1",
+                (chain, signature, context, slot, reason, now, now),
+            )
+
+    def unreadable_rows(self, context: str | None = None) -> list[dict]:
+        q = "SELECT * FROM unreadable_transactions"
+        args: tuple = ()
+        if context is not None:
+            q += " WHERE context = ?"
+            args = (context,)
+        return [dict(r) for r in self.db.execute(q + " ORDER BY first_seen", args)]
 
 
 def _now_iso() -> str:
