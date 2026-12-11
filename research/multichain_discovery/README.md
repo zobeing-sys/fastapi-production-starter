@@ -1,5 +1,8 @@
 # Multi-chain wallet discovery and copy-relationship intelligence (research prototype)
 
+> **Moved (V1.1 MVP):** the prototype package now lives in `discovery/core` and its tests in
+> `discovery/tests/core`. See `discovery/README.md`. Commands below use the new paths.
+
 **Status: isolated research prototype. Not integrated, not deployed, no migrations, no trading.**
 
 Standalone Python package (`mcd_proto`) that exercises the designs in the report
@@ -19,7 +22,7 @@ Standalone Python package (`mcd_proto`) that exercises the designs in the report
 Run (not part of the application's CI, which only collects `tests/`):
 
 ```bash
-python -m pytest -p no:cacheprovider research/multichain_discovery/tests
+python -m pytest -p no:cacheprovider discovery/tests/core
 python research/multichain_discovery/run_demo.py
 ```
 

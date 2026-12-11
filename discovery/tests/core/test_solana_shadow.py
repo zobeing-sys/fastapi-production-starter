@@ -2,11 +2,12 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
-from mcd_proto.checkpoints import CheckpointStore
-from mcd_proto.evidence import EvidenceSource
-from mcd_proto.identity import Chain, InstrumentRef, WalletRef
-from mcd_proto.solana_pump import normalize_transaction
-from mcd_proto.solana_shadow import (
+
+from discovery.core.checkpoints import CheckpointStore
+from discovery.core.evidence import EvidenceSource
+from discovery.core.identity import Chain, InstrumentRef, WalletRef
+from discovery.core.solana_pump import normalize_transaction
+from discovery.core.solana_shadow import (
     AssetAuthorization,
     ReplayFill,
     ReplayLedger,

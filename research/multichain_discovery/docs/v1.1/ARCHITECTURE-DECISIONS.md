@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **DRAFT, DOCUMENTATION ONLY.** Decision register for V1.1 research (MC-1..MC-7, then FD-1..FD-13 final research decisions, 2026-12-11). Nothing is implemented, deployed, merged or migrated. V1.1 implementation is **not started** |
+| Status | **DRAFT, DOCUMENTATION ONLY.** Decision register for V1.1 research (MC-1..MC-7, then FD-1..FD-16 final research decisions, 2026-12-11). Nothing is implemented, deployed, merged or migrated. V1.1 implementation is **not started** |
 | Decided by | Product owner (Hans), 2026-12-11 |
 | Relationship to the Master | Does **not** amend the Prompt 1 Master. Solana Shadow needs the separate Master amendment (`MASTER-AMENDMENT-DRAFT.md`) to be approved first. If this ADR and the Master disagree, the Master wins |
 | Untouched | Day-1 production, PR 24, Prompt 3 implementation and plan, ADR-001, all Alembic migrations |
@@ -46,6 +46,16 @@ Documentation only. These supersede nothing above; they close the questions MC-1
 | FD-11 | Never collect private keys | binding |
 | FD-12 | Never request **transaction** signatures (only an off-chain message signature may be requested) | binding |
 | FD-13 | If an INVO wallet cannot sign messages, require **official Involio confirmation** instead | binding |
+| FD-14 | Maximum **3 active challenges** per INVO handle **or** wallet (2026-12-11 11:19 UTC). 30-minute expiry, 90-day reverification, replay protection and no private-key collection preserved | binding |
+
+### Copy detection (offline research)
+
+| # | Decision | Register status |
+|---|---|---|
+| FD-15 | Copy-detection thresholds `copy-inference-0.1.0-provisional` approved **PROVISIONALLY FOR OFFLINE RESEARCH ONLY** (2026-12-11 11:22 UTC): HL lag 300 s, Solana 120 s, 30-day rolling window, ≥ 5 matches, STRONG ≥ 15 matches on ≥ 3 days, similarity ≥ 0.40 / ≥ 0.60, shift test p ≤ 0.05 / ≤ 0.01, asymmetry ≥ 0.30 / ≥ 0.60, crowd check required for STRONG, incomplete history → INSUFFICIENT_DATA, CONFIRMED only with direct allowlisted evidence. Restrictions: research/internal only; no public accusations or labels; no automatic Follow; no monitoring activation; no trading or Shadow activation; no production deployment. Full values: `COPY-DETECTION-THRESHOLDS.md`; validation: `VALIDATION-PROTOCOL.md` | provisional (offline research) |
+| FD-16 | Validation targets **provisionally approved for offline research** (2026-12-11 11:24 UTC): SUSPECTED max false-positive rate **1 %**, STRONGLY_SUPPORTED max **0.1 %**. Targets, **not achieved results**. Requirements: real, authorized public data; confidence intervals; sufficient sample sizes; crowd stress test; blinded independent review; **two successful campaigns**; U1-U11 before any user-facing classification; CONFIRMED only with direct allowlisted evidence; never automatically trigger Follow, monitoring, Shadow or real trading. **User-facing copy detection: NOT AUTHORIZED** | provisional (offline research) |
+
+FD-14 (max 3 active challenges per INVO handle or wallet), FD-8 (30-minute challenge expiry), FD-9/FD-10 (90-day reverification), replay protection and FD-11 (no private keys) are unchanged by FD-15.
 
 Consistency with this register: FD-11/FD-12 match AD-6 (no keys, no signing on our side). A verified INVO wallet link counts as `SIGNED_OWNERSHIP_PROOF` (or official-attestation) evidence in the shared identity model (AD-2, AD-9), with a 90-day `valid_until`; after expiry the link reverts to unverified.
 

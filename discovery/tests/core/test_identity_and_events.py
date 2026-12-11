@@ -1,10 +1,11 @@
 from decimal import Decimal
 
 import pytest
-from mcd_proto.events import Action, Direction
-from mcd_proto.evidence import EvidenceSource
-from mcd_proto.hyperliquid_normalizer import FillNormalizationError, normalize_fill
-from mcd_proto.identity import (
+
+from discovery.core.events import Action, Direction
+from discovery.core.evidence import EvidenceSource
+from discovery.core.hyperliquid_normalizer import FillNormalizationError, normalize_fill
+from discovery.core.identity import (
     Chain,
     IdentityError,
     InstrumentRef,

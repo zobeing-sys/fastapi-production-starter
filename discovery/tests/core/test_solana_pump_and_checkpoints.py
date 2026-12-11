@@ -2,11 +2,12 @@ import base64
 from decimal import Decimal
 
 import pytest
-from mcd_proto.checkpoints import CheckpointStore, hl_next_start_time, stream_key
-from mcd_proto.events import Action
-from mcd_proto.evidence import EvidenceSource
-from mcd_proto.hyperliquid_normalizer import normalize_fill
-from mcd_proto.solana_pump import (
+
+from discovery.core.checkpoints import CheckpointStore, hl_next_start_time, stream_key
+from discovery.core.events import Action
+from discovery.core.evidence import EvidenceSource
+from discovery.core.hyperliquid_normalizer import normalize_fill
+from discovery.core.solana_pump import (
     decode_trade_event,
     extract_trade_events,
     normalize_transaction,

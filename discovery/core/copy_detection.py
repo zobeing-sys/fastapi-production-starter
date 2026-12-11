@@ -5,7 +5,8 @@ user's own relationship to a source trader. To avoid a collision this module cal
 an ``ObservedCopyInference`` about two third-party wallets. It never creates, changes or reads
 a FomoCopy copy relationship.
 
-Method (all thresholds PROPOSED, policy ``copy-inference-0.1.0-proposed``, not approved):
+Method (policy ``copy-inference-0.1.0-provisional``: thresholds provisionally approved by the
+owner for OFFLINE RESEARCH ONLY, decision FD-15, 2026-12-11; not user-facing, FD-16):
 
 1. Entry matching: every follower OPEN / INCREASE / FLIP is matched to at most one leader
    entry on the SAME chain-qualified instrument, SAME direction, strictly BEFORE it, within
@@ -40,14 +41,14 @@ import math
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 
 from .events import ActivityEvent
 from .evidence import AUTHORITATIVE_ACTIVITY_SOURCES, Evidence, EvidenceSource
 from .identity import WalletRef
 
-POLICY_VERSION = "copy-inference-0.1.0-proposed"
+POLICY_VERSION = "copy-inference-0.1.0-provisional"  # FD-15: offline research only
 
 
 class CopyLabel(StrEnum):
@@ -91,6 +92,7 @@ class CopyPolicy:
         }
     )
     default_max_lag: timedelta = timedelta(seconds=120)
+    observation_window: timedelta = timedelta(days=30)  # FD-15 rolling window
     min_entries_each: int = 5
     null_shifts: int = 99
     # SUSPECTED
@@ -214,12 +216,21 @@ def infer_copy_relationship(
     policy: CopyPolicy | None = None,
     direct_evidence: Sequence[DirectEvidence] = (),
     population_events: dict[str, Sequence[ActivityEvent]] | None = None,
+    as_of: datetime | None = None,
 ) -> ObservedCopyInference:
     p = policy or CopyPolicy()
     if leader == follower:
         raise ValueError("leader and follower must differ")
-    L = [e for e in _usable(leader_events) if e.wallet == leader]
-    F = [e for e in _usable(follower_events) if e.wallet == follower]
+    all_times = [e.occurred_at for e in [*leader_events, *follower_events]]
+    if as_of is None:
+        as_of = max(all_times) if all_times else datetime.now(UTC)
+    window_start = as_of - p.observation_window
+
+    def in_window(events: Sequence[ActivityEvent]) -> list[ActivityEvent]:
+        return [e for e in _usable(events) if window_start <= e.occurred_at <= as_of]
+
+    L = [e for e in in_window(leader_events) if e.wallet == leader]
+    F = [e for e in in_window(follower_events) if e.wallet == follower]
 
     def max_lag_for(e: ActivityEvent) -> timedelta:
         return p.max_lag.get(e.instrument.chain.value, p.default_max_lag)
@@ -256,6 +267,8 @@ def infer_copy_relationship(
     rev_pairs, _ = _match(F, L, max_lag_for, is_entry)
 
     features: dict = {
+        "window_start": window_start.isoformat(),
+        "window_end": as_of.isoformat(),
         "leader_entries": len(l_entries),
         "follower_entries": len(f_entries),
         "matched_entries": len(pairs),
@@ -337,7 +350,7 @@ def infer_copy_relationship(
             if wkey in (leader.key, follower.key) or not evs:
                 continue
             alt = evs[0].wallet
-            alt_events = [e for e in _usable(evs) if e.wallet == alt]
+            alt_events = [e for e in in_window(evs) if e.wallet == alt]
             if sum(1 for e in alt_events if is_entry(e)) < p.min_entries_each:
                 continue
             eligible += 1

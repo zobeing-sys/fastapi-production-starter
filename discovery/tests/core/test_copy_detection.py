@@ -1,13 +1,13 @@
 from datetime import timedelta
 
-from mcd_proto.copy_detection import (
+from discovery.core.copy_detection import (
     CopyLabel,
     DirectEvidence,
     DirectEvidenceType,
     infer_copy_relationship,
 )
-from mcd_proto.evidence import EvidenceSource
-from mcd_proto.identity import Chain, WalletRef
+from discovery.core.evidence import EvidenceSource
+from discovery.core.identity import Chain, WalletRef
 
 from .factory import T0, evm_addr, fixture_evidence, perp_event, sol_addr
 
@@ -317,4 +317,16 @@ def test_unverified_events_are_excluded():
     for e in F:
         e.extra["consistency"] = "UNVERIFIED"
     r = infer_copy_relationship(LEADER, FOLLOWER, L, F, coverage_complete=True)
+    assert r.label is CopyLabel.INSUFFICIENT_DATA
+
+
+def test_observation_window_is_30_days_and_policy_is_provisional():
+    from discovery.core.copy_detection import POLICY_VERSION, CopyPolicy
+
+    assert POLICY_VERSION == "copy-inference-0.1.0-provisional"
+    assert CopyPolicy().observation_window == timedelta(days=30)
+    L, F = copy_cycles(LEADER, FOLLOWER, 20)
+    late = max(e.occurred_at for e in L + F) + timedelta(days=40)
+    r = infer_copy_relationship(LEADER, FOLLOWER, L, F, coverage_complete=True, as_of=late)
+    assert r.features["leader_entries"] == 0
     assert r.label is CopyLabel.INSUFFICIENT_DATA

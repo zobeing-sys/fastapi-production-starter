@@ -1,4 +1,4 @@
-from mcd_proto.evidence import (
+from discovery.core.evidence import (
     AppAddress,
     AppRegistry,
     AttributionLevel,
@@ -7,7 +7,7 @@ from mcd_proto.evidence import (
     TradeLinkRecord,
     assess_attribution,
 )
-from mcd_proto.solana_pump import KNOWN_PROTOCOL_PROGRAMS, PUMP_PROGRAM_ID
+from discovery.core.solana_pump import KNOWN_PROTOCOL_PROGRAMS, PUMP_PROGRAM_ID
 
 from .factory import fixture_evidence
 

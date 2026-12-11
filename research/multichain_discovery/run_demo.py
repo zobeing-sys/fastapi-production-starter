@@ -8,21 +8,20 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mcd_proto.copy_detection import infer_copy_relationship  # noqa: E402
-from mcd_proto.evidence import EvidenceSource  # noqa: E402
-from mcd_proto.solana_pump import normalize_transaction  # noqa: E402
-from mcd_proto.solana_shadow import ReplayLedger, resolve_token_identity  # noqa: E402
-
-from tests.factory import at, fixture_evidence  # noqa: E402
-from tests.test_copy_detection import (  # noqa: E402
+from discovery.core.copy_detection import infer_copy_relationship  # noqa: E402
+from discovery.core.evidence import EvidenceSource  # noqa: E402
+from discovery.core.solana_pump import normalize_transaction  # noqa: E402
+from discovery.core.solana_shadow import ReplayLedger, resolve_token_identity  # noqa: E402
+from discovery.tests.core.factory import at, fixture_evidence  # noqa: E402
+from discovery.tests.core.test_copy_detection import (  # noqa: E402
     FOLLOWER,
     LEADER,
     copy_cycles,
     unrelated_population,
 )
-from tests.test_solana_shadow import MINT, leader_tx, source_with_mint  # noqa: E402
+from discovery.tests.core.test_solana_shadow import MINT, leader_tx, source_with_mint  # noqa: E402
 
 
 def main() -> None:

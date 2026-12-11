@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 
-PKG = Path(__file__).resolve().parents[1] / "mcd_proto"
+PKG = Path(__file__).resolve().parents[1] / "discovery.core"
 REPO = Path(__file__).resolve().parents[3]
 
 FORBIDDEN_IMPORTS = {
@@ -79,7 +79,7 @@ def test_prototype_has_no_network_db_signing_or_app_imports():
 def test_application_does_not_import_the_prototype():
     for path in (REPO / "app").rglob("*.py"):
         text = path.read_text()
-        assert "mcd_proto" not in text and "multichain_discovery" not in text, path
+        assert "discovery.core" not in text and "multichain_discovery" not in text, path
 
 
 def test_no_migration_touches_prototype_tables():

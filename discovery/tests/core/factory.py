@@ -8,10 +8,10 @@ import struct
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from mcd_proto.events import ActivityEvent, SourceTxRef, classify
-from mcd_proto.evidence import Evidence, EvidenceSource
-from mcd_proto.identity import Chain, InstrumentRef, WalletRef, b58encode
-from mcd_proto.solana_pump import (
+from discovery.core.events import ActivityEvent, SourceTxRef, classify
+from discovery.core.evidence import Evidence, EvidenceSource
+from discovery.core.identity import Chain, InstrumentRef, WalletRef, b58encode
+from discovery.core.solana_pump import (
     PUMP_PROGRAM_ID,
     TOKEN_PROGRAM_ID,
     TRADE_EVENT_DISCRIMINATOR,
@@ -122,7 +122,7 @@ def encode_trade_event(
     creator_fee_bps=30,
     trailing=b"\x00" * 40,
 ) -> bytes:
-    from mcd_proto.identity import b58decode
+    from discovery.core.identity import b58decode
 
     fee = sol_amount * fee_bps // 10_000
     cfee = sol_amount * creator_fee_bps // 10_000
@@ -251,10 +251,19 @@ class FixtureSolanaSource:
         for s in sigs[start:]:
             if s == until:
                 break
-            out.append({"signature": s, "slot": self.txs[s]["slot"]})
+            tx = self.txs[s]
+            out.append({"signature": s, "slot": tx["slot"], "blockTime": tx.get("blockTime"),
+                        "err": tx["meta"].get("err")})
             if len(out) == limit:
                 break
         return out
+
+    def add_everywhere(self, tx: dict, *addresses: str) -> str:
+        """Index one transaction under several addresses (user, mint). Add oldest first."""
+        sig = ""
+        for a in addresses:
+            sig = self.add_tx(a, tx)
+        return sig
 
     def get_transaction(self, signature):
         self.calls.append("getTransaction")

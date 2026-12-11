@@ -3,8 +3,9 @@
 | Field | Value |
 |---|---|
 | Status | DESIGN AND DOCUMENTATION ONLY, 2026-12-11. Nothing merged, deployed, migrated or subscribed |
-| Owner decisions | MC-1..MC-7 and final research decisions FD-1..FD-13 (Hans, 2026-12-11), recorded in `ARCHITECTURE-DECISIONS.md` (decision register) |
+| Owner decisions | MC-1..MC-7 and final research decisions FD-1..FD-16 (Hans, 2026-12-11), recorded in `ARCHITECTURE-DECISIONS.md` (decision register) |
 | Implementation | **Not started.** No application code, migrations or deployment |
+| Copy detection | Thresholds (FD-15) and validation targets (FD-16) **provisional, offline research only**; targets are not achieved results. **User-facing copy detection: NOT AUTHORIZED** |
 | Preserved | Prompt 1 Master (amendment is a draft), Day-1 production, PR 24, Prompt 3 implementation/plan, no trading or signing, no production migrations |
 
 ## Deliverables
@@ -16,6 +17,8 @@
 | `MEMECOIN-RISK-POLICY.md` | `memecoin-risk-v0.1.0-proposed`: 16 checks, worst-of, unknown → blocked, CAUTION also blocks for memecoins, exits never blocked |
 | `FOMO-ACCESS-REQUEST.md` | Draft message to FOMO Labs Inc. (not sent): official builder addresses, other-chain fee accounts, authorized profile access, consent basis, usage terms |
 | `DISCOVERY-WORKER.md` | Independent read-only worker: pipeline, HL budget ≤ 60 weight/min and ≤ 30,000/day at P3, 0 user-specific WS subs, Solana budget, 0 Nansen, schema `discovery.*`, kill switch, tests |
+| `COPY-DETECTION-THRESHOLDS.md` | Observed Copy Inference thresholds, **provisionally approved for offline research only** (FD-15) |
+| `VALIDATION-PROTOCOL.md` | Real-data validation protocol (false positives, crowd effects) and evidence required before any user-facing classification |
 | `HELIUS-FREE-TIER.md` | Free tier is feasible for research at ≈ 40 % of 1M credits/month, internal cap 60 %, 4 req/s; no webhooks; not a production dependency |
 
 Research basis: `../REPORT.md`; prototype branch `claude/project-thread-89gswp` (59 tests).
@@ -54,6 +57,23 @@ Only items that would actually stop a V1.1 Discovery implementation (if and when
 | ID-9 | Involio confirmation channel for wallets that cannot sign messages (FD-13) | Depends on Involio answering the separate data-access request | INVO thread |
 
 Not dependencies for V1.1 Discovery: RB-1 (settled in principle; only gates Shadow), RB-11 (Shadow capital pool; Shadow not authorized), RB-12 (accepted history-depth limitation).
+
+## Unresolved blockers (status after FD-16, 2026-12-11)
+
+Only items still open. Settled or non-blocking: RB-1 (approved in principle, gates Solana Shadow only), RB-11 (Shadow capital; Shadow not authorized), RB-12 (accepted history-depth limit).
+
+| # | Blocker | Blocks | Owner |
+|---|---|---|---|
+| UB-1 | **Authorization to build the offline research tooling** (30-day window enforcement, population-baseline builder, placebo/crowd harness, campaign report). V1.1 implementation is not started, so no validation campaign can run | Validation campaigns 1 and 2 (U1) | Hans |
+| UB-2 | **An offline research environment with network access** to Hyperliquid public endpoints (`api.hyperliquid.xyz`, `stats-data.hyperliquid.xyz` are blocked in this cloud sandbox) | Real-data validation; RB-4 | Hans / environment |
+| UB-3 | RB-4 + RB-9: verify HL builder-fills files and capture golden mainnet fixtures | Trustworthy decoders; HL attribution | Engineering, after UB-2 |
+| UB-4 | RB-5, RB-6, RB-7: HL leader source, limiter integration (P3 vs separate IP), streamed coins | Discovery worker (not the offline campaigns, which run off-production) | Hans |
+| UB-5 | RB-8: Helius Free key | Any Solana real data (validation can start HL-only) | Hans |
+| UB-6 | RB-2: memecoin risk policy approval after calibration | Solana research replay beyond rejections | Hans |
+| UB-7 | RB-3: FOMO written answer (draft not yet sent, as far as recorded) | Verified FOMO attribution; any FOMO profile access | Hans → FOMO |
+| UB-8 | INVO: Involio answer (FD-13 path) and the verification message formats (ID-8) | INVO direct evidence; the positive set P1, so recall stays unknown until then | INVO thread / Involio |
+| UB-9 | RB-10: existing gates (Prompt 3 not authorized, PR 24 unmerged, production backup + role cutover). Only for anything touching production or migrations | Discovery worker deployment, `discovery` schema | Hans |
+| UB-10 | U1-U11 (`VALIDATION-PROTOCOL.md` Part B) | **Any** user-facing classification (NOT AUTHORIZED) | Hans + legal |
 
 ## Recommended next steps (after approvals)
 
