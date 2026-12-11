@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **DRAFT, DOCUMENTATION ONLY.** Records the owner decisions of 2026-12-11. Nothing is implemented, deployed, merged or migrated |
+| Status | **DRAFT, DOCUMENTATION ONLY.** Decision register for V1.1 research (MC-1..MC-7, then FD-1..FD-13 final research decisions, 2026-12-11). Nothing is implemented, deployed, merged or migrated. V1.1 implementation is **not started** |
 | Decided by | Product owner (Hans), 2026-12-11 |
 | Relationship to the Master | Does **not** amend the Prompt 1 Master. Solana Shadow needs the separate Master amendment (`MASTER-AMENDMENT-DRAFT.md`) to be approved first. If this ADR and the Master disagree, the Master wins |
 | Untouched | Day-1 production, PR 24, Prompt 3 implementation and plan, ADR-001, all Alembic migrations |
@@ -19,6 +19,35 @@
 | MC-5 | Maximum 10 Solana research wallets; do not consume the 10 HL monitoring slots | Separate registry `research_wallets` with a DB-enforced cap of 10 rows where `chain = solana` and `status = ACTIVE`. Never written to `trader_watchlist` / `trader_candidates` (their `0x` CHECK constraint already rejects Solana keys). The discovery worker opens **no** HL user-specific WebSocket subscription, so the HL "10 unique users per IP" WS limit stays fully available to the Watchlist |
 | MC-6 | Evidence-based SUSPECTED labels for Discovery only; never present correlation as confirmed copying | Observed Copy Inference output is internal to Discovery. Allowed labels in V1.1: `INSUFFICIENT_DATA`, `SIMILAR_ACTIVITY`, `COPY_RELATIONSHIP_SUSPECTED`, `COPY_RELATIONSHIP_STRONGLY_SUPPORTED` (statistical), `CONFIRMED_BY_DIRECT_EVIDENCE` (only with verified direct evidence). Not exposed to Base44 owners; not an input to Trader Score, Copyability or any Prompt 3 decision |
 | MC-7 | Helius: free-tier feasibility only; no paid service | `HELIUS-FREE-TIER.md`. Design fits inside Free (1M credits/month, 10 RPC req/s) with internal caps at about 60 % of it. No paid plan, no paid add-on, no Agent plan payment |
+
+## 1A. Final research decisions (owner, 2026-12-11 11:10 UTC)
+
+Documentation only. These supersede nothing above; they close the questions MC-1 left open.
+
+### Multi-chain
+
+| # | Decision | Register status |
+|---|---|---|
+| FD-1 | Solana Master Amendment M-1 approved **in principle, for V1.1 only** | RB-1 = `APPROVED_IN_PRINCIPLE_NOT_ACTIVE` |
+| FD-2 | The authoritative V1 Master (`docs/specs/PROMPT_1_MASTER.md`) is **not modified**. M-1 lives as a V1.1 document only | binding |
+| FD-3 | Solana discovery remains **READ ONLY** | binding |
+| FD-4 | Solana Shadow remains **NOT AUTHORIZED** (activation gate M-1 §A7 still applies in full) | binding |
+| FD-5 | Unknown memecoin risk remains **BLOCKED** | binding (memecoin policy itself still a proposal, RB-2) |
+| FD-6 | All Hyperliquid V1 controls preserved (Watchlist 10 / ADR-001, consent, Asset Risk v1.0.0 and certification, rate limits, D1-D9 / OD-1..OD-6 Shadow-only, no trading) | binding |
+
+### INVO / Involio (recorded here for completeness; detailed design is maintained in the INVO thread's V1.1-DESIGN.md)
+
+| # | Decision | Register status |
+|---|---|---|
+| FD-7 | Opt-in wallet verification design approved | approved (design) |
+| FD-8 | Verification challenge expires after **30 minutes** | binding |
+| FD-9 | Wallet/profile verification expires after **90 days** | binding |
+| FD-10 | Fresh verification required after expiry (no silent renewal) | binding |
+| FD-11 | Never collect private keys | binding |
+| FD-12 | Never request **transaction** signatures (only an off-chain message signature may be requested) | binding |
+| FD-13 | If an INVO wallet cannot sign messages, require **official Involio confirmation** instead | binding |
+
+Consistency with this register: FD-11/FD-12 match AD-6 (no keys, no signing on our side). A verified INVO wallet link counts as `SIGNED_OWNERSHIP_PROOF` (or official-attestation) evidence in the shared identity model (AD-2, AD-9), with a 90-day `valid_until`; after expiry the link reverts to unverified.
 
 ## 2. Derived architecture decisions
 
@@ -44,4 +73,4 @@
 
 ## 4. Open items (owner)
 
-See `README.md` section "Remaining blockers".
+See `README.md`: "Remaining blockers" (RB-1..RB-12) and "Genuine unresolved implementation dependencies".

@@ -1,9 +1,9 @@
-# DRAFT: Prompt 1 Master, Amendment M-1 (Multi-chain research and future Solana Shadow)
+# V1.1 Amendment M-1 to the Prompt 1 Master (Multi-chain research and future Solana Shadow)
 
 | Field | Value |
 |---|---|
-| Status | **DRAFT, NOT APPROVED, NOT ACTIVE.** Prepared at the product owner's request (decision MC-1, 2026-12-11). Approving this text does **not** activate Solana Shadow; activation is a separate decision gated by section A7 |
-| Amends | Prompt 1 Master (`docs/specs/PROMPT_1_MASTER.md`). The Master text itself is not edited; this amendment would be stored next to it, like ADR-001 Amendment 1 |
+| Status | **APPROVED_IN_PRINCIPLE_NOT_ACTIVE** for V1.1 only (owner decision FD-1, 2026-12-11). Solana discovery READ ONLY; Solana Shadow NOT AUTHORIZED; unknown memecoin risk BLOCKED. Activation still requires every item of section A7 |
+| Amends | Applies to V1.1 only. The authoritative V1 Master (`docs/specs/PROMPT_1_MASTER.md`) is **not modified** (FD-2) and remains authoritative for V1 |
 | Master §0 procedure | Recorded conflicts below are resolved by this amendment only after explicit owner approval |
 
 ## A0. CONFLICT_DETECTED records this amendment resolves
@@ -64,4 +64,4 @@ A trade is attributed to an application (for example FOMO) only when a per-trade
 Everything else in the Master, including §4 Base44 boundary, §11 Follow ≠ LIVE_AUTHORIZED, §13 Watchlist X/10 display, §17 Mainnet NEW OPEN rule, and the non-negotiable invariants.
 
 ---
-*Approval line (to be completed by the product owner only):* `Approved: ____ Date: ____ Scope: ____`
+*Approval record:* approved in principle by the product owner on 2026-12-11, scope V1.1 only, not active (FD-1). Activation requires a separate written decision after section A7 is met.
