@@ -1,6 +1,6 @@
 """Live-data check for the V1.1 Discovery MVP (read-only, isolated environment only).
 
-Does not change any code under test (discovery/ at e7f9a02). Every step is read-only:
+Does not change any code under test (discovery/ at ac82ca8). Every step is read-only:
 public Hyperliquid data and Solana JSON-RPC reads through Helius Free. Output is redacted so
 the Helius URL / API key can never be printed. Writes only to a local SQLite research file and
 to the throwaway local PostgreSQL that holds the shared rate-limit ledger.
@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-CODE_UNDER_TEST = "e7f9a02"
+CODE_UNDER_TEST = "ac82ca8"
 WORKDIR = Path(os.environ.get("DISCOVERY_LIVE_DIR", "/tmp/discovery-live"))
 EVIDENCE = WORKDIR / "evidence.jsonl"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -274,7 +274,8 @@ def solana(args) -> None:
                               max_pages=1)
             out["wallets"].append({
                 "wallet": w.key, "inserted": r.inserted, "duplicates": r.duplicates,
-                "failed_txs": r.failed_txs, "unverified_events": r.unverified_events,
+                "failed_txs": r.failed_txs, "unreadable_txs": r.unreadable_txs,
+                "unverified_events": r.unverified_events,
                 "coverage_complete": r.coverage_complete, "stopped": r.stopped_reason})
             buys = [e for e in st.events_for(w.key, since) if e.opens_or_adds]
             for e in buys[-args.max_windows:]:
@@ -287,6 +288,17 @@ def solana(args) -> None:
     except Exception as exc:  # network / provider error: still record budget evidence
         out.update(verdict="ERROR", error_type=type(exc).__name__, error=redact(str(exc))[:300])
     out["candidates"] = len(st.candidate_rows())
+    out["unreadable_transactions"] = [
+        {k: r[k] for k in ("signature", "slot", "reason", "context", "attempts")}
+        for r in st.unreadable_rows()]
+    out["events_by_transaction_version"] = {}
+    for w in st.research_wallets():
+        for e in st.events_for(w.key):
+            v = str(e.evidence.payload.get("transaction_version", "unrecorded"))
+            out["events_by_transaction_version"][v] = \
+                out["events_by_transaction_version"].get(v, 0) + 1
+    if out.get("verdict") == "PASS" and out["unreadable_transactions"]:
+        out["verdict"] = "PASS_WITH_UNREADABLE"  # recorded explicitly, coverage incomplete
     out["helius_budget"] = budget.snapshot()
     out["helius_usage_by_outcome"] = usage(st, "helius")
     emit("solana", out)
