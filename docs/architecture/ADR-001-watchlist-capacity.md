@@ -2,17 +2,19 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **ACCEPTED FOR V1 MVP** |
+| Status | **ACCEPTED FOR V1 MVP**, amended 2026-12-11 (Amendment 1, Section 13) |
 | Decision | Option A: global cap of 10 distinct wallets, one monitoring owner per wallet |
 | Decided by | Product owner |
 | Scope | FomoCopy V1 MVP only. Temporary policy. |
 | Implemented on | branch `fix/day1-critical-compliance` |
 | Supersedes | none |
+| Amendments | Amendment 1 (2026-12-11): FOLLOW offers signed monitoring consent |
 
 > **Relationship to the Prompt 1 Master.** This ADR records how the V1 MVP
 > implements the Master requirements listed below. It does **not** amend or
-> replace the Master. The Master document is not stored in this repository;
-> sections are referenced by number only. If this ADR and the Master ever
+> replace the Master. The Master is stored verbatim in
+> `docs/specs/PROMPT_1_MASTER.md` (Prompt 2B in `docs/specs/PROMPT_2B.md`).
+> Sections are referenced by number. If this ADR and the Master ever
 > disagree, the Master prevails until the product owner amends it
 > explicitly.
 >
@@ -54,7 +56,7 @@ A product decision was required on shared wallets. Option A was selected.
 | P1 | At most **10 distinct monitored wallets** globally, across all owners. |
 | P2 | **One monitoring owner per wallet** at any time. |
 | P3 | Each owner must give **explicit monitoring consent** for their own row. |
-| P4 | **FOLLOW does not authorize monitoring** (Master Section 11). |
+| P4 | **FOLLOW offers signed monitoring consent; it never grants consent, reserves a slot, activates monitoring or authorizes trading by itself** (Master Section 11, as implemented by Amendment 1, Section 13). |
 | P5 | **No silent eviction** of a wallet. |
 | P6 | **No automatic replacement** of a monitored wallet. |
 | P7 | A **RELEASING** wallet keeps its slot until **RELEASED**. |
@@ -113,7 +115,8 @@ Implementation: `app/services/trader_watchlist_service.py`
   ownership), no consent row is persisted.
 - One owner's grant, revocation or release never reads or writes another
   owner's row.
-- FOLLOW creates no watchlist row and grants no consent (Master Section 11).
+- FOLLOW creates no watchlist row and grants no consent. It only offers the
+  owner the signed consent step (Amendment 1, Section 13).
 
 ## 7. Duplicate-wallet handling
 
@@ -242,3 +245,60 @@ Revisit this ADR when any of these occur:
   affect execution, not just observation, and must be re-reviewed against
   Master Section 78.
 - The Prompt 1 Master is amended in Sections 11, 13, 57 or 78.
+
+## 13. Amendment 1 (2026-12-11): FOLLOW offers signed monitoring consent
+
+| Field | Value |
+| --- | --- |
+| Status | **ACCEPTED** by the product owner, 2026-12-11 |
+| Scope | V1 MVP. Documentation of existing behavior; no code change. |
+| Resolves | Master consistency item "Follow vs explicit monitoring consent" |
+
+### 13.1 Requirement being implemented
+
+- **Master Section 11.** FOLLOW must: create a Follow relationship, add the trader to MY TRADERS, default the trader to SHADOW, "request Watchlist slot if available", and begin Copyability evidence collection. FOLLOW must never place an order, authorize real capital or authorize every asset. FOLLOW != LIVE_AUTHORIZED.
+- **Prompt 2B Section 10.** FOLLOW must "allow/request future Watchlist monitoring slot". FOLLOW must not create an order, authorize trading capital, set LIVE_AUTHORIZED, authorize any asset, or activate Testnet or Mainnet.
+- **Prompt 2B Section 13.** Keep FOLLOWED and REAL_TIME_MONITORED separate.
+- **Master Section 78.** Invariant 2 (FOLLOW != TRADER LIVE AUTHORIZATION) and invariant 15 (uncertainty must never create new risk).
+
+### 13.2 Decision
+
+The Master's "request Watchlist slot if available" is implemented as follows:
+
+1. **FOLLOW** creates the Follow relationship (`INTENT_ONLY`), adds the trader to MY TRADERS and sets the trader state to FOLLOWED. For Prompt 3, the trader's copy mode defaults to SHADOW: simulation only, no real capital.
+2. **FOLLOW offers signed monitoring consent.** If capacity is available, the client presents the owner with the explicit monitoring-consent step immediately after Follow. If the Watchlist is full (global 10-wallet cap), the client shows `WATCHLIST X / 10` and offers explicit removal or replacement. It never evicts anyone silently.
+3. **Only the owner's signed v2 consent request** (`POST /watchlist/{wallet}/request` with `monitoring_authorized: true`) records consent and reserves a slot, in one transaction, under the global capacity lock (Sections 5, 6 and 9).
+4. **Activation stays worker-only.** The authoritative worker moves `REQUESTED → SUBSCRIBING → ACTIVE` (Master Section 57).
+
+FOLLOW must **not** automatically:
+
+- grant monitoring consent;
+- reserve a monitoring slot;
+- activate monitoring;
+- authorize trading (capital, LIVE_AUTHORIZED trader state, asset authorization, Testnet or Mainnet).
+
+UNFOLLOW keeps its existing behavior: it revokes only the identified owner's consent and moves that owner's entry to `RELEASING`. The slot is freed only at `RELEASED` (Section 8, Prompt 2B Section 11).
+
+### 13.3 Policies preserved
+
+The temporary global policy (P1 to P9) is unchanged:
+
+- at most 10 distinct monitored wallets;
+- one monitoring owner per wallet;
+- explicit owner consent;
+- no silent eviction and no automatic replacement;
+- RELEASING keeps its slot until RELEASED;
+- revocation stops new observations;
+- real trading disabled.
+
+### 13.4 Rationale
+
+- "Request" is satisfied by an immediate, explicit consent offer. Treating Follow itself as consent would infer consent from an unrelated action. That would contradict Section 4 ("consent is never inferred") and Master invariant 15.
+- Keeping FOLLOWED and REAL_TIME_MONITORED separate follows Prompt 2B Section 13.
+- SHADOW as the default copy mode follows Master Section 11 and Prompt 3 Section 13 ("FOLLOWED or SHADOW_ACTIVE traders may be evaluated in Shadow"). It has no financial effect. Shadow evaluation needs real-time events, so a trader becomes SHADOW_ACTIVE only once its wallet is monitored.
+
+### 13.5 Evidence required to close the Master item
+
+- Backend (existing tests): `test_follow_does_not_activate_monitoring` (`tests/test_trader_watchlist_integration.py`), `test_follow_without_watchlist_entry_never_activates_monitoring` (`tests/test_position_monitor_worker.py`), `test_unfollow_never_restores_consent_and_follow_never_grants_it` and `test_follow_and_slot_request_are_audited_without_secrets` (`tests/test_day1_discovery_lifecycle_audit.py`), plus the Section 9 consent and reservation tests.
+- Client: a recording or log of Follow → consent prompt → `REQUESTED` (owner consents), and Follow → prompt declined → no watchlist row.
+

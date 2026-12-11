@@ -1,0 +1,277 @@
+# FomoCopy V1: Shadow API Contract for Base44 (v1)
+
+| Field | Value |
+| --- | --- |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. Contract only; **not implemented** |
+| Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
+| Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
+
+**No endpoint exists yet.** Each endpoint below names the implementation batch that delivers it. This contract is for whoever
+builds the Base44 Shadow Lab UI. The backend stays authoritative (Master Section 4).
+
+### Approved Shadow-only decisions recorded in this contract (2026-12-11)
+| Decision | Value |
+| --- | --- |
+| Authorized Trading Capital | exactly **$100, $500 or $1,000** |
+| Allocation | STANDARD 10 units (default) or CUSTOM 8 units ($100 / 8 = $12.50) |
+| Override presets | **Base Unit** and **Fallback Max** |
+| Overrides per pending entry | at most **one explicit override** |
+| Every override | is audited; passes revalidation and every Risk Engine limit; never uses the Management Reserve automatically; never enables real trading |
+| Minimum order | never increased automatically to reach the $10 exchange minimum (strict round-down) |
+| Asset risk | RISK_UNKNOWN / RISK_HIGH / RISK_BLOCKED block new risk; RISK_CAUTION only under the caution controls (max one Base Unit, max one CAUTION position, no INCREASE, GOOD entry only, explicit label, separate statistics, never LIVE_AUTHORIZED automatically) |
+
+Spec basis: Prompt 3 §32 (server-side timer), §33 (override), §58 (Shadow Lab), §59 (new opportunity), §60 (timer failure UI),
+§61 (system health); Master §4 (Base44 runtime boundary), §30–34 (60-second override, T+60 revalidation, fallback).
+
+## 0. Rules for Base44
+
+1. **Base44 displays, the backend decides.** Base44 never computes eligibility, sizing, risk, countdown expiry or P&L. It
+   renders server fields.
+2. **The countdown is display only.** `seconds_remaining = max(0, timer_expires_at − server_time)`, using the two values from
+   the same response. Show it only while `countdown` is non-null. When a response has `countdown: null`, stop showing a
+   countdown immediately and show `display_status`.
+3. **Base44 being closed changes nothing.** Timers, revalidation, Shadow execution and reconciliation run on the backend.
+4. **Every response is labelled** `"mode": "SHADOW"`, `"simulated": true`, `"trading": "disabled"`. Base44 must show
+   **SHADOW** prominently (P3 §59).
+5. **Money** is a decimal string in USD (`"12.50"`). **Times** are ISO-8601 UTC from the database clock. **Ids** are UUID strings.
+6. **Polling:** every 2 s while the owner has an active pending entry, otherwise every 15 s. No websockets in v1.
+7. Base44 stores no secret other than the existing backend bearer token and owner-signing secret, both already used for the
+   Watchlist.
+
+## 1. Authentication (same scheme as the existing Watchlist routes)
+
+| Header | Value |
+|---|---|
+| `Authorization` | `Bearer <BACKEND_SERVICE_TOKEN>` (existing `verify_backend_bearer_token`) |
+| `X-Owner-Id` | owner id (max 50 chars, the same id used for Follow / Watchlist) |
+| `X-Owner-Timestamp` | Unix seconds; must be within 60 s of server time |
+| `X-Owner-Signature-Version` | `v2`. **Required on every Shadow route, including GET.** The legacy v1 is not accepted on `/shadow/*` |
+| `X-Owner-Signature` | hex HMAC-SHA256 with the Base44 signing secret over: `v2\nMETHOD\n/raw/path?raw_query\nowner_id\ntimestamp\nsha256_hex(raw_body)`. For GET the body hash is SHA-256 of zero bytes |
+| `X-Shadow-Contract` | `1` (optional; the server answers 400 `UNSUPPORTED_CONTRACT` for any other value) |
+
+All data is owner-scoped. Another owner's object returns **404** (never 403), so ids cannot be probed.
+
+## 2. Common response envelope and errors
+
+Success:
+```json
+{
+  "mode": "SHADOW",
+  "simulated": true,
+  "trading": "disabled",
+  "contract": 1,
+  "server_time": "2026-12-11T06:30:00.123Z",
+  "data": { }
+}
+```
+
+Error:
+```json
+{ "mode": "SHADOW", "error": { "code": "TIMER_EXPIRED", "message": "Pending entry timer has expired." } }
+```
+
+| HTTP | Codes |
+|---|---|
+| 400 | `UNSUPPORTED_CONTRACT`, `INVALID_JSON` |
+| 401 | missing or invalid bearer token |
+| 403 | `INVALID_OWNER_SIGNATURE` (bad, stale or v1 signature) |
+| 404 | `NOT_FOUND` |
+| 409 | `ENTRY_NOT_PENDING`, `TIMER_EXPIRED`, `OVERRIDE_ALREADY_RECEIVED`, `DUPLICATE_REQUEST_CONFLICT` |
+| 422 | `VALIDATION_ERROR`, `UNAPPROVED_CAPITAL_AMOUNT`, `UNAPPROVED_ALLOCATION_UNITS`, `AMOUNT_BELOW_EXCHANGE_MINIMUM`, `AMOUNT_ABOVE_AUTHORIZED_CAPITAL`, `UNKNOWN_PRESET`, `PRESET_NOT_AVAILABLE` |
+| 503 | `DATABASE_UNAVAILABLE`. The server fails closed: no write is accepted and Base44 must show "Backend unavailable" |
+
+**Idempotency:** every POST carries `client_request_id` (UUID). Repeating the same id with the same body returns the original
+result. The same id with a different body returns 409 `DUPLICATE_REQUEST_CONFLICT`.
+
+---
+
+## 3. Endpoints
+
+### 3.1 `GET /shadow/capital-configuration` (B2)
+```json
+"data": {
+  "configuration_id": "uuid",
+  "authorized_trading_capital": "100.00",
+  "allocation_mode": "STANDARD_10",
+  "allocation_units": 10,
+  "base_unit": "10.00",
+  "management_reserve": "10.00",
+  "normal_capacity": "90.00",
+  "auto_fallback_maximum": "25.00",
+  "max_simultaneous_positions": 3,
+  "auto_profile": "BEST_OPPORTUNITIES_ONLY",
+  "reserve_auto_use": false,
+  "capital_policy_version": "capital-v1.0.0",
+  "risk_policy_version": "risk-v1.0.0",
+  "effective_from": "2026-12-11T06:00:00Z",
+  "allowed_allocation_options": [
+    { "allocation_mode": "STANDARD_10", "allocation_units": 10, "default": true },
+    { "allocation_mode": "CUSTOM", "allocation_units": 8, "default": false }
+  ]
+}
+```
+If no configuration exists: `"data": null`, and Base44 shows the "Set up Shadow capital" screen.
+
+### 3.2 `POST /shadow/capital-configuration` (B2)
+An explicit owner action (P3 §7). It creates a new version; existing Shadow positions are not resized (P3 §9).
+```json
+{
+  "client_request_id": "uuid",
+  "authorized_trading_capital": "100.00",
+  "allocation_mode": "CUSTOM",
+  "allocation_units": 8,
+  "auto_profile": "BEST_OPPORTUNITIES_ONLY"
+}
+```
+- **201** with the same `data` shape as 3.1.
+- Reserve units, fallback %, max positions and risk limits are policy values. They are **not** accepted in the body (422 if sent).
+- `allocation_units` other than 10 (STANDARD_10) or 8 (CUSTOM) → 422 `UNAPPROVED_ALLOCATION_UNITS`.
+- `authorized_trading_capital` must be exactly `"100.00"`, `"500.00"` or `"1000.00"`. Any other value → 422 `UNAPPROVED_CAPITAL_AMOUNT`.
+- The approved combinations are $100 / 10, $100 / 8, $500 / 10 and $1,000 / 10. CUSTOM 8 units is approved for $100 only; $500 or $1,000 with 8 units → 422 `UNAPPROVED_ALLOCATION_UNITS`.
+
+### 3.3 `GET /shadow/lab/summary` (B5; capital block from B2)
+P3 §58 and §61, in one call:
+```json
+"data": {
+  "capital": { "...": "same fields as 3.1" },
+  "reserve": { "used": "0.00", "available": "10.00", "status": "AVAILABLE" },
+  "health": {
+    "global_health": "HEALTHY | WATCH | DEGRADED | SAFE_MODE | REQUIRES_REVIEW",
+    "backend": "OK", "database": "OK",
+    "hyperliquid_websocket": "LIVE", "source_signal": "LIVE",
+    "feed_freshness": "FRESH", "watchdog": "OK", "asset_risk_service": "AVAILABLE",
+    "clock_health": "VERIFIED", "reconciliation": "CONSISTENT",
+    "new_shadow_risk": "ENABLED | BLOCKED_SAFE_MODE | BLOCKED_RECONCILIATION | BLOCKED_STALE_SIGNAL | BLOCKED_RISK_LIMIT | BLOCKED_USER",
+    "last_good_sync": "2026-12-11T06:29:58Z"
+  },
+  "opportunities": {
+    "window": "today_utc",
+    "detected": 0, "eligible": 0, "would_copy": 0, "rejected": 0,
+    "too_late": 0, "signal_unreliable": 0, "asset_risk_blocked": 0,
+    "risk_blocked": 0, "concentration_blocked": 0, "unit_too_small": 0
+  },
+  "positions": {
+    "open_shadow_positions": 0, "mapped_traders": 0,
+    "asset_exposure": [ { "asset": "BTC", "direction": "LONG", "gross_notional": "20.00" } ],
+    "trader_attribution": [ { "trader_wallet": "0x…", "asset": "BTC", "notional": "10.00" } ]
+  },
+  "performance": {
+    "label": "SIMULATED",
+    "gross_pnl": "0.00", "estimated_fees": "0.00", "estimated_slippage": "0.00",
+    "net_pnl": "0.00", "max_drawdown": "0.00", "copy_fidelity": { "state": "INSUFFICIENT_DATA", "value": null }
+  }
+}
+```
+Health values come from the existing Global Health evaluation. Base44 must not recompute them. While `global_health` is `SAFE_MODE` or `REQUIRES_REVIEW`, the UI should show that new Shadow risk is blocked (P3 §61).
+
+### 3.4 `GET /shadow/pending-entries?status=active|terminal|all&limit=20&cursor=` (B3)
+Returns a list of 3.5 objects plus `next_cursor`. `active` = PENDING_ENTRY, USER_OVERRIDE_RECEIVED, REVALIDATING, AUTO_FALLBACK_READY.
+
+### 3.5 `GET /shadow/pending-entries/{pending_entry_id}` (B3)
+P3 §59 fields:
+```json
+"data": {
+  "pending_entry_id": "uuid",
+  "execution_intent_id": "uuid",
+  "status": "PENDING_ENTRY",
+  "display_status": "SHADOW · NEW OPPORTUNITY",
+  "countdown": { "timer_started_at": "2026-12-11T06:29:30.000Z", "timer_expires_at": "2026-12-11T06:30:30.000Z" },
+  "trader": { "wallet": "0x…", "display_name": "…" },
+  "asset": "BTC",
+  "direction": "LONG",
+  "asset_authorization": { "state": "LIVE_ELIGIBLE", "live_eligible_asset": true },
+  "asset_risk": { "state": "RISK_UNKNOWN", "coverage": "RISK_COVERAGE_INCOMPLETE", "evaluated_at": "…" },
+  "trader_score": { "state": "PROVISIONAL", "band": "MEDIUM", "value": null },
+  "copyability": { "state": "INSUFFICIENT_DATA", "band": null, "pending_data": ["real_execution_slippage"] },
+  "copy_quality": "MEDIUM",
+  "entry_quality": "GOOD",
+  "opportunity_rank": 1,
+  "risk_result": { "result": "PASS", "reasons": [] },
+  "base_unit": "10.00",
+  "auto_fallback_maximum": "25.00",
+  "allowed_presets": [ { "preset_id": "BASE_UNIT", "amount": "10.00" }, { "preset_id": "FALLBACK_MAX", "amount": "25.00" } ],
+  "user_override": null,
+  "live_eligible": false,
+  "live_ineligible_reasons": ["ASSET_RISK_UNKNOWN"],
+  "cancel_reason": null
+}
+```
+- `countdown` is non-null **only** in PENDING_ENTRY and USER_OVERRIDE_RECEIVED. In every other state it is `null`.
+- Scores below ESTABLISHED return `value: null` and a band only (P3 §16, no false precision).
+- A RISK_UNKNOWN / RISK_HIGH / RISK_BLOCKED asset never reaches a pending entry; it is rejected at decision time. A RISK_CAUTION entry (once the caution policy is active) has `display_status` `SHADOW · ASSET RISK CAUTION · NEW OPPORTUNITY`, offers only the `BASE_UNIT` preset, and reports `live_eligible: false`.
+
+**`display_status` mapping** (P3 §60). Base44 shows this text verbatim:
+
+| `status` | `display_status` | countdown |
+|---|---|---|
+| PENDING_ENTRY | `SHADOW · NEW OPPORTUNITY` (CAUTION asset: `SHADOW · ASSET RISK CAUTION · NEW OPPORTUNITY`) | shown |
+| USER_OVERRIDE_RECEIVED | `SHADOW · YOUR AMOUNT RECEIVED` | shown |
+| REVALIDATING | `SHADOW · REVALIDATING` | hidden |
+| AUTO_FALLBACK_READY | `SHADOW · EXECUTING SIMULATION` | hidden |
+| EXECUTED_SHADOW | `SHADOW · SIMULATED ENTRY OPENED` | hidden |
+| CANCELED_SIGNAL_UNRELIABLE | `ENTRY CANCELED · SIGNAL UNRELIABLE` | hidden |
+| CANCELED_ASSET_RISK_CHANGED | `ENTRY CANCELED · ASSET RISK CHANGED` | hidden |
+| CANCELED_ASSET_NOT_AUTHORIZED | `ENTRY CANCELED · ASSET NOT AUTHORIZED` | hidden |
+| CANCELED_SOURCE_CLOSED | `ENTRY CANCELED · SOURCE CLOSED` | hidden |
+| CANCELED_SOURCE_CHANGED | `ENTRY CANCELED · SOURCE CHANGED` | hidden |
+| CANCELED_TOO_LATE | `ENTRY CANCELED · TOO LATE` | hidden |
+| CANCELED_RISK | `ENTRY CANCELED · RISK LIMIT` | hidden |
+| CANCELED_UNIT_TOO_SMALL | `ENTRY CANCELED · BELOW EXCHANGE MINIMUM` | hidden |
+| EXPIRED | `ENTRY EXPIRED` | hidden |
+
+### 3.6 `POST /shadow/pending-entries/{pending_entry_id}/override` (B3)
+P3 §33. The server **records** the choice only. Execution happens later through the same revalidation and Risk Engine; the override never bypasses them.
+```json
+{
+  "client_request_id": "uuid",
+  "sizing_choice": "BASE_UNIT | PRESET | CUSTOM",
+  "preset_id": "FALLBACK_MAX",
+  "amount": "15.00",
+  "execute_now": false
+}
+```
+- `preset_id` only with PRESET (`BASE_UNIT` or `FALLBACK_MAX`); `amount` only with CUSTOM. `FALLBACK_MAX` is the configured Fallback Maximum (25% of capital); the Risk Engine may still reduce it. For a RISK_CAUTION entry only `BASE_UNIT` (or a CUSTOM amount ≤ one Base Unit) is accepted; otherwise 422 `PRESET_NOT_AVAILABLE`.
+- **202:** `{"status": "USER_OVERRIDE_RECEIVED", "accepted_amount_requested": "15.00", "final_amount": null}`. The final amount appears in 3.5 after revalidation; it may be lower (risk reduction) or cancelled.
+- Accepted only while `status = PENDING_ENTRY` and DB `now() < timer_expires_at`. A 59-second response counts.
+  - Otherwise 409 `TIMER_EXPIRED` or `ENTRY_NOT_PENDING`.
+  - **At most one explicit override per entry.** A second one → 409 `OVERRIDE_ALREADY_RECEIVED` (a retry with the same `client_request_id` and body is idempotent and returns the original 202).
+- CUSTOM `amount` < 10.00 → 422 `AMOUNT_BELOW_EXCHANGE_MINIMUM` (D1; it could never be filled). `amount` > authorized capital → 422 `AMOUNT_ABOVE_AUTHORIZED_CAPITAL`. Amounts above any risk allowance are reduced or blocked by the Risk Engine at revalidation, never silently exceeded.
+- `execute_now: true` asks the backend to revalidate immediately instead of waiting for T+60.
+- **Every override is auditable:** the backend writes an audit event (`USER_OVERRIDE_RECEIVED`) with owner id, entry id, choice, requested amount, request id and DB time. The final result (`USER_OVERRIDE_SIMULATED` or the cancellation reason) is linked to it.
+- **An override never bypasses safety:** it passes Asset Authorization, Asset Risk, signal validation, Entry Quality, Order Normalization and the Risk Engine at revalidation (Prompt 3 §33). It never draws on the Management Reserve and never enables real trading. The result is a SHADOW simulation only.
+
+### 3.7 `GET /shadow/opportunities?outcome=ACCEPTED|REJECTED&reason=&from=&to=&limit=&cursor=` (B2)
+The Accepted/Rejected Opportunity Ledger (P3 §53). Each item has `execution_intent_id`, `decision_timestamp`, trader, asset, direction, `outcome`, `reject_reason_code` (§53 codes), sizing (target, final, `szDecimals` rounding record), the five policy versions, `live_eligible` and `live_ineligible_reasons`.
+
+### 3.8 `GET /shadow/positions?status=open|closed` and `GET /shadow/positions/{id}` (B4)
+Per position:
+- `asset`, `direction`, `status` (Master §69 states), `gross_notional`, `simulated_entry_price`, `sizing_source` (BASE_UNIT / USER_OVERRIDE / AUTO_FALLBACK);
+- `mappings[]` with trader wallet, attribution size and notional, `mapping_status`, `last_mirrored_event_at`, `deferred_reduction_notional` (D1);
+- `fills[]`, each labelled `SIMULATED`, with fee, slippage and `simulated_execution_at` (T3);
+- `exit_below_minimum_unverified` flag.
+
+### 3.9 `GET /shadow/performance?window=today_utc|7d|30d|all` (B5)
+P3 §56. All values carry `"label": "SIMULATED"`. Copy Fidelity is reported separately from P&L.
+
+### 3.10 `GET /shadow/traders` and `POST /shadow/traders/{wallet}/pause` / `/resume` (B2; follows ADR-001 Amendment 1)
+- Per followed trader: `trader_state` (Master §12), `shadow_active` (true when monitored), `new_risk_paused`, `live_authorized` (always false in Day 2).
+- Pause/resume body: `{"client_request_id": "uuid"}`. Pause sets `NEW_RISK_PAUSED`: no new OPEN / INCREASE, while REDUCE / FULL_CLOSE keep mirroring.
+
+---
+
+## 4. Decisions previously open in this contract (closed 2026-12-11)
+- **A1** Authorized capital: $100, $500 or $1,000 only.
+- **A2** Override presets: Base Unit and Fallback Max.
+- **A3** One explicit override per pending entry.
+- 3.10 follows ADR-001 Amendment 1: Follow defaults the trader to SHADOW and offers signed monitoring consent; it never grants consent, reserves a slot, activates monitoring or authorizes trading.
+
+## 5. Delivery by batch
+
+Batches: B1 decision foundations · B2 Decision Engine · B3 Pending Entry and 60 s timer · B4 Shadow executor and ledger · B5 health, alerts and Shadow Lab API.
+| Batch | Endpoints |
+|---|---|
+| B1 | none (engine + tables only) |
+| B2 | 3.1, 3.2, 3.7, 3.10 |
+| B3 | 3.4, 3.5, 3.6 |
+| B4 | 3.8 |
+| B5 | 3.3 (full), 3.9 |
