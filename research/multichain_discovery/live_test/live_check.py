@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import os
 import re
@@ -25,7 +26,7 @@ import time
 import traceback
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
@@ -38,8 +39,11 @@ SOL_PACE_S = 0.35  # <= ~2.9 requests/s, under the 4 rps Discovery cap and Heliu
 
 
 # ----------------------------------------------------------------------------- safety
+_EXTRA_SECRETS: set[str] = set()  # raw / cleaned Helius input that never went to the env
+
+
 def _secrets() -> list[str]:
-    out = []
+    out = [s for s in _EXTRA_SECRETS if s]
     url = os.environ.get("HELIUS_RPC_URL", "")
     if url:
         out.append(url)
@@ -57,6 +61,138 @@ def redact(text: str) -> str:
     text = re.sub(r"(api[-_]?key=)[^&\s\"']+", r"\1[REDACTED]", text, flags=re.I)
     return re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                   "[REDACTED-UUID]", text, flags=re.I)
+
+
+# ----------------------------------------------------------------------------- Helius URL
+HELIUS_MAINNET_HOST = "mainnet.helius-rpc.com"
+_PASTE_MARKERS = ("\x1b[200~", "\x1b[201~")  # terminal bracketed-paste wrappers
+_KEY_RE = re.compile(r"[A-Za-z0-9-]+")
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+_CHAR_NAMES = {"\t": "tab", "\r": "carriage return", "\n": "newline", " ": "space",
+               "\x1b": "escape"}
+
+
+def inspect_helius_url(raw: str | None) -> dict:
+    """Validate a pasted Helius RPC URL WITHOUT revealing it.
+
+    Only bracketed-paste markers and surrounding whitespace are removed (reported as
+    ``trimmed``). Anything else that is wrong is reported and the URL is rejected. The returned
+    summary never contains the key: only its length and shape. ``clean`` holds the usable URL
+    for the caller and must never be printed.
+    """
+    res: dict = {"ok": False, "problems": [], "trimmed": False, "host": None,
+                 "key_length": 0, "key_shape": "missing", "clean": None}
+    if raw is None or raw == "":
+        res["problems"].append("empty")
+        return res
+    if not isinstance(raw, str):
+        res["problems"].append("not text")
+        return res
+    _EXTRA_SECRETS.add(raw)
+    _EXTRA_SECRETS.add(repr(raw)[1:-1])
+    tail = raw.split("api-key", 1)[1] if "api-key" in raw else ""
+    _EXTRA_SECRETS.update(t for t in re.findall(r"[A-Za-z0-9-]{8,}", tail))
+    s = raw
+    for m in _PASTE_MARKERS:
+        s = s.replace(m, "")
+    s = s.strip(" \t\r\n\v\f")
+    res["trimmed"] = s != raw
+    bad = sorted({_CHAR_NAMES.get(c, f"control U+{ord(c):04X}") for c in s
+                  if ord(c) < 0x21 or ord(c) == 0x7F})
+    if bad:
+        res["problems"].append("contains whitespace/control characters inside: " + ", ".join(bad))
+    if any(ord(c) > 0x7E for c in s):
+        res["problems"].append("contains non-ASCII characters (e.g. invisible zero-width "
+                               "characters from copy/paste)")
+    if res["problems"]:
+        return res
+    try:
+        u = urlparse(s)
+        port = u.port
+    except ValueError:
+        res["problems"].append("not a valid URL")
+        return res
+    res["host"] = u.hostname
+    if u.scheme != "https":
+        res["problems"].append("must start with https://")
+    if u.hostname != HELIUS_MAINNET_HOST:
+        res["problems"].append(f"host must be {HELIUS_MAINNET_HOST} (Solana mainnet)")
+    if u.username or u.password:
+        res["problems"].append("must not contain user:password@")
+    if port not in (None, 443):
+        res["problems"].append("unexpected port")
+    if u.path not in ("", "/"):
+        res["problems"].append("unexpected path (expected https://mainnet.helius-rpc.com/?api-key=...)")
+    if u.fragment:
+        res["problems"].append("unexpected #fragment")
+    params = parse_qsl(u.query, keep_blank_values=True)
+    keys = [v for k, v in params if k == "api-key"]
+    if [k for k, _ in params if k != "api-key"]:
+        res["problems"].append("unexpected query parameters (only api-key is allowed)")
+    if len(keys) != 1:
+        res["problems"].append("exactly one api-key=... parameter is required")
+    else:
+        key = keys[0]
+        _EXTRA_SECRETS.add(key)
+        res["key_length"] = len(key)
+        if not key or not _KEY_RE.fullmatch(key):
+            res["key_shape"] = "invalid" if key else "missing"
+            res["problems"].append("api-key is empty or has unexpected characters")
+        else:
+            res["key_shape"] = "uuid" if _UUID_RE.fullmatch(key) else "other"
+    if not res["problems"]:
+        res["ok"] = True
+        res["clean"] = s
+        _EXTRA_SECRETS.add(s)
+    return res
+
+
+def public_summary(info: dict) -> dict:
+    return {k: info[k] for k in ("ok", "problems", "trimmed", "host", "key_length", "key_shape")}
+
+
+def obtain_helius_url(prompt=None, attempts: int = 3, out=print) -> str | None:
+    """Use HELIUS_RPC_URL from the environment if valid, else ask (hidden) up to ``attempts``
+    times. Returns the cleaned URL, or None. Never prints the URL or key."""
+    if prompt is None:
+        try:  # hidden input needs a real terminal; never fall back to echoing input
+            with open("/dev/tty"):
+                pass
+        except OSError:
+            prompt = None
+        else:
+            prompt = getpass.getpass
+    env = os.environ.get("HELIUS_RPC_URL")
+    if env is not None:
+        info = inspect_helius_url(env)
+        if info["ok"]:
+            out(json.dumps({"helius_url_source": "environment", **public_summary(info)}))
+            return info["clean"]
+        out(json.dumps({"helius_url_source": "environment", **public_summary(info),
+                        "action": "ignored; please paste it again"}))
+        os.environ.pop("HELIUS_RPC_URL", None)
+    if prompt is None:
+        out(json.dumps({"helius_url_source": "none",
+                        "problems": ["no terminal for hidden input; run this in a terminal"]}))
+        return None
+    for i in range(attempts):
+        try:
+            raw = prompt("Paste your Helius Free MAINNET RPC URL (hidden, not saved): ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        info = inspect_helius_url(raw)
+        out(json.dumps({"helius_url_source": f"hidden input (attempt {i + 1})",
+                        **public_summary(info)}))
+        if info["ok"]:
+            return info["clean"]
+    return None
+
+
+def auth_hint(error_text: str) -> str | None:
+    if "RPC HTTP 401" in error_text or "RPC HTTP 403" in error_text:
+        return ("Helius rejected the API key. Copy a fresh mainnet RPC URL from the Helius "
+                "dashboard, run `unset HELIUS_RPC_URL`, and rerun.")
+    return None
 
 
 def emit(step: str, result: dict) -> None:
@@ -137,7 +273,7 @@ def preflight(_args) -> None:
         "isolation_problems": isolation_problems(),
         "inputs_present": {
             "HELIUS_RPC_URL": bool(os.environ.get("HELIUS_RPC_URL")),
-            "HELIUS_RPC_URL_https": os.environ.get("HELIUS_RPC_URL", "").startswith("https://"),
+            "HELIUS_RPC_URL_valid": inspect_helius_url(os.environ.get("HELIUS_RPC_URL"))["ok"],
             "HELIUS_PLAN_MONTHLY_CREDITS": os.environ.get("HELIUS_PLAN_MONTHLY_CREDITS"),
             "DATABASE_URL_local": _host(os.environ.get("DATABASE_URL", "")) in LOCAL_HOSTS,
             "HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE":
@@ -240,10 +376,12 @@ def solana(args) -> None:
     require_safe("solana")
     if os.environ.get("HELIUS_PLAN_MONTHLY_CREDITS") != "1000000":
         stop("solana", "set HELIUS_PLAN_MONTHLY_CREDITS=1000000 only if your Helius plan is Free")
-    if not os.environ.get("HELIUS_RPC_URL", "").startswith("https://"):
-        stop("solana", "HELIUS_RPC_URL missing or not https")
     if len(args.wallet) > 10:
         stop("solana", "at most 10 research wallets")
+    url = obtain_helius_url()  # validated BEFORE any RPC request
+    if not url:
+        stop("solana", "no valid Helius mainnet RPC URL (see the problems listed above)")
+    os.environ["HELIUS_RPC_URL"] = url  # cleaned value, for this process only
     from discovery.budget import BudgetDenied, HeliusCreditBudget
     from discovery.clients import solana_rpc
     from discovery.clients.hyperliquid import ProviderThrottled
@@ -287,6 +425,9 @@ def solana(args) -> None:
         out.update(verdict="STOP_FAIL_CLOSED", reason=str(exc))
     except Exception as exc:  # network / provider error: still record budget evidence
         out.update(verdict="ERROR", error_type=type(exc).__name__, error=redact(str(exc))[:300])
+        hint = auth_hint(str(exc))
+        if hint:
+            out.update(verdict="STOP_AUTH", hint=hint)
     out["candidates"] = len(st.candidate_rows())
     out["unreadable_transactions"] = [
         {k: r[k] for k in ("signature", "slot", "reason", "context", "attempts")}
@@ -327,6 +468,14 @@ def summary(_args) -> None:
     })
 
 
+def check_helius_url(_args) -> None:
+    url = obtain_helius_url()
+    emit("check-helius-url", {"verdict": "PASS" if url else "STOP",
+                              "note": "format check only; no RPC request was made"})
+    if not url:
+        sys.exit(3)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -346,6 +495,7 @@ def main() -> None:
     p.add_argument("--max-windows", type=int, default=3)
     p.set_defaults(fn=solana)
     sub.add_parser("summary").set_defaults(fn=summary)
+    sub.add_parser("check-helius-url").set_defaults(fn=check_helius_url)
     args = ap.parse_args()
     try:
         args.fn(args)

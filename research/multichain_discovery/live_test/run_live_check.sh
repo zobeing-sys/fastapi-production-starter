@@ -5,6 +5,7 @@
 #   bash research/multichain_discovery/live_test/run_live_check.sh setup
 #   bash research/multichain_discovery/live_test/run_live_check.sh hl  <HL_WALLET_0x...>
 #   bash research/multichain_discovery/live_test/run_live_check.sh sol <SOL_WALLET> [<SOL_WALLET> ...]
+#   bash research/multichain_discovery/live_test/run_live_check.sh check-helius   (no RPC call)
 #   bash research/multichain_discovery/live_test/run_live_check.sh summary
 #   bash research/multichain_discovery/live_test/run_live_check.sh cleanup
 set -euo pipefail
@@ -29,11 +30,9 @@ export HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE=600   # Day-1 shared budget (docs:
 unset MIGRATION_DATABASE_URL DB_OWNER_ROLE DB_RUNTIME_ROLE NANSEN_API_KEY || true
 
 need_helius() {
-  if [[ -z "${HELIUS_RPC_URL:-}" ]]; then
-    echo "Paste your Helius Free RPC URL (input hidden, not saved):"
-    read -rs HELIUS_RPC_URL; echo
-    export HELIUS_RPC_URL
-  fi
+  # The URL itself is asked for (hidden, via getpass) and validated by live_check.py before
+  # any RPC request. A HELIUS_RPC_URL already in the environment is validated too and is
+  # ignored (re-asked) if malformed. Nothing is echoed or written to disk.
   export HELIUS_PLAN_MONTHLY_CREDITS=1000000   # only true if your Helius plan is Free
 }
 
@@ -70,6 +69,9 @@ case "${1:-}" in
     args=(); for w in "$@"; do args+=(--wallet "$w"); done
     "$PY" "$CHECK" solana "${args[@]}"
     ;;
+  check-helius)
+    "$PY" "$CHECK" check-helius-url
+    ;;
   summary)
     "$PY" "$CHECK" summary
     echo "Evidence file: $DISCOVERY_LIVE_DIR/evidence.jsonl (secrets redacted)"
@@ -79,5 +81,5 @@ case "${1:-}" in
     rm -rf "$DISCOVERY_LIVE_DIR"
     echo "Scratch database and local research files removed."
     ;;
-  *) sed -n 2,11p "$0"; exit 2 ;;
+  *) sed -n 2,12p "$0"; exit 2 ;;
 esac
