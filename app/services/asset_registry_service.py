@@ -20,6 +20,7 @@ from app.models.asset_registry import (
     initial_risk_coverage,
 )
 from app.services.asset_risk_coverage import audit_asset_event
+from app.services.asset_risk_policy import CERTIFIED_COVERAGE_STATUSES
 
 APPROVED = frozenset({"BTC", "ETH", "SOL"})
 
@@ -289,7 +290,7 @@ def get_mainnet_eligibility(
     if not isinstance(coverage, dict):
         return "BLOCKED_INCOMPLETE_COVERAGE"
 
-    if coverage.get("status") != "RISK_COVERAGE_COMPLETE":
+    if coverage.get("status") not in CERTIFIED_COVERAGE_STATUSES:
         return "BLOCKED_INCOMPLETE_COVERAGE"
 
     return "FOUNDATION_ONLY_TRADING_DISABLED"

@@ -85,6 +85,8 @@ Official Pre-Deploy constraints that match this starter:
 
 Do **not** put `alembic upgrade head` in the Dockerfile `CMD` or FastAPI lifespan.
 
+**FomoCopy production:** migrations use `MIGRATION_DATABASE_URL` (required when `ENVIRONMENT=production`, and it must be a different role from `DATABASE_URL`). Because a Pre-Deploy Command receives the API's variables, run migrations from a separate one-off migrate service instead; see `docs/operations/postgres-role-separation.md`.
+
 ## Recovery if Pre-Deploy fails
 
 1. Open the failed deployment logs (pre-deploy step).

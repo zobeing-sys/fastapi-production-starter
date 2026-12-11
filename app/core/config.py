@@ -1,9 +1,9 @@
+import re
 from functools import lru_cache
 from typing import Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 AllowedEnvironment = Literal["development", "production", "test"]
 
@@ -36,6 +36,7 @@ WEAK_JWT_SECRETS = frozenset(
 
 MIN_PRODUCTION_JWT_SECRET_LENGTH = 32
 MIN_BACKEND_SERVICE_TOKEN_LENGTH = 32
+ROLE_NAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 watchlist_signing_secret: str = ""
 
 class Settings(BaseSettings):
@@ -52,9 +53,22 @@ class Settings(BaseSettings):
     environment: AllowedEnvironment = "development"
     debug: bool = False
 
+    # Runtime connection (API and workers). In production this is the
+    # least-privileged runtime role, never the object owner.
     database_url: str = Field(min_length=1)
     database_ssl_mode: AllowedSslMode = "prefer"
     database_ssl_rootcert: str = ""
+
+    # Alembic / operator connection (MIGRATION_DATABASE_URL). Required in
+    # production; outside production Alembic falls back to DATABASE_URL.
+    migration_database_url: str = ""
+    # Role that owns every schema object (DB_OWNER_ROLE). When set, the
+    # migration connection runs `SET ROLE <owner>` so objects it creates are
+    # owned by the NOLOGIN owner role, not by the login migration role.
+    db_owner_role: str = ""
+    # Runtime role (DB_RUNTIME_ROLE). When set, Alembic re-applies the
+    # runtime grants after every upgrade (app/db/privileges.py).
+    db_runtime_role: str = ""
 
     jwt_secret: str = Field(min_length=1)
     jwt_algorithm: str = "HS256"
@@ -120,6 +134,33 @@ class Settings(BaseSettings):
             )
 
         return algorithm
+
+    @field_validator("db_owner_role", "db_runtime_role")
+    @classmethod
+    def role_name_must_be_simple(cls, value: str) -> str:
+        role = value.strip()
+        if role and not ROLE_NAME_PATTERN.fullmatch(role):
+            raise ValueError(
+                "Database role names must match ^[a-z_][a-z0-9_]{0,62}$")
+        return role
+
+    @property
+    def migration_url(self) -> str:
+        """URL Alembic and operator tools use (never the runtime role in prod)."""
+        url = self.migration_database_url.strip()
+        if url:
+            if self.environment == "production" and (
+                _url_user(url) == _url_user(self.database_url)
+            ):
+                raise ValueError(
+                    "MIGRATION_DATABASE_URL and DATABASE_URL must use different "
+                    "database roles in production")
+            return url
+        if self.environment == "production":
+            raise ValueError(
+                "MIGRATION_DATABASE_URL is required in production: migrations "
+                "must not run with the runtime DATABASE_URL")
+        return self.database_url
 
     @field_validator("database_url")
     @classmethod
@@ -188,6 +229,15 @@ class Settings(BaseSettings):
                 )
 
         return self
+
+
+def _url_user(raw: str) -> str | None:
+    from sqlalchemy.engine.url import make_url
+
+    try:
+        return make_url(raw.strip()).username
+    except Exception:
+        return None
 
 
 @lru_cache

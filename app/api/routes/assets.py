@@ -235,3 +235,127 @@ def get_asset_risk_events(
         "count": len(data),
         "trading": "disabled",
     }
+
+
+@router.get(
+    "/{asset_id}/risk-gate",
+    summary="Per-asset Asset Risk gate decision (evidence only)",
+)
+def get_asset_risk_gate(
+    asset_id: str,
+    request: Request,
+    action: str = Query(default="NEW_OPEN_LIVE"),
+) -> dict[str, Any]:
+    """Read-only. Separate from Global Health: a healthy Asset Risk service
+    never implies that this asset is safe. Execution stays disabled."""
+    from uuid import UUID
+
+    from app.services.asset_risk_gate import ACTIONS, evaluate_asset_risk_gate
+
+    if action not in ACTIONS:
+        raise HTTPException(status_code=422, detail="Unknown action")
+    try:
+        key = UUID(asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Asset not found") from exc
+    with request.app.state.engine.connect() as connection:
+        decision = evaluate_asset_risk_gate(connection, asset_id=key, action=action)
+    if action not in ("REDUCE", "FULL_CLOSE", "RECOVERY_CLOSE", "RECONCILIATION") and (
+        "asset_not_registered" in decision.get("reasons", [])
+    ):
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return {"gate": serialize_value(decision), "trading": "disabled"}
+
+
+@router.get(
+    "/{asset_id}/risk-evidence/latest",
+    summary="Latest Asset Risk evidence snapshot (what a reviewer signs)",
+)
+def get_latest_risk_evidence(asset_id: str, request: Request) -> dict[str, Any]:
+    """Read-only. Returns the snapshot id and content hash a reviewer must
+    sign, the stored checks and the server's own evaluation of them."""
+    from uuid import UUID
+
+    from app.services.asset_risk_certification import (
+        critical_evidence_status,
+        latest_snapshot,
+    )
+    from app.services.asset_risk_policy import (
+        MAINNET,
+        RISK_POLICY_VERSION,
+        SHADOW,
+        policy_approved_for,
+    )
+    from app.services.asset_risk_reviewers import db_now
+
+    try:
+        key = UUID(asset_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Asset not found") from exc
+    with request.app.state.engine.connect() as connection:
+        snapshot = latest_snapshot(connection, key)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="No evidence snapshot")
+        evidence = critical_evidence_status(connection, key, db_now(connection))
+    return {
+        "asset_id": str(key),
+        "snapshot_id": snapshot["id"],
+        "snapshot_sha256": snapshot["content_sha256"],
+        "policy_version": RISK_POLICY_VERSION,
+        "approved_scopes": [s for s in (SHADOW, MAINNET)
+                            if policy_approved_for(s, RISK_POLICY_VERSION)],
+        "collected_at": serialize_value(snapshot["collected_at"]),
+        "expires_at": serialize_value(snapshot["expires_at"]),
+        "producer": snapshot["producer"],
+        "checks": snapshot["checks"],
+        "critical_evidence_sufficient": evidence["sufficient"],
+        "critical_evidence_missing": evidence["missing"],
+        "trading": "disabled",
+    }
+
+
+@router.post(
+    "/{asset_id}/risk-reviews",
+    summary="Submit a reviewer-signed Asset Risk decision",
+)
+async def post_signed_risk_review(asset_id: str, request: Request) -> dict[str, Any]:
+    """Not for ordinary users: besides the service token (transport), the
+    request must carry a valid Ed25519 signature from an allowlisted, ACTIVE
+    reviewer key over the exact decision (X-Reviewer-Id, X-Reviewer-Nonce,
+    X-Reviewer-Issued-At, X-Reviewer-Signature). Clock, policy and evidence
+    provenance are always the server's own. Never enables trading."""
+    from starlette.concurrency import run_in_threadpool
+
+    from app.services.asset_risk_certification import submit_signed_review
+    from app.services.asset_risk_reviewers import ReviewRejected, ReviewRequest
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("body must be an object")
+        issued = request.headers.get("X-Reviewer-Issued-At", "")
+        if not issued.isascii() or not issued.isdecimal():
+            raise ValueError("X-Reviewer-Issued-At must be epoch seconds")
+        review = ReviewRequest(
+            reviewer_id=request.headers.get("X-Reviewer-Id", ""),
+            asset_id=asset_id,
+            decision=body.get("decision"),
+            snapshot_id=body.get("snapshot_id"),
+            snapshot_sha256=body.get("snapshot_sha256"),
+            policy_version=body.get("policy_version"),
+            approval_scope=body.get("approval_scope"),
+            review_note=body.get("review_note"),
+            nonce=request.headers.get("X-Reviewer-Nonce", ""),
+            issued_at=int(issued),
+            signature=request.headers.get("X-Reviewer-Signature", ""),
+        )
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid review request") from exc
+    try:
+        result = await run_in_threadpool(
+            submit_signed_review, request.app.state.session_factory, review)
+    except ReviewRejected as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from None
+    return {"result": serialize_value(result), "trading": "disabled",
+            "execution": "DISABLED"}
+

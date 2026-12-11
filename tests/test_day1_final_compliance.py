@@ -27,9 +27,10 @@ from app.services.asset_risk_coverage import (
     ensure_category_rows,
     record_category_coverage,
 )
+from app.services.asset_risk_market_evidence import evaluate_and_persist
+from app.services.asset_risk_policy import AssetRiskPolicy
 from app.services.asset_risk_service import (
     CRITICAL_COVERAGE_CATEGORIES,
-    certify_risk_normal,
     record_risk_warning,
 )
 from app.services.critical_evidence import (
@@ -377,25 +378,26 @@ def test_invalid_category_coverage_is_refused(session, kwargs):
 
 
 @pytest.mark.integration
-def test_warning_and_certification_are_audited_with_category_evidence(session):
+def test_warning_and_coverage_are_audited_with_category_evidence(session):
+    # Signed certification audit is covered in
+    # test_day1_asset_risk_signed_certification.py (needs committed rows).
+    from tests.asset_risk_review_helpers import fixture_book, fixture_meta
+
     asset = new_asset(session)
     now = datetime.now(UTC)
-    coverage = {
-        category: {"status": "VERIFIED", "source": "integration_test",
-                   "verified_at": (now - timedelta(minutes=1)).isoformat(),
-                   "reference": f"ref-{category}"}
-        for category in CRITICAL_COVERAGE_CATEGORIES
-    }
-    certify_risk_normal(
-        session, asset=asset, coverage_inputs=coverage,
-        source="integration_test", evidence_summary="All categories verified",
-        certified_at=now, max_evidence_age=timedelta(hours=1))
+    policy = AssetRiskPolicy()
+    coin = asset.asset_symbol
+    evaluate_and_persist(session, asset, meta_payload=fixture_meta(coin),
+                         book_payload=fixture_book(coin, at=now),
+                         collected_at=now, policy=policy)
     session.flush()
     rows = coverage_rows(session, asset)
     assert {k for k, v in rows.items() if v == "VERIFIED"} == set(
         CRITICAL_COVERAGE_CATEGORIES)
     target = f"asset:{asset.id}"
-    assert audits(session, "asset_risk_certified_normal", target) == 1
+    # Test-only stand-in for a signed certification (rolled back afterwards).
+    asset.risk_state = "RISK_NORMAL"
+    session.flush()
     assert audits(session, "asset_risk_category_coverage_recorded", target) == len(
         CRITICAL_COVERAGE_CATEGORIES)
 
@@ -452,4 +454,4 @@ def test_0018_downgrade_maps_high_to_critical_and_upgrade_restores(
     with engine.connect() as connection:
         version = connection.execute(text(
             "SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0021_day1_recovery_gap"
+    assert version == "0023_asset_risk_signed_cert"
