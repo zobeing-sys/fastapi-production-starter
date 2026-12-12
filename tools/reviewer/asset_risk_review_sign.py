@@ -79,6 +79,14 @@ def main(argv=None) -> int:
         Path(args.private_key_file).read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise SystemExit("Private key is not Ed25519")
+    try:
+        canonical_asset_id = str(uuid.UUID(args.asset_id))
+    except ValueError:
+        raise SystemExit("--asset-id is not a UUID") from None
+    if canonical_asset_id != args.asset_id:
+        # The server refuses non-canonical ids (they would not re-verify).
+        raise SystemExit(f"--asset-id must be the canonical lowercase UUID: "
+                         f"{canonical_asset_id}")
     signed = sign_request(
         key, reviewer_id=args.reviewer_id, asset_id=args.asset_id,
         decision=args.decision, snapshot_id=int(args.snapshot_id),

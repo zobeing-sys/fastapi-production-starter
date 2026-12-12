@@ -811,3 +811,142 @@ def test_reviewer_cli_refuses_private_keys(tmp_path):
     fake.write_text("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
     with pytest.raises(SystemExit, match="PRIVATE"):
         public_key_b64_from_file(str(fake))
+
+
+# ---------------------------------------------------------------------------
+# F1. Canonical asset ids: a signature is accepted only over the canonical
+# (lowercase, hyphenated) UUID, so every accepted decision re-verifies in
+# verify_certification_chain, which rebuilds the payload from the stored id.
+# ---------------------------------------------------------------------------
+
+
+def nonce_consumed(engine, nonce: str) -> bool:
+    with engine.connect() as connection:
+        return connection.execute(text(
+            "SELECT count(*) FROM asset_risk_review_nonces WHERE nonce = :n"
+        ), {"n": nonce}).scalar_one() == 1
+
+
+def non_canonical(asset_id, form: str) -> str:
+    canonical = str(asset_id)
+    if form == "uppercase":
+        return canonical.upper()
+    if form == "mixed-case":
+        return "".join(c.upper() if i % 2 else c for i, c in enumerate(canonical))
+    if form == "braces":
+        return "{" + canonical + "}"
+    if form == "no-hyphens":
+        return canonical.replace("-", "")
+    raise ValueError(form)
+
+
+def test_canonical_lowercase_asset_id_accepted_and_chain_verifies(
+    engine, factory, env
+):
+    new_asset, new_reviewer = env
+    asset_id, reviewer = new_asset(), new_reviewer()
+    seed_collector_evidence(factory, asset_id)
+    canonical = str(asset_id)
+    assert canonical == canonical.lower()
+
+    request = signed(factory, reviewer, canonical)["request"]
+    assert request.asset_id == canonical
+    result = submit_signed_review(factory, request)
+
+    assert result["risk_state"] == asset_row(factory, asset_id).risk_state == (
+        "RISK_NORMAL")
+    (record,) = certifications(engine, asset_id)
+    assert record["nonce"] == request.nonce
+    status = chain_status(engine)
+    assert status["status"] == "VERIFIED", status["errors"]
+
+
+@pytest.mark.parametrize("form", ["uppercase", "mixed-case", "braces", "no-hyphens"])
+def test_non_canonical_asset_id_rejected_before_any_record(
+    engine, factory, env, form
+):
+    new_asset, new_reviewer = env
+    asset_id, reviewer = new_asset(), new_reviewer()
+    seed_collector_evidence(factory, asset_id)
+    variant = non_canonical(asset_id, form)
+    assert variant != str(asset_id)
+
+    # Genuinely signed by an allowlisted reviewer over the variant id.
+    request = signed(factory, reviewer, variant)["request"]
+    assert request.asset_id == variant
+    with pytest.raises(ReviewRejected) as excinfo:
+        submit_signed_review(factory, request)
+    assert excinfo.value.code == "invalid_request"
+    assert excinfo.value.status == 422
+    assert "canonical" in excinfo.value.detail
+
+    # Rejected before the nonce is consumed or any decision is recorded.
+    assert not nonce_consumed(engine, request.nonce)
+    assert certifications(engine, asset_id) == []
+    assert asset_row(factory, asset_id).risk_state == "RISK_UNKNOWN"
+    assert chain_status(engine)["status"] == "VERIFIED"
+
+    # The same decision over the canonical id is then accepted.
+    result = submit(factory, reviewer, str(asset_id))
+    assert result["risk_state"] == "RISK_NORMAL"
+    assert len(certifications(engine, asset_id)) == 1
+    assert chain_status(engine)["status"] == "VERIFIED"
+
+
+def test_replay_and_case_variant_of_accepted_request_refused(engine, factory, env):
+    new_asset, new_reviewer = env
+    asset_id, reviewer = new_asset(), new_reviewer()
+    seed_collector_evidence(factory, asset_id)
+
+    request = signed(factory, reviewer, str(asset_id))["request"]
+    submit_signed_review(factory, request)
+    # Exact replay: the nonce is already consumed.
+    with pytest.raises(ReviewRejected, match="nonce_reused"):
+        submit_signed_review(factory, request)
+    # Same nonce, re-signed over an uppercase id: refused by format first,
+    # never reaches the nonce table or the chain.
+    variant = signed(factory, reviewer, str(asset_id).upper(),
+                     nonce=request.nonce)["request"]
+    with pytest.raises(ReviewRejected) as excinfo:
+        submit_signed_review(factory, variant)
+    assert excinfo.value.code == "invalid_request"
+    assert len(certifications(engine, asset_id)) == 1
+    status = chain_status(engine)
+    assert status["status"] == "VERIFIED", status["errors"]
+
+
+def test_endpoint_rejects_uppercase_asset_id_path(engine, factory, env, client):
+    new_asset, new_reviewer = env
+    asset_id, reviewer = new_asset(), new_reviewer()
+    seed_collector_evidence(factory, asset_id)
+    service = {"Authorization": f"Bearer {SERVICE_TOKEN}"}
+    upper = str(asset_id).upper()
+
+    package = signed(factory, reviewer, upper)
+    refused = client.post(f"/service/assets/{upper}/risk-reviews",
+                          json=package["body"],
+                          headers={**service, **package["headers"]})
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == "invalid_request"
+    assert not nonce_consumed(engine, package["request"].nonce)
+    assert certifications(engine, asset_id) == []
+    assert asset_row(factory, asset_id).risk_state == "RISK_UNKNOWN"
+
+
+@pytest.mark.parametrize("form", ["uppercase", "mixed-case"])
+def test_signing_tool_refuses_non_canonical_asset_id(tmp_path, form):
+    from cryptography.hazmat.primitives import serialization as ser
+    from tools.reviewer.asset_risk_review_sign import main as sign_main
+
+    key_file = tmp_path / "reviewer.key.pem"     # in-memory test key, tmp dir
+    key_file.write_bytes(new_test_key().private_bytes(
+        ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
+    asset_id = uuid4()
+    args = ["--private-key-file", str(key_file), "--reviewer-id", "admin-1",
+            "--decision", "CERTIFY_RISK_NORMAL", "--snapshot-id", "1",
+            "--snapshot-sha256", "a" * 64, "--policy-version", RISK_POLICY_VERSION,
+            "--approval-scope", SHADOW, "--review-note", "test"]
+
+    with pytest.raises(SystemExit, match="canonical lowercase UUID"):
+        sign_main([*args, "--asset-id", non_canonical(asset_id, form)])
+    assert sign_main([*args, "--asset-id", str(asset_id)]) == 0

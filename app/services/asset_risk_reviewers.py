@@ -277,12 +277,20 @@ class ReviewRequest:
         if not REVIEWER_ID_PATTERN.fullmatch(self.reviewer_id or ""):
             raise ReviewRejected("invalid_request", "reviewer_id", status=422)
         try:
-            uuid.UUID(self.asset_id)
+            parsed_asset = uuid.UUID(self.asset_id)
             parsed = uuid.UUID(self.nonce)
         except (ValueError, TypeError, AttributeError) as exc:
             raise ReviewRejected(
                 "invalid_request", "asset_id/nonce", status=422
             ) from exc
+        # The signed payload carries asset_id verbatim, while the decision
+        # chain is later re-verified from the stored UUID (canonical form).
+        # Accept only that canonical form (lowercase, hyphenated), so an
+        # accepted signature always re-verifies (F1).
+        if str(parsed_asset) != self.asset_id:
+            raise ReviewRejected(
+                "invalid_request",
+                "asset_id must be a canonical lowercase UUID", status=422)
         if parsed.version != 4 or str(parsed) != self.nonce:
             raise ReviewRejected("invalid_request", "nonce must be UUIDv4", status=422)
         if self.decision not in DECISIONS:
