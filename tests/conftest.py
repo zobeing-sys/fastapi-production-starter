@@ -49,6 +49,21 @@ def _no_network_evidence_producers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_reference_clock(monkeypatch):
+    """Each test starts with an uncalibrated process reference clock and
+    no throttled local-drift incident state."""
+    from app.core import reference_clock
+    from app.services import clock_health
+
+    monkeypatch.setattr(
+        reference_clock, "REFERENCE_CLOCK", reference_clock.ReferenceClock()
+    )
+    clock_health._LOCAL_DRIFT_STATE.clear()
+    yield
+    clock_health._LOCAL_DRIFT_STATE.clear()
+
+
+@pytest.fixture(autouse=True)
 def _fresh_rate_limiters():
     """Each test starts with empty in-process provider rate limiters."""
     from app.services.rate_limit_priority import (
