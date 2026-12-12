@@ -829,10 +829,18 @@ def nonce_consumed(engine, nonce: str) -> bool:
 
 def non_canonical(asset_id, form: str) -> str:
     canonical = str(asset_id)
+    letters = [i for i, c in enumerate(canonical) if c in "abcdef"]
+    if form in ("uppercase", "mixed-case") and not letters:
+        # ~1e-6 chance for a random UUID: digits only, so no case variant.
+        pytest.skip("UUID has no hex letters; case variants impossible")
     if form == "uppercase":
         return canonical.upper()
     if form == "mixed-case":
-        return "".join(c.upper() if i % 2 else c for i, c in enumerate(canonical))
+        # Upper-case every other hex LETTER (digits have no case), so the
+        # result always differs from the canonical id and keeps lowercase too.
+        upper = set(letters[::2])
+        return "".join(c.upper() if i in upper else c
+                       for i, c in enumerate(canonical))
     if form == "braces":
         return "{" + canonical + "}"
     if form == "no-hyphens":
@@ -941,7 +949,8 @@ def test_signing_tool_refuses_non_canonical_asset_id(tmp_path, form):
     key_file = tmp_path / "reviewer.key.pem"     # in-memory test key, tmp dir
     key_file.write_bytes(new_test_key().private_bytes(
         ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption()))
-    asset_id = uuid4()
+    # Fixed id with hex letters, so every case variant really differs.
+    asset_id = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
     args = ["--private-key-file", str(key_file), "--reviewer-id", "admin-1",
             "--decision", "CERTIFY_RISK_NORMAL", "--snapshot-id", "1",
             "--snapshot-sha256", "a" * 64, "--policy-version", RISK_POLICY_VERSION,
