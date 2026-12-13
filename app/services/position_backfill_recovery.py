@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from app.core.reference_clock import reference_now
 from app.models.trader_candidate import TraderCandidate
 from app.models.trader_position_backfill import TraderPositionBackfill
 from app.models.trader_position_event import TraderPositionEvent
@@ -166,7 +167,7 @@ def recover_positions(
     ):
         raise RuntimeError("A durable position snapshot checkpoint is required")
 
-    started_at = datetime.now(timezone.utc)
+    started_at = reference_now()
     checkpoint_from = monitor.last_snapshot_at
     checkpoint_to = current_snapshot.observed_at.astimezone(timezone.utc)
     run_key = hashlib.sha256(
@@ -307,7 +308,7 @@ def recover_positions(
         "source_state_hash": source_hash,
         "matches_source": matches,
     }
-    completed_at = datetime.now(timezone.utc)
+    completed_at = reference_now()
     if existing_run is None:
         session.add(
             TraderPositionBackfill(
@@ -338,7 +339,7 @@ def recover_positions(
         existing_run.state_after = state_after
         existing_run.completed_at = completed_at
     monitor.processing_status = completion_status
-    monitor.last_reconciliation_at = datetime.now(timezone.utc)
+    monitor.last_reconciliation_at = reference_now()
     if matches:
         monitor.last_confirmed_event_identity = latest_identity
         monitor.last_confirmed_fill_at = latest_fill_at

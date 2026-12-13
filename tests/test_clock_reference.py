@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from app.core import reference_clock
 from app.core.reference_clock import ReferenceClock, classify_local_drift
@@ -552,3 +553,292 @@ def test_drift_incident_failure_never_breaks_the_heartbeat(
     assert 0 <= age < 1
     # Not marked as synchronized: the next heartbeat retries.
     assert "position-monitor-primary" not in clock_health._LOCAL_DRIFT_STATE
+
+
+# ---------------------------------------------------------------------------
+# C2: local wall-clock jump after calibration
+# ---------------------------------------------------------------------------
+
+
+class SteppableWallClock:
+    """A container wall clock that can jump (NTP step, VM migration)."""
+
+    def __init__(self, skew_seconds: float = 0.0) -> None:
+        self.step = skew_seconds
+
+    def __call__(self) -> float:
+        return time.time() + self.step
+
+
+@pytest.mark.integration
+def test_wall_clock_jump_after_calibration_does_not_move_reference_time(
+    engine, monkeypatch
+):
+    wall = SteppableWallClock()
+    clock = ReferenceClock(wall_clock=wall)
+    monkeypatch.setattr(reference_clock, "REFERENCE_CLOCK", clock)
+    reference_clock.calibrate(engine)
+    wall.step = 5.0  # the container's wall clock jumps 5 s forward
+    with engine.connect() as connection:
+        database = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+    # Anchored to monotonic time: the jump does not leak into reference time.
+    assert abs((reference_clock.reference_now() - database).total_seconds()) < 0.2
+    # ...but the drift is visible immediately, before any new sample.
+    evidence = reference_clock.local_clock_evidence()
+    assert evidence["local_minus_reference_ms"] > 4800
+    assert classify_local_drift(evidence, 500) == "DRIFT"
+
+
+def _sample(reference_s: float, monotonic_s: float, offset_ms: float, rtt_ms: float):
+    return reference_clock.ClockSample(
+        reference_at=datetime.fromtimestamp(reference_s, UTC),
+        monotonic_at=monotonic_s,
+        local_minus_reference_ms=offset_ms,
+        uncertainty_ms=rtt_ms / 2 + 1,
+        rtt_ms=rtt_ms,
+    )
+
+
+def test_contradicted_sample_replaces_a_tighter_one_immediately():
+    clock = ReferenceClock(wall_clock=lambda: 0.0, monotonic=lambda: 0.0)
+    tight = _sample(1_000.0, 100.0, 0.0, rtt_ms=2.0)
+    assert clock.observe(tight) is True
+    # Consistent but looser: the tighter sample is kept.
+    assert clock.observe(_sample(1_010.0, 110.0, 0.5, rtt_ms=10.0)) is False
+    # Looser but contradicting the reference prediction by 1 s: replaced.
+    jumped_reference = _sample(1_021.0, 120.0, 0.5, rtt_ms=10.0)
+    assert clock.observe(jumped_reference) is True
+    # Looser but the wall-clock offset moved by 3 s: replaced.
+    jumped_wall = _sample(1_031.0, 130.0, 3_000.0, rtt_ms=12.0)
+    assert clock.observe(jumped_wall) is True
+    # After the sample lifetime the newest sample always wins.
+    clock.observe(_sample(1_032.0, 131.0, 3_000.0, rtt_ms=1.0))
+    assert clock.observe(_sample(1_100.0, 199.0, 3_000.0, rtt_ms=40.0)) is True
+
+
+# ---------------------------------------------------------------------------
+# C4: PostgreSQL unavailable
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def unreachable_engine():
+    from sqlalchemy import create_engine
+
+    engine = create_engine(
+        "postgresql+psycopg://nobody:nothing@127.0.0.1:1/none",
+        connect_args={"connect_timeout": 1},
+    )
+    yield engine
+    engine.dispose()
+
+
+def test_postgres_unavailable_never_reports_ready_or_connected(
+    unreachable_engine, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from fastapi import Response
+
+    from app.api.routes.health import health_ready, websocket_evidence
+
+    clock = use_process_clock(monkeypatch, SKEW_SECONDS)
+    request = SimpleNamespace(app=SimpleNamespace(
+        state=SimpleNamespace(engine=unreachable_engine)))
+    # No reference clock: the market feed is never connected...
+    assert websocket_evidence(request)["connected"] is False
+    # ...and readiness is not ready, never HEALTHY.
+    response = Response()
+    body = health_ready(request, response)
+    assert body["ready"] is False
+    assert body["database_status"] == "unreachable"
+    assert body["global_health"] != "HEALTHY"
+    assert response.status_code == 503
+    # No calibration sample came from a failed database.
+    assert not clock.calibrated
+
+
+def test_postgres_unavailable_watchdog_records_unavailable_without_raising(
+    unreachable_engine, monkeypatch
+):
+    use_process_clock(monkeypatch, SKEW_SECONDS)
+    result = watchdog.inspect_and_record(unreachable_engine)
+    assert result["state"] == "UNAVAILABLE"
+    assert result["incident_type"] == "DATABASE_CONNECTIVITY_FAILURE"
+
+
+def test_postgres_unavailable_db_now_raises_and_does_not_calibrate(
+    unreachable_engine, monkeypatch
+):
+    clock = use_process_clock(monkeypatch, SKEW_SECONDS)
+    with pytest.raises(OperationalError):
+        reference_clock.calibrate(unreachable_engine)
+    assert not clock.calibrated
+
+
+@pytest.mark.integration
+def test_failed_reference_calibration_never_yields_healthy(
+    engine, lock_pid, monkeypatch, clean_clock_state
+):
+    def no_reference(_engine, samples=3):
+        raise RuntimeError("database clock unreachable")
+
+    monkeypatch.setattr(clock_health, "calibrate", no_reference)
+    assert clock_health.run_clock_check(
+        engine, measure=hyperliquid_sees(0.0))["status"] == "UNAVAILABLE"
+    connection = engine.connect()
+    transaction = connection.begin()
+    try:
+        now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+        neutralize_shared_state(connection)
+        seed_verified_foundation(connection, lock_pid, now)
+        seed_all_verified(connection, now)
+        connection.execute(text(
+            "UPDATE critical_evidence_checks SET status = 'UNAVAILABLE' "
+            "WHERE evidence_key = 'clock'"))
+        evidence = global_health_evidence(connection, feed_status="VERIFIED")
+        assert evidence["state"] != "HEALTHY"
+        assert "clock" in evidence["unverified_critical_evidence"]
+        assert evidence["new_risk_gate"] == "BLOCKED"
+    finally:
+        transaction.rollback()
+        connection.close()
+
+
+# ---------------------------------------------------------------------------
+# C1 + C4: worker clock +3 s on source snapshots; external time intact
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_worker_clock_ahead_source_observation_uses_reference_time(
+    engine, monkeypatch
+):
+    from app.services.critical_evidence import record_source_observation
+    from app.services.hyperliquid_account_state import parse_clearinghouse_state
+    from app.services.position_snapshot_processor import validate_snapshot
+    from tests.evidence_helpers import add_monitored_wallet
+
+    use_process_clock(monkeypatch, SKEW_SECONDS)
+    reference_clock.calibrate(engine)
+    connection = engine.connect()
+    transaction = connection.begin()
+    try:
+        neutralize_shared_state(connection)
+        wallet, candidate = add_monitored_wallet(connection)
+        # Hyperliquid's own time, 1.234 s in the past: must be kept as is.
+        database_ms = int(connection.execute(text(
+            "SELECT extract(epoch FROM clock_timestamp()) * 1000"
+        )).scalar_one())
+        source_ms = database_ms - 1234
+        snapshot = parse_clearinghouse_state(
+            wallet, {"assetPositions": [], "time": source_ms})
+        assert snapshot.source_time_ms == source_ms  # external time intact
+        validated = validate_snapshot(snapshot)
+        record_source_observation(
+            connection,
+            wallet=validated["wallet"],
+            trader_candidate_id=candidate,
+            observed_at=validated["observed_at"],
+            source_time=validated["source_at"],
+            observation_status="ACCEPTED",
+            state_hash="test",
+            persisted=True,
+        )
+        row = connection.execute(text(
+            "SELECT extract(epoch FROM clock_timestamp() - last_success_at) "
+            "AS age, extract(epoch FROM last_source_time) * 1000 AS source_ms "
+            "FROM wallet_source_evidence WHERE wallet_address = :wallet"
+        ), {"wallet": wallet}).mappings().one()
+        # Before C1 this age was about -3 s (worker wall clock).
+        assert 0 <= float(row["age"]) < 1
+        assert int(round(float(row["source_ms"]))) == source_ms
+    finally:
+        transaction.rollback()
+        connection.close()
+
+
+def test_worker_path_modules_take_no_raw_local_timestamps():
+    """Regression guard: internal stamps in the worker/health path go through
+    app.core.reference_clock, never the container wall clock directly."""
+    import inspect
+    import re
+
+    from app.api.routes import health
+    from app.services import (
+        critical_evidence,
+        hyperliquid_account_state,
+        position_backfill_recovery,
+        position_reconciliation,
+        service_incidents,
+        signal_state,
+    )
+    from app.workers import public_market_worker
+
+    raw = re.compile(r"datetime\.now\(|time\.time\(\)")
+    for module in (
+        worker, watchdog, public_market_worker, clock_health, critical_evidence,
+        hyperliquid_account_state, position_backfill_recovery,
+        position_reconciliation, service_incidents, signal_state,
+    ):
+        source = inspect.getsource(module)
+        assert not raw.search(source), module.__name__
+    # health.py keeps one wall-clock call: the informational checked_at
+    # string of /health/live, which nothing ages.
+    assert len(raw.findall(inspect.getsource(health))) == 1
+
+
+# ---------------------------------------------------------------------------
+# C4: incident recovery and deduplication
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.integration
+def test_local_drift_incident_is_deduplicated_per_process(
+    engine, monkeypatch, clean_clock_state
+):
+    tick = [1_000.0]
+    use_process_clock(monkeypatch, SKEW_SECONDS)
+    reference_clock.calibrate(engine)
+    evidence = reference_clock.local_clock_evidence()
+
+    def sync(producer: str) -> None:
+        with engine.begin() as connection:
+            clock_health.sync_local_clock_drift(
+                connection, producer=producer, evidence=evidence,
+                stamp=reference_clock.db_now(connection),
+                monotonic=lambda: tick[0])
+
+    def occurrences(producer: str) -> list:
+        key = f"backend:{clock_health.local_drift_incident_type(producer)}"
+        with engine.connect() as connection:
+            return connection.execute(text(
+                "SELECT lifecycle_status, occurrence_count FROM service_incidents "
+                "WHERE incident_key = :key AND lifecycle_status <> 'RESOLVED'"
+            ), {"key": key}).all()
+
+    sync("dedup-a")
+    sync("dedup-a")  # within the throttle window: no write
+    assert [tuple(r) for r in occurrences("dedup-a")] == [("OPEN", 1)]
+    tick[0] += clock_health.LOCAL_DRIFT_SYNC_SECONDS + 1
+    sync("dedup-a")  # same identity, one more occurrence
+    assert [tuple(r) for r in occurrences("dedup-a")] == [("OPEN", 2)]
+    sync("dedup-b")  # another process has its own identity
+    assert [tuple(r) for r in occurrences("dedup-b")] == [("OPEN", 1)]
+    assert [tuple(r) for r in occurrences("dedup-a")] == [("OPEN", 2)]
+
+
+@pytest.mark.integration
+def test_repeated_reference_clock_critical_is_one_incident(
+    engine, monkeypatch, clean_clock_state
+):
+    use_process_clock(monkeypatch, 0.0)
+    for _ in range(3):
+        assert clock_health.run_clock_check(
+            engine, measure=hyperliquid_sees(-3000.0))["status"] == "CRITICAL"
+    with engine.connect() as connection:
+        rows = connection.execute(text(
+            "SELECT occurrence_count FROM service_incidents "
+            "WHERE incident_key = 'backend:CLOCK_SKEW_CRITICAL' "
+            "AND lifecycle_status = 'OPEN'")).scalars().all()
+    assert rows == [3]

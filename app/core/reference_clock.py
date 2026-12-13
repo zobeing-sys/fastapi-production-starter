@@ -6,7 +6,8 @@ other. Measured in production on 2026-12-12: the API container and
 PostgreSQL agreed within 1 ms, while the three worker containers ran 1.5 s
 to 3.0 s ahead. A timestamp written with one process's clock and aged with
 another's then looks like it comes from the future, and the fail-closed
-readers (which reject negative ages) reported a healthy watchdog as STALE.
+heartbeat and watchdog readers (which reject any negative age) reported a
+healthy watchdog as STALE.
 
 Rule: any internal timestamp that another process will compare or age must
 come from ONE clock, PostgreSQL ``clock_timestamp()``.
@@ -14,18 +15,29 @@ come from ONE clock, PostgreSQL ``clock_timestamp()``.
 - ``db_now(connection)`` returns the exact reference time (one query).
   Writers that already hold a connection stamp with it; readers age rows
   against it.
-- ``reference_now()`` is the local wall clock corrected by this process's
-  measured offset to PostgreSQL, for stamps taken where no database round
-  trip is possible (the arrival of a WebSocket frame, for example). The
-  offset is measured NTP-style: the sample with the smallest round trip
-  wins and half that round trip is its uncertainty. Every ``db_now`` call is
-  also a calibration sample.
+- ``reference_now()`` serves stamps taken where no database round trip is
+  possible (the arrival of a WebSocket frame, for example). It is anchored
+  to MONOTONIC time: the reference time of the last accepted calibration
+  sample plus the monotonic time elapsed since that sample. A jump of the
+  container's wall clock (NTP step, VM migration) therefore cannot move it.
+  Calibration is NTP-style: a sample's uncertainty is half its round trip,
+  a tighter sample is preferred, and a sample that CONTRADICTS the current
+  one beyond their combined uncertainty replaces it immediately. Every
+  ``db_now`` call is also a calibration sample.
 - Until a process has calibrated once, ``reference_now()`` falls back to the
-  local clock. Such a stamp can only look older (stale) or in the future
-  (rejected): both fail closed, never green.
+  local wall clock. Workers calibrate at startup and on every heartbeat, so
+  this window is short; a stamp taken in it may be off by the container's
+  drift.
 
-The local offset itself stays observable (``local_clock_evidence``): a
-drifting container is reported, it is not hidden by the correction.
+How readers treat timestamps from the future is unchanged by this module:
+the worker heartbeat and the watchdog check reject any negative age, while
+the per-feed / per-evidence freshness readers keep their pre-existing
+tolerance of up to ``source_time_max_skew_seconds`` (60 s by default) before
+calling a timestamp untrusted.
+
+The local wall-clock offset itself stays observable
+(``local_clock_evidence``), computed live: a drifting container is reported,
+it is not hidden by the correction.
 
 External source timestamps (for example Hyperliquid source time) are never
 rewritten by this module; they keep their original meaning.
@@ -37,29 +49,29 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 REFERENCE = "postgresql_clock_timestamp"
-# A tighter (smaller round trip) sample is kept for this long; after that the
-# newest sample replaces it, so the offset follows a clock that keeps drifting.
+# A tighter (smaller round trip) sample is kept for this long unless a newer
+# sample contradicts it; after that the newest sample replaces it.
 SAMPLE_LIFETIME_SECONDS = 60.0
 CALIBRATION_SAMPLES = 3
 
 
 @dataclass(frozen=True)
 class ClockSample:
-    local_minus_reference_ms: float
+    reference_at: datetime  # PostgreSQL clock_timestamp() of the sample
+    monotonic_at: float  # this process's monotonic time at the same instant
+    local_minus_reference_ms: float  # wall clock offset when measured
     uncertainty_ms: float
     rtt_ms: float
-    measured_monotonic: float
-    measured_at: datetime  # reference time of the sample
 
 
 class ReferenceClock:
-    """Per-process offset between the local wall clock and PostgreSQL."""
+    """This process's view of the PostgreSQL reference clock."""
 
     def __init__(
         self,
@@ -79,20 +91,21 @@ class ReferenceClock:
         started_wall = self._wall_clock()
         started = self._monotonic()
         reference = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
-        rtt_ms = max(0.0, (self._monotonic() - started) * 1000)
+        finished = self._monotonic()
+        rtt_ms = max(0.0, (finished - started) * 1000)
         if reference.tzinfo is None:
             reference = reference.replace(tzinfo=UTC)
         reference = reference.astimezone(UTC)
         local_mid_ms = started_wall * 1000 + rtt_ms / 2
-        self._observe(ClockSample(
+        self.observe(ClockSample(
+            reference_at=reference,
+            monotonic_at=started + (finished - started) / 2,
             local_minus_reference_ms=round(
                 local_mid_ms - reference.timestamp() * 1000, 1),
             # Half round trip plus 1 ms for clock_timestamp() resolution and
             # Python/driver overhead.
             uncertainty_ms=round(rtt_ms / 2 + 1, 1),
             rtt_ms=round(rtt_ms, 1),
-            measured_monotonic=self._monotonic(),
-            measured_at=reference,
         ))
         return reference
 
@@ -101,17 +114,41 @@ class ReferenceClock:
             self.db_now(connection)
         return self.evidence()
 
-    def _observe(self, sample: ClockSample) -> None:
+    @staticmethod
+    def _predict(sample: ClockSample, monotonic_at: float) -> datetime:
+        return sample.reference_at + timedelta(
+            seconds=monotonic_at - sample.monotonic_at)
+
+    def contradicts(self, current: ClockSample, new: ClockSample) -> bool:
+        """True when the two samples disagree beyond their combined uncertainty.
+
+        Checks the reference time (the PostgreSQL clock or this process's
+        monotonic clock moved) and the wall-clock offset (the container's
+        wall clock jumped).
+        """
+        limit_ms = current.uncertainty_ms + new.uncertainty_ms
+        predicted = self._predict(current, new.monotonic_at)
+        reference_gap_ms = abs(
+            (new.reference_at - predicted).total_seconds() * 1000)
+        offset_gap_ms = abs(
+            new.local_minus_reference_ms - current.local_minus_reference_ms)
+        return reference_gap_ms > limit_ms or offset_gap_ms > limit_ms
+
+    def observe(self, sample: ClockSample) -> bool:
+        """Accept or ignore a calibration sample; returns True when accepted."""
         with self._lock:
             current = self._sample
-            if (
+            keep_current = (
                 current is not None
-                and sample.measured_monotonic - current.measured_monotonic
+                and sample.monotonic_at - current.monotonic_at
                 < SAMPLE_LIFETIME_SECONDS
                 and sample.rtt_ms > current.rtt_ms
-            ):
-                return  # keep the tighter recent sample
+                and not self.contradicts(current, sample)
+            )
+            if keep_current:
+                return False  # keep the tighter recent, consistent sample
             self._sample = sample
+            return True
 
     # -- use ---------------------------------------------------------------
 
@@ -119,31 +156,32 @@ class ReferenceClock:
     def calibrated(self) -> bool:
         return self._sample is not None
 
-    def epoch(self) -> float:
-        """Reference epoch seconds (local wall clock corrected by the offset)."""
-        sample = self._sample
-        local = self._wall_clock()
-        if sample is None:
-            return local
-        return local - sample.local_minus_reference_ms / 1000
-
     def now(self) -> datetime:
-        return datetime.fromtimestamp(self.epoch(), UTC)
+        sample = self._sample
+        if sample is None:
+            return datetime.fromtimestamp(self._wall_clock(), UTC)
+        return self._predict(sample, self._monotonic())
+
+    def epoch(self) -> float:
+        """Reference epoch seconds."""
+        return self.now().timestamp()
 
     def evidence(self) -> dict:
-        """Observable local clock offset; never used to hide a drift."""
+        """Observable local wall-clock offset, computed now; never hides a drift."""
         sample = self._sample
         if sample is None:
             return {"reference": REFERENCE, "status": "UNCALIBRATED"}
+        current = self._monotonic()
+        reference_ms = self._predict(sample, current).timestamp() * 1000
         return {
             "reference": REFERENCE,
             "status": "CALIBRATED",
-            "local_minus_reference_ms": sample.local_minus_reference_ms,
+            "local_minus_reference_ms": round(
+                self._wall_clock() * 1000 - reference_ms, 1),
             "uncertainty_ms": sample.uncertainty_ms,
             "rtt_ms": sample.rtt_ms,
-            "sample_age_seconds": round(
-                max(0.0, self._monotonic() - sample.measured_monotonic), 1),
-            "measured_at": sample.measured_at.isoformat(),
+            "sample_age_seconds": round(max(0.0, current - sample.monotonic_at), 1),
+            "measured_at": sample.reference_at.isoformat(),
         }
 
 
