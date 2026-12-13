@@ -74,23 +74,40 @@ def test_acknowledgement_is_audited(incident_engine):
         """), {"target": str(incident_id)}).scalar_one() == 1
 
 
+def _delete_incidents(engine, incident_key):
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM service_incidents WHERE incident_key = :key"),
+            {"key": incident_key},
+        )
+
+
 @pytest.mark.integration
 def test_verified_recovery_resolves_and_later_occurrence_is_new(incident_engine):
-    original_id = _open(incident_engine, "RECOVERY_TEST")
-    with incident_engine.begin() as connection:
-        assert resolve_verified_incidents(
-            connection, service="position_worker",
-            evidence={"state": "CONNECTED", "lock_held": True},
-        ) >= 1
-    new_id = _open(incident_engine, "RECOVERY_TEST")
-    assert original_id != new_id
-    with incident_engine.connect() as connection:
-        statuses = connection.execute(text("""
-            SELECT lifecycle_status FROM service_incidents
-            WHERE incident_key = 'position_worker:RECOVERY_TEST'
-            ORDER BY first_detected_at
-        """)).scalars().all()
-    assert statuses == ["RESOLVED", "OPEN"]
+    # Rows from an earlier run on this database are committed: start and end clean.
+    key = "position_worker:RECOVERY_TEST"
+    _delete_incidents(incident_engine, key)
+    try:
+        original_id = _open(incident_engine, "RECOVERY_TEST")
+        with incident_engine.begin() as connection:
+            assert resolve_verified_incidents(
+                connection, service="position_worker",
+                evidence={"state": "CONNECTED", "lock_held": True},
+            ) >= 1
+        new_id = _open(incident_engine, "RECOVERY_TEST")
+        assert original_id != new_id
+        with incident_engine.connect() as connection:
+            rows = connection.execute(text("""
+                SELECT incident_id, lifecycle_status FROM service_incidents
+                WHERE incident_key = :key
+                ORDER BY first_detected_at
+            """), {"key": key}).all()
+        assert [(row.incident_id, row.lifecycle_status) for row in rows] == [
+            (original_id, "RESOLVED"),
+            (new_id, "OPEN"),
+        ]
+    finally:
+        _delete_incidents(incident_engine, key)
 
 
 @pytest.mark.integration
