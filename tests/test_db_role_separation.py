@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0023_asset_risk_signed_cert"
+HEAD = "0024_day2_foundations"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:

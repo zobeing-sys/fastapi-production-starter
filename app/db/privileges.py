@@ -45,6 +45,10 @@ APPEND_ONLY_TABLES = (
     "asset_risk_certifications",
     "asset_risk_review_nonces",
     "asset_risk_evidence_snapshots",
+    # Day-2 (Prompt 3) B1, SHADOW only.
+    "policy_versions",
+    "capital_configurations",
+    "execution_intents",
 )
 # Changed only by migrations or the operator CLI: SELECT only at runtime.
 READ_ONLY_TABLES = (
