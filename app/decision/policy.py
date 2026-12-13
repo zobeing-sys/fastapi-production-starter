@@ -155,8 +155,13 @@ class OrderSizingPolicy(_Policy):
     kind: str = "order_sizing"
     version: str = ORDER_SIZING_POLICY_VERSION
     approved_scope: str = SHADOW
-    # Hyperliquid: "Order must have minimum value of $10" (MinTradeNtl).
-    min_notional_usd: Decimal = Decimal("10")
+    # Minimum executable notional per venue (T10: no universal constant).
+    # Hyperliquid perps: "Order must have minimum value of $10" (MinTradeNtl).
+    venue_min_notional: tuple[tuple[str, Decimal], ...] = (
+        ("HYPERLIQUID_PERP", Decimal("10")),
+    )
+    # Asset-specific minimums that differ from the venue's, (venue, asset, min).
+    asset_min_notional_overrides: tuple[tuple[str, str, Decimal], ...] = ()
     round_down: bool = True
     round_up: bool = False  # D1: never increase an order automatically
     price_max_significant_figures: int = 5

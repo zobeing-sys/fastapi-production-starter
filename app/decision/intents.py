@@ -17,7 +17,7 @@ from sqlalchemy import text
 
 from app.decision.order_sizing import ACCEPTED, SizedOrder
 from app.decision.policy import register_policies
-from app.decision.reasons import LIVE_NOT_AUTHORIZED_DAY2
+from app.decision.reasons import LIVE_NOT_AUTHORIZED_DAY2, UNIT_TOO_SMALL_FOR_ASSET
 from app.decision.risk_engine import BLOCK, RiskResult
 from app.decision.versions import (
     MASTER_VERSION_KEYS,
@@ -80,6 +80,8 @@ def decide_outcome(
 ) -> tuple[str, str | None]:
     """ACCEPTED only when the Risk Engine passes and sizing (if any) accepts."""
     if risk.result == BLOCK:
+        if UNIT_TOO_SMALL_FOR_ASSET in risk.reasons:  # T10: the decisive reason
+            return "REJECTED", UNIT_TOO_SMALL_FOR_ASSET
         return "REJECTED", risk.reasons[0] if risk.reasons else BLOCK
     if sized is not None and sized.status != ACCEPTED:
         return "REJECTED", sized.status
@@ -111,6 +113,8 @@ def persist_intent(
             "risk_result": risk.result,
             "risk_reasons": list(risk.reasons),
             "maximum_allowed_notional": risk.max_notional,
+            "calculated_notional": risk.calculated_notional,
+            "min_executable_notional": risk.min_executable_notional,
             "input_hash": risk.input_hash,
             "output_hash": risk.output_hash,
             "decision_outcome": outcome,

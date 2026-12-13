@@ -165,6 +165,10 @@ def upgrade() -> None:
         sa.Column("fallback_maximum", MONEY, nullable=False),
         sa.Column("user_override_amount", MONEY, nullable=True),
         sa.Column("maximum_allowed_notional", NOTIONAL, nullable=False),
+        # T10: the amount the limits allowed, kept for audit even when BLOCK.
+        sa.Column("calculated_notional", NOTIONAL, nullable=False),
+        # Asset-specific minimum executable notional used for the decision.
+        sa.Column("min_executable_notional", NOTIONAL, nullable=True),
         sa.Column("sizing", JSONB, nullable=True),
         # Decision inputs (nullable until their batch produces them)
         sa.Column("trader_authorization_state", sa.Text(), nullable=True),
@@ -265,7 +269,9 @@ def upgrade() -> None:
             "live_eligible = false", name="ck_execution_intents_no_live_day2"
         ),
         sa.CheckConstraint(
-            "requested_notional >= 0 AND maximum_allowed_notional >= 0",
+            "requested_notional >= 0 AND maximum_allowed_notional >= 0 "
+            "AND calculated_notional >= 0 AND maximum_allowed_notional <= "
+            "calculated_notional",
             name="ck_execution_intents_notional_non_negative",
         ),
         _hash_check("input_hash", "execution_intents"),

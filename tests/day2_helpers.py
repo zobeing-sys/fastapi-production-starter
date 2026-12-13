@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import text
 
 from app.decision.capital import CapitalConfigInput, derive
+from app.decision.order_sizing import constraints_from_meta
 from app.decision.policy import CURRENT_POLICIES
 from app.decision.risk_engine import RiskInput
 from app.services.asset_risk_market_evidence import parse_meta_and_asset_ctxs
@@ -28,6 +29,7 @@ from tests.asset_risk_review_helpers import fixture_meta
 from tests.evidence_helpers import random_wallet
 
 SOURCE_NORMALIZATION_VERSION = "test-source-normalization-v1"
+HL_PERP_MIN_NOTIONAL = Decimal("10")  # Hyperliquid perps venue minimum (policy)
 
 SETUPS = {
     "100-STANDARD_10-10": ("100.00", "STANDARD_10", 10),
@@ -74,6 +76,7 @@ def risk_input(setup_id: str = "100-STANDARD_10-10", **overrides: Any) -> RiskIn
         "capital": snapshot(setup_id),
         "action": "OPEN",
         "target_notional": Decimal("10.00"),
+        "min_executable_notional": HL_PERP_MIN_NOTIONAL,
     }
     values.update(overrides)
     return RiskInput(**values)
@@ -93,6 +96,18 @@ def meta_entry(
         maxLeverage=default_lev if max_leverage is None else max_leverage,
     )
     return parse_meta_and_asset_ctxs(payload)[coin][0]
+
+
+def constraints(
+    coin: str,
+    mark: str | None = None,
+    sz_decimals: int | None = None,
+    max_leverage: int | None = None,
+    policy=None,
+):
+    return constraints_from_meta(
+        meta_entry(coin, mark, sz_decimals, max_leverage), policy=policy
+    )
 
 
 def new_owner_id() -> str:

@@ -66,7 +66,8 @@ def test_policy_constants_match_approved_d1_d2_od_values() -> None:
     assert risk.entry_moved_max_bps == Decimal("100")
     assert risk.block_unknown_and_caution is True
     sizing = OrderSizingPolicy()
-    assert sizing.min_notional_usd == Decimal("10")
+    assert dict(sizing.venue_min_notional) == {"HYPERLIQUID_PERP": Decimal("10")}
+    assert sizing.asset_min_notional_overrides == ()
     assert sizing.round_down is True and sizing.round_up is False
     for policy in CURRENT_POLICIES:
         assert policy.approved_scope == "SHADOW"

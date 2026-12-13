@@ -21,7 +21,6 @@ from app.decision.entry_quality import TOO_LATE, classify_bps
 from app.decision.policy import (
     ACTIONS,
     NEW_RISK_ACTIONS,
-    OrderSizingPolicy,
     RiskPolicy,
     sha256_hex,
 )
@@ -58,6 +57,9 @@ class RiskInput:
     signal_status: str = "LIVE"
     asset_risk_state: str = "RISK_NORMAL"
     direction_conflict: bool = False
+    # Asset-specific minimum executable notional, from
+    # order_sizing.AssetExecutionConstraints. None fails closed for new risk.
+    min_executable_notional: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.action not in ACTIONS:
@@ -71,6 +73,10 @@ class RiskResult:
     result: str
     reasons: tuple[str, ...]
     max_notional: Decimal
+    # The amount the limits allow before the minimum check. Kept for audit
+    # even when the decision is BLOCK (e.g. $5.00 under a $10 minimum).
+    calculated_notional: Decimal
+    min_executable_notional: Decimal | None
     allowances: tuple[tuple[str, Decimal], ...]
     risk_policy_version: str
     input_hash: str
@@ -88,6 +94,8 @@ def _finish(
     allowances: dict[str, Decimal],
     policy: RiskPolicy,
     input_hash: str,
+    calculated_notional: Decimal,
+    min_executable_notional: Decimal | None,
 ) -> RiskResult:
     ordered = tuple(sorted(reasons))
     allowance_items = tuple(sorted(allowances.items()))
@@ -95,6 +103,8 @@ def _finish(
         "result": result,
         "reasons": ordered,
         "max_notional": max_notional,
+        "calculated_notional": calculated_notional,
+        "min_executable_notional": min_executable_notional,
         "allowances": allowance_items,
         "risk_policy_version": policy.version,
         "input_hash": input_hash,
@@ -103,6 +113,8 @@ def _finish(
         result=result,
         reasons=ordered,
         max_notional=max_notional,
+        calculated_notional=calculated_notional,
+        min_executable_notional=min_executable_notional,
         allowances=allowance_items,
         risk_policy_version=policy.version,
         input_hash=input_hash,
@@ -110,19 +122,17 @@ def _finish(
     )
 
 
-def evaluate(
-    risk_input: RiskInput,
-    policy: RiskPolicy | None = None,
-    sizing_policy: OrderSizingPolicy | None = None,
-) -> RiskResult:
+def evaluate(risk_input: RiskInput, policy: RiskPolicy | None = None) -> RiskResult:
     policy = policy or RiskPolicy()
-    sizing_policy = sizing_policy or OrderSizingPolicy()
     input_hash = _hash_input(risk_input)
     target = Decimal(risk_input.target_notional)
+    minimum = risk_input.min_executable_notional
+    minimum = None if minimum is None else Decimal(minimum)
 
     if risk_input.action not in NEW_RISK_ACTIONS:
         # REDUCE / FULL_CLOSE: no rule may block risk reduction.
-        return _finish(PASS, set(), money(max(ZERO, target)), {}, policy, input_hash)
+        amount = money(max(ZERO, target))
+        return _finish(PASS, set(), amount, {}, policy, input_hash, amount, minimum)
 
     capital = risk_input.capital
     atc = capital.authorized_trading_capital
@@ -130,6 +140,8 @@ def evaluate(
 
     if not target.is_finite() or target <= 0:
         hard.add(R.INVALID_TARGET_NOTIONAL)
+    if minimum is None or not minimum.is_finite() or minimum <= 0:
+        hard.add(R.EXECUTION_CONSTRAINTS_UNKNOWN)
     if risk_input.signal_status != policy.live_signal_status:
         hard.add(R.SIGNAL_UNRELIABLE)
     if risk_input.action in policy.event_age_actions:
@@ -186,14 +198,19 @@ def evaluate(
                 soft.add(R.RESERVE_NOT_AUTO_USED)
         max_notional = min(max_notional, allowance)
 
-    if hard:
-        return _finish(BLOCK, hard | soft, ZERO, allowances, policy, input_hash)
-    if soft and max_notional < sizing_policy.min_notional_usd:
-        if max_notional > 0:
-            soft.add(R.ALLOWANCE_BELOW_MINIMUM_NOTIONAL)
-        return _finish(BLOCK, soft, ZERO, allowances, policy, input_hash)
-    if soft:
+    calculated = max_notional
+
+    def finish(result: str, codes: set[str], amount: Decimal) -> RiskResult:
         return _finish(
-            PASS_WITH_REDUCED_SIZE, soft, max_notional, allowances, policy, input_hash
+            result, codes, amount, allowances, policy, input_hash, calculated, minimum
         )
-    return _finish(PASS, set(), max_notional, allowances, policy, input_hash)
+
+    if hard:
+        return finish(BLOCK, hard | soft, ZERO)
+    if calculated < minimum:
+        # T10 (product owner, 2026-12-13): never round up to the minimum and
+        # never exceed the allowance; block, keeping the calculated amount.
+        return finish(BLOCK, soft | {R.UNIT_TOO_SMALL_FOR_ASSET}, ZERO)
+    if soft:
+        return finish(PASS_WITH_REDUCED_SIZE, soft, calculated)
+    return finish(PASS, set(), calculated)

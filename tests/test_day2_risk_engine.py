@@ -94,7 +94,7 @@ def test_total_gross_allowance_below_minimum_blocks() -> None:
     assert result.result == BLOCK
     assert result.max_notional == D("0.00")
     assert R.PORTFOLIO_EXPOSURE_LIMIT in result.reasons
-    assert R.ALLOWANCE_BELOW_MINIMUM_NOTIONAL in result.reasons
+    assert R.UNIT_TOO_SMALL_FOR_ASSET in result.reasons
 
 
 def test_total_gross_binding_limit_for_custom8_is_normal_capacity() -> None:
@@ -424,6 +424,7 @@ def test_reason_order_is_canonical() -> None:
         "direction_conflict": True,
         "asset_risk_state": "RISK_HIGH",
         "open_positions": 3,
+        "min_executable_notional": D("10"),
     }
     results = set()
     items = list(kwargs.items())
@@ -449,3 +450,84 @@ def test_unsupported_action_refused() -> None:
         risk_input(action="REVERSAL")
     with pytest.raises(ValueError):
         risk_input(sizing_source="RESERVE")
+
+
+# --- T10 regression (product owner decision, 2026-12-13) -------------------
+# Conflicting spec examples: B1-TEST-SPEC expected PASS_WITH_REDUCED_SIZE at
+# $5.00; the final T10 criterion and the owner decision say BLOCK with
+# UNIT_TOO_SMALL_FOR_ASSET, keeping the calculated $5.00 for audit.
+
+
+def test_t10_reduced_below_minimum_blocks_and_keeps_calculated_amount() -> None:
+    result = evaluate(risk_input(open_gross_notional=D("85"), target_notional=D("10")))
+    assert result.result == BLOCK
+    assert R.UNIT_TOO_SMALL_FOR_ASSET in result.reasons
+    assert result.max_notional == D("0.00")  # nothing executable
+    assert result.calculated_notional == D("5.00")  # preserved for audit
+    assert result.min_executable_notional == D("10")
+
+
+def test_t10_per_asset_reduction_below_minimum_blocks() -> None:
+    result = evaluate(risk_input(asset_gross_notional=D("20")))
+    assert (result.result, result.calculated_notional) == (BLOCK, D("5.00"))
+    assert set(result.reasons) == {R.ASSET_EXPOSURE_LIMIT, R.UNIT_TOO_SMALL_FOR_ASSET}
+
+
+def test_t10_never_rounds_up_and_never_exceeds_allowance() -> None:
+    for gross in (D("80.01"), D("81"), D("85"), D("89.99")):
+        result = evaluate(risk_input(open_gross_notional=gross))
+        assert result.result == BLOCK and result.max_notional == D("0.00")
+        assert result.calculated_notional == D("90") - gross
+        assert result.calculated_notional < D("10")
+    edge = evaluate(risk_input(open_gross_notional=D("80"), target_notional=D("20")))
+    assert (edge.result, edge.max_notional) == (PASS_WITH_REDUCED_SIZE, D("10.00"))
+
+
+def test_t10_minimum_is_asset_specific() -> None:
+    reduced = {"open_gross_notional": D("85"), "target_notional": D("10")}
+    low = evaluate(risk_input(min_executable_notional=D("5"), **reduced))
+    assert (low.result, low.max_notional) == (PASS_WITH_REDUCED_SIZE, D("5.00"))
+    high = evaluate(
+        risk_input(
+            "100-CUSTOM-8",
+            min_executable_notional=D("20"),
+            open_gross_notional=D("70"),
+            target_notional=D("20"),
+        )
+    )
+    assert high.result == BLOCK and high.calculated_notional == D("17.50")
+    assert R.UNIT_TOO_SMALL_FOR_ASSET in high.reasons
+
+
+def test_t10_target_below_minimum_blocks_without_any_limit() -> None:
+    result = evaluate(risk_input(action="INCREASE", target_notional=D("6.00")))
+    assert result.result == BLOCK
+    assert result.reasons == (R.UNIT_TOO_SMALL_FOR_ASSET,)
+    assert result.calculated_notional == D("6.00")
+
+
+@pytest.mark.parametrize("minimum", [None, D("0"), D("-1")])
+def test_t10_unknown_minimum_fails_closed(minimum) -> None:
+    result = evaluate(risk_input(min_executable_notional=minimum))
+    assert result.result == BLOCK
+    assert R.EXECUTION_CONSTRAINTS_UNKNOWN in result.reasons
+
+
+def test_t10_risk_reduction_ignores_minimum() -> None:
+    for action in ("REDUCE", "FULL_CLOSE"):
+        result = evaluate(
+            risk_input(
+                action=action, target_notional=D("3"), min_executable_notional=None
+            )
+        )
+        assert (result.result, result.max_notional) == (PASS, D("3.00"))
+
+
+def test_t10_engine_has_no_execution_mode_input() -> None:
+    import inspect
+
+    from app.decision import order_sizing
+
+    for func in (evaluate, order_sizing.normalize, order_sizing.constraints_from_meta):
+        assert "execution_mode" not in inspect.signature(func).parameters
+    assert "execution_mode" not in RiskInput.__dataclass_fields__

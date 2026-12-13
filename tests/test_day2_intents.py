@@ -18,9 +18,9 @@ from app.decision.risk_engine import evaluate
 from app.decision.versions import MASTER_VERSION_KEYS, current_versions
 from tests.day2_helpers import (
     SOURCE_NORMALIZATION_VERSION,
+    constraints,
     insert_source_event,
     intent_fields,
-    meta_entry,
     new_owner_id,
     purge_day2_rows,
     risk_input,
@@ -122,7 +122,7 @@ def _row(engine, intent_id):
 
 
 def test_persist_intent_stores_all_five_versions(engine, setup) -> None:
-    sized = normalize(Decimal("12.50"), "97000", meta_entry("BTC_T"))
+    sized = normalize(Decimal("12.50"), "97000", constraints("BTC_T"))
     row = _row(engine, _persist(engine, setup, sized=sized))
     expected = current_versions(SOURCE_NORMALIZATION_VERSION)
     assert {key: getattr(row, key) for key in MASTER_VERSION_KEYS} == expected
@@ -135,7 +135,7 @@ def test_persist_intent_stores_all_five_versions(engine, setup) -> None:
 
 
 def test_unit_too_small_is_rejected_intent(engine, setup) -> None:
-    sized = normalize(Decimal("10.00"), "97000", meta_entry("BTC_T"))
+    sized = normalize(Decimal("10.00"), "97000", constraints("BTC_T"))
     row = _row(engine, _persist(engine, setup, sized=sized))
     assert row.decision_outcome == "REJECTED"
     assert row.reject_reason_code == R.UNIT_TOO_SMALL_FOR_ASSET
@@ -178,6 +178,8 @@ def _raw_insert(connection, setup, **overrides):
         "base_unit": 12.5,
         "fallback_maximum": 25,
         "maximum_allowed_notional": 12.5,
+        "calculated_notional": 12.5,
+        "min_executable_notional": 10,
         "asset_risk_state": "RISK_NORMAL",
         "signal_status": "LIVE",
         "risk_result": "PASS",
@@ -278,3 +280,27 @@ def test_persist_intent_refuses_missing_or_unknown_fields(engine, setup) -> None
         persist_intent(connection, _fields(setup, asset=None), risk)
     with engine.begin() as connection, pytest.raises(ValueError):
         persist_intent(connection, _fields(setup, execution_mode="MAINNET"), risk)
+
+
+def test_t10_blocked_reduction_persists_calculated_amount(engine, setup) -> None:
+    """T10: BLOCK with UNIT_TOO_SMALL_FOR_ASSET, the calculated $5.00 kept for audit."""
+    risk = evaluate(
+        risk_input(
+            "100-CUSTOM-8",
+            asset_gross_notional=Decimal("20"),
+            target_notional=Decimal("12.50"),
+        )
+    )
+    row = _row(engine, _persist(engine, setup, risk=risk))
+    assert row.decision_outcome == "REJECTED"
+    assert row.reject_reason_code == R.UNIT_TOO_SMALL_FOR_ASSET
+    assert row.risk_result == "BLOCK"
+    assert row.maximum_allowed_notional == 0
+    assert row.calculated_notional == Decimal("5.00")
+    assert row.min_executable_notional == Decimal("10")
+    assert row.execution_mode == "SHADOW"
+
+
+def test_maximum_cannot_exceed_calculated_amount(engine, setup) -> None:
+    with engine.begin() as connection, pytest.raises(IntegrityError):
+        _raw_insert(connection, setup, maximum_allowed_notional=20)
