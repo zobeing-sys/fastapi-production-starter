@@ -12,9 +12,11 @@ blockchain collection:
 Stages (research only, FD-15/FD-16; nothing is user-facing, nothing triggers Follow,
 monitoring, Shadow or trading):
 
-1. Observation  - from STORED events only: a non-leader wallet that opens/adds the same
-   instrument, same direction, strictly after a leader's open/add and within the policy lag
-   (HL 300 s, Solana 120 s). Same-second trades never count. Only VERIFIED-consistency events.
+1. Observation  - from STORED events only: leader open/add fills are grouped into DECISIONS
+   (same instrument and direction, < 1 s apart). A non-leader wallet that opens/adds the same
+   instrument, same direction, strictly after a decision and within the policy lag
+   (HL 300 s, Solana 120 s) counts once for the latest such decision. Trades at or during
+   the decision never count. Only VERIFIED-consistency events.
 2. Promotion    - discovery.solana_discovery.promote_candidates (>= 3 distinct leader events).
 3. Verification - offline: a promoted candidate is VERIFIED only if the store already holds its
    events; coverage is taken from the stored checkpoints. Nothing is fetched.
@@ -47,6 +49,7 @@ from discovery.inference import _stream_for, run_inference  # noqa: E402
 from discovery.solana_discovery import promote_candidates  # noqa: E402
 from discovery.store import DiscoveryStore  # noqa: E402
 
+DECISION_MERGE_S = 1.0  # same as discovery.hl_discovery.DECISION_MERGE_MS
 MAX_LAG_S = {Chain.HYPERCORE_MAINNET.value: 300.0, Chain.SOLANA_MAINNET.value: 120.0}  # FD-15
 DEFAULT_WORKDIR = Path("/tmp/discovery-pipeline")
 
@@ -135,20 +138,29 @@ def observe(store: DiscoveryStore, *, since: datetime) -> dict:
                 by_inst.setdefault(le.instrument.key, []).append(le)
         for inst, les in by_inst.items():
             les.sort(key=lambda e: e.occurred_at)
+            # Group leader fills into DECISIONS: same direction, < 1 s after the previous fill.
+            decisions: list[list] = []
+            for le in les:
+                d = decisions[-1] if decisions else None
+                if d and d[0].direction == le.direction and \
+                        (le.occurred_at - d[-1].occurred_at).total_seconds() <= DECISION_MERGE_S:
+                    d.append(le)
+                else:
+                    decisions.append([le])
             for ce in others.get(inst, []):
-                # Attribute each candidate trade to at most ONE leader trade: the latest
-                # same-direction leader open/add strictly before it, within the lag.
-                prior = [le for le in les if le.direction == ce.direction
-                         and le.occurred_at <= ce.occurred_at]
+                # Attribute each candidate trade to at most ONE decision: the latest
+                # same-direction leader decision that started strictly before it.
+                prior = [d for d in decisions if d[0].direction == ce.direction
+                         and d[0].occurred_at <= ce.occurred_at]
                 if not prior:
                     continue
-                le = prior[-1]
-                lag = (ce.occurred_at - le.occurred_at).total_seconds()
-                if lag == 0:
-                    skipped_same_second += 1
+                d = prior[-1]
+                if ce.occurred_at <= d[-1].occurred_at:
+                    skipped_same_second += 1  # during / at the decision: ambiguous
                     continue
+                lag = (ce.occurred_at - d[0].occurred_at).total_seconds()
                 if lag <= max_lag and store.record_observation(
-                        w.chain.value, w.key, ce.wallet.key, le.event_id, ce.event_id, lag):
+                        w.chain.value, w.key, ce.wallet.key, d[0].event_id, ce.event_id, lag):
                     new += 1
                     per_chain[w.chain.value] += 1
     return {"leaders": len(lead), "other_wallets_with_events": len(

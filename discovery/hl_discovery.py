@@ -31,24 +31,59 @@ MAX_STREAM_COINS = 5
 ALLOWED_WS_SUBSCRIPTIONS = frozenset({"trades"})  # coin-level only; never user-specific
 
 
-@dataclass(frozen=True)
-class LeaderTrade:
+# Leader trades on the same coin and side less than this apart belong to ONE decision
+# (a taker order that sweeps the book prints many trades in the same block / millisecond).
+DECISION_MERGE_MS = 1_000
+
+
+@dataclass
+class LeaderDecision:
+    """One leader decision: consecutive same-coin, same-side trades (any number of fills)."""
+
     leader_key: str
     coin: str
     side: str  # 'B' bought, 'A' sold
-    time_ms: int
-    tid: int
+    first_ms: int
+    last_ms: int
+    first_tid: int
+    fills: int = 1
+
+    @property
+    def ref(self) -> str:
+        return f"hl:{self.coin}:decision:{self.first_tid}"
 
 
 class TradeStreamProcessor:
-    """Turns public trades into (leader -> candidate) observations. Pure, no I/O."""
+    """Turns public trades into (leader -> candidate) observations. Pure, no I/O.
+
+    Observations are counted per DISTINCT LEADER DECISION, never per fill: a candidate trade
+    is attributed to at most one decision (the latest same-coin, same-side leader decision
+    that started strictly before it, within the lag), and repeated candidate trades after the
+    same decision count once (unique per leader_ref). Promotion therefore needs trades after
+    >= 3 different leader decisions.
+    """
 
     def __init__(self, store: DiscoveryStore, leaders: Iterable[WalletRef],
-                 max_lag: timedelta = HL_MAX_LAG) -> None:
+                 max_lag: timedelta = HL_MAX_LAG,
+                 merge_ms: int = DECISION_MERGE_MS) -> None:
         self.store = store
         self.leaders = {w.address: w for w in leaders if w.chain is Chain.HYPERCORE_MAINNET}
         self.max_lag_ms = int(max_lag.total_seconds() * 1000)
-        self.recent: dict[str, deque[LeaderTrade]] = {}
+        self.merge_ms = merge_ms
+        self.recent: dict[str, deque[LeaderDecision]] = {}
+        self.decisions: dict[str, int] = {}  # leader_key -> distinct decisions seen
+
+    def _leader_trade(self, buf: deque, leader: WalletRef, coin: str, side: str, t: int,
+                      tid: int) -> None:
+        for d in reversed(buf):
+            if d.leader_key == leader.key and d.side == side:
+                if t - d.last_ms <= self.merge_ms:
+                    d.last_ms = max(d.last_ms, t)
+                    d.fills += 1
+                    return
+                break
+        buf.append(LeaderDecision(leader.key, coin, side, t, t, tid))
+        self.decisions[leader.key] = self.decisions.get(leader.key, 0) + 1
 
     def on_trade(self, trade: dict) -> int:
         coin = trade["coin"]
@@ -58,22 +93,29 @@ class TradeStreamProcessor:
         if len(users) != 2:
             return 0
         buf = self.recent.setdefault(coin, deque())
-        while buf and t - buf[0].time_ms > self.max_lag_ms:
+        while buf and t - buf[0].last_ms > self.max_lag_ms:
             buf.popleft()
         obs = 0
         for side, user in (("B", users[0]), ("A", users[1])):
             leader = self.leaders.get(user)
             if leader is not None:
-                buf.append(LeaderTrade(leader.key, coin, side, t, tid))
+                self._leader_trade(buf, leader, coin, side, t, tid)
                 continue
-            for lt in buf:
-                lag = t - lt.time_ms
-                if lt.side != side or lag <= 0:  # same instant: ambiguous, never counts
+            cand = WalletRef.of(Chain.HYPERCORE_MAINNET, user)
+            seen: set[str] = set()
+            for d in reversed(buf):  # latest decision first, one per leader
+                if d.side != side or d.leader_key in seen:
                     continue
-                cand = WalletRef.of(Chain.HYPERCORE_MAINNET, user)
+                lag = t - d.first_ms
+                if t <= d.last_ms:  # during the decision itself: ambiguous, never counts
+                    seen.add(d.leader_key)
+                    continue
+                if lag > self.max_lag_ms:
+                    continue
+                seen.add(d.leader_key)
                 if self.store.record_observation(
-                    Chain.HYPERCORE_MAINNET.value, lt.leader_key, cand.key,
-                    f"hl:{coin}:tid:{lt.tid}", f"hl:{coin}:tid:{tid}", lag / 1000,
+                    Chain.HYPERCORE_MAINNET.value, d.leader_key, cand.key, d.ref,
+                    f"hl:{coin}:tid:{tid}", lag / 1000,
                 ):
                     obs += 1
         return obs

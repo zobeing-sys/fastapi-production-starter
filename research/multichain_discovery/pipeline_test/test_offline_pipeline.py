@@ -133,3 +133,21 @@ def test_verification_never_fetches_and_never_verifies_without_events(tmp_path):
 def test_cli_synthetic_writes_report(tmp_path, capsys):
     assert op.main(["synthetic", "--workdir", str(tmp_path)]) == 0
     assert (tmp_path / "synthetic-report.json").exists()
+
+
+def test_observation_counts_decisions_not_fills(tmp_path):
+    store = DiscoveryStore(str(tmp_path / "d.sqlite"))
+    lead, cand = sc.hl("dec-leader"), sc.hl("dec-cand")
+    store.add_hl_leader(lead, "test")
+    t = T0
+    # one decision = 30 fills in the same instant; another decision 2 h later
+    L = [perp_event(lead, "BTC", t, i, i + 1) for i in range(30)]
+    L += [perp_event(lead, "BTC", t + timedelta(hours=2), 30, 31)]
+    C = [perp_event(cand, "BTC", t + timedelta(seconds=10 + k), k, k + 1) for k in range(5)]
+    C += [perp_event(cand, "BTC", t + timedelta(hours=2, seconds=20), 5, 6)]
+    store.ingest("hl|l", L, {"x": 1}, coverage_from=None, coverage_complete=False)
+    store.ingest("hl|c", C, {"x": 1}, coverage_from=None, coverage_complete=False)
+    res = op.observe(store, since=t - timedelta(days=1))
+    assert res["new_observations"] == 2  # two decisions, not 30 fills / 6 trades
+    assert op.promote(store)["promoted_total"] == 0
+    store.close()
