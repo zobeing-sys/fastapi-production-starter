@@ -1,6 +1,6 @@
 """Live-data check for the V1.1 Discovery MVP (read-only, isolated environment only).
 
-Does not change any code under test (discovery/ at ac82ca8). Every step is read-only:
+Does not change any code under test (discovery/ at 40fa36c). Every step is read-only:
 public Hyperliquid data and Solana JSON-RPC reads through Helius Free. Output is redacted so
 the Helius URL / API key can never be printed. Writes only to a local SQLite research file and
 to the throwaway local PostgreSQL that holds the shared rate-limit ledger.
@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, urlparse
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-CODE_UNDER_TEST = "ac82ca8"
+CODE_UNDER_TEST = "40fa36c"
 WORKDIR = Path(os.environ.get("DISCOVERY_LIVE_DIR", "/tmp/discovery-live"))
 EVIDENCE = WORKDIR / "evidence.jsonl"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
