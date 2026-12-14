@@ -8,6 +8,7 @@ from sqlalchemy import inspect, text
 
 from app import __version__
 from app.core.dependencies import verify_backend_bearer_token
+from app.core.reference_clock import db_now
 from app.services.day1_readiness import unavailable_readiness
 from app.services.nansen_health import get_nansen_evidence
 from app.services.service_incidents import global_health_evidence
@@ -53,6 +54,9 @@ def websocket_evidence(request: Request) -> dict:
                 WHERE w.role = 'market_data' AND w.state = 'ACTIVE'
                 ORDER BY w.heartbeat_at DESC LIMIT 1
             """)).mappings().first()
+            # Age the market worker's rows against the same PostgreSQL
+            # clock that stamped them, never this container's clock.
+            now = db_now(db)
         if not row:
             return result
         metadata = row["metadata"] if isinstance(row["metadata"], dict) else {}
@@ -77,7 +81,6 @@ def websocket_evidence(request: Request) -> dict:
         })
         if not heartbeat or not last_message:
             return result
-        now = datetime.now(UTC)
         heartbeat_age = (now - heartbeat).total_seconds()
         message_age = (now - last_message).total_seconds()
         result["feed_age_seconds"] = max(0, int(message_age))

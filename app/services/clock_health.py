@@ -1,10 +1,18 @@
 """
 FomoCopy V1 - Backend clock-health evidence producer.
 
-Measures the backend wall-clock offset against Hyperliquid's server time
-(the `time` field of a public /info clearinghouseState response) with
-NTP-style round-trip compensation. The sample with the smallest round trip
-wins; its half round trip is the measurement uncertainty.
+Measures the offset of FomoCopy's REFERENCE clock (PostgreSQL
+clock_timestamp(), see app.core.reference_clock) against Hyperliquid's
+server time (the `time` field of a public /info clearinghouseState response)
+with NTP-style round-trip compensation. The sample with the smallest round
+trip wins; its half round trip is the measurement uncertainty.
+
+The reference clock is what every internal distributed timestamp uses, so
+it is the clock that decides SAFE_MODE. The measuring container's own wall
+clock is reduced to the reference through its measured offset to
+PostgreSQL (both uncertainties are added); that local offset stays
+observable as a WARNING incident (LOCAL_CLOCK_DRIFT) and never by itself
+blocks or greens health.
 
 Clock evidence is VERIFIED only from a successful measurement within the
 warning threshold. A failed measurement is recorded as UNAVAILABLE (never
@@ -23,10 +31,15 @@ from datetime import UTC, datetime
 
 from sqlalchemy import text
 
+from app.core.reference_clock import (
+    REFERENCE,
+    calibrate,
+    classify_local_drift,
+    db_now,
+)
 from app.services.critical_evidence import (
     EvidenceThresholds,
     load_thresholds,
-    utc_now,
 )
 from app.services.hyperliquid_account_state import (
     post_info_request,
@@ -225,17 +238,49 @@ def sync_clock_incidents(
         )
 
 
+def reference_offset(local_measurement: dict, local_clock: dict) -> dict:
+    """Reduce a local-clock measurement to the PostgreSQL reference clock.
+
+    hyperliquid - reference = (hyperliquid - local) + (local - reference);
+    the two uncertainties add up. The local offset is kept for diagnosis.
+    """
+    local_offset = float(local_measurement["offset_ms"])
+    local_minus_reference = float(local_clock["local_minus_reference_ms"])
+    return {
+        **local_measurement,
+        "reference": REFERENCE,
+        "offset_ms": round(local_offset + local_minus_reference, 1),
+        "uncertainty_ms": round(
+            float(local_measurement["uncertainty_ms"])
+            + float(local_clock["uncertainty_ms"]), 1),
+        "local_offset_ms": local_offset,
+        "local_uncertainty_ms": float(local_measurement["uncertainty_ms"]),
+        "local_minus_reference_ms": local_minus_reference,
+        "reference_uncertainty_ms": float(local_clock["uncertainty_ms"]),
+    }
+
+
 def run_clock_check(
     engine,
     *,
     thresholds: EvidenceThresholds | None = None,
     measure: Callable[..., dict] = measure_clock_offset,
-    now: Callable[[], datetime] = utc_now,
+    now: Callable[[], datetime] | None = None,
 ) -> dict:
-    """Take one measurement and persist it. Never raises on source failure."""
+    """Take one measurement and persist it. Never raises on source failure.
+
+    The classified offset is the REFERENCE clock's (PostgreSQL); without a
+    fresh reference calibration the check is UNAVAILABLE, never VERIFIED.
+    """
     thresholds = thresholds or load_thresholds()
     try:
-        measurement = measure(max_rtt_ms=thresholds.clock_max_rtt_ms)
+        local_measurement = measure(max_rtt_ms=thresholds.clock_max_rtt_ms)
+        # Calibrate right after the Hyperliquid samples so both offsets
+        # describe the same moment of this container's clock.
+        local_clock = calibrate(engine)
+        if local_clock.get("status") != "CALIBRATED":
+            raise ClockMeasurementUnavailable("reference clock not calibrated")
+        measurement = reference_offset(local_measurement, local_clock)
         status = classify_clock(measurement, thresholds)
     except Exception as exc:
         measurement = {
@@ -246,10 +291,96 @@ def run_clock_check(
         LOG.warning("Clock measurement unavailable: %s", type(exc).__name__)
     measurement["warning_ms"] = thresholds.clock_warning_ms
     measurement["critical_ms"] = thresholds.clock_critical_ms
-    stamp = now().astimezone(UTC)
     with engine.begin() as connection:
+        stamp = (now() if now is not None else db_now(connection)).astimezone(UTC)
         record_clock_check(
             connection, status=status, measurement=measurement, checked_at=stamp
         )
         sync_clock_incidents(connection, status, measurement, stamp)
     return {"status": status, **measurement, "checked_at": stamp.isoformat()}
+
+
+# Local wall-clock drift of one process against the reference clock.
+# Observability only: WARNING severity never blocks or greens Global Health
+# (the reference clock check above decides SAFE_MODE).
+LOCAL_DRIFT_INCIDENT_PREFIX = "LOCAL_CLOCK_DRIFT"
+LOCAL_DRIFT_SEVERITY = "WARNING"
+LOCAL_DRIFT_SYNC_SECONDS = 60.0
+_LOCAL_DRIFT_STATE: dict[str, tuple[str, float]] = {}
+
+
+def local_drift_incident_type(producer: str) -> str:
+    """One incident identity per process, under the existing 'backend' service
+    (service_incidents.service references system_connections)."""
+    return (
+        f"{LOCAL_DRIFT_INCIDENT_PREFIX}_"
+        + "".join(c if c.isalnum() else "_" for c in producer).upper()
+    )
+
+
+def sync_local_clock_drift(
+    connection,
+    *,
+    producer: str,
+    evidence: dict,
+    stamp: datetime,
+    thresholds: EvidenceThresholds | None = None,
+    force: bool = False,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> str:
+    """Open/observe or resolve this producer's LOCAL_CLOCK_DRIFT incident.
+
+    DRIFT (certainly beyond the warning threshold) opens or observes the
+    incident; OK (certainly within it) resolves it; UNCERTAIN and
+    UNCALIBRATED change nothing. Writes are throttled per producer to one
+    every LOCAL_DRIFT_SYNC_SECONDS unless the classification changes.
+    """
+    from app.services.service_incidents import (
+        open_or_observe_incident,
+        resolve_incident_by_key,
+    )
+
+    thresholds = thresholds or load_thresholds()
+    status = classify_local_drift(evidence, thresholds.clock_warning_ms)
+    previous = _LOCAL_DRIFT_STATE.get(producer)
+    current = monotonic()
+    if (
+        not force
+        and previous is not None
+        and previous[0] == status
+        and current - previous[1] < LOCAL_DRIFT_SYNC_SECONDS
+    ):
+        return status
+    incident_type = local_drift_incident_type(producer)
+    detail = {
+        "producer": producer,
+        "local_clock_status": status,
+        "warning_ms": thresholds.clock_warning_ms,
+        **evidence,
+    }
+    # Observability must never break the caller's transaction (a heartbeat
+    # failure makes the position worker fail closed): isolate it in a
+    # savepoint and retry on the next call if it fails.
+    try:
+        with connection.begin_nested():
+            if status == "DRIFT":
+                open_or_observe_incident(
+                    connection,
+                    service=CLOCK_INCIDENT_SERVICE,
+                    incident_type=incident_type,
+                    severity=LOCAL_DRIFT_SEVERITY,
+                    evidence=detail,
+                    observed_at=stamp,
+                )
+            elif status == "OK":
+                resolve_incident_by_key(
+                    connection,
+                    incident_key=f"{CLOCK_INCIDENT_SERVICE}:{incident_type}",
+                    evidence=detail,
+                    resolved_at=stamp,
+                )
+    except Exception:
+        LOG.exception("Local clock drift incident could not be synchronized")
+        return status
+    _LOCAL_DRIFT_STATE[producer] = (status, current)
+    return status

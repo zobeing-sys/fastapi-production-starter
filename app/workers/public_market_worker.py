@@ -8,11 +8,18 @@ import signal
 import socket
 import uuid
 
-from datetime import datetime, timezone
 from time import monotonic
 
 from sqlalchemy import create_engine, text
 from websockets.asyncio.client import connect
+
+from app.core.reference_clock import (
+    calibrate,
+    db_now,
+    local_clock_evidence,
+    reference_now,
+)
+from app.services.clock_health import sync_local_clock_drift
 
 
 WS_URL = "wss://api.hyperliquid.xyz/ws"
@@ -43,7 +50,13 @@ log = logging.getLogger("fomocopy.market")
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    """Internal "now": PostgreSQL reference time (see app.core.reference_clock).
+
+    Frame arrival times are taken without a database round trip, so they use
+    this container's clock corrected by its measured offset to PostgreSQL;
+    each heartbeat recalibrates that offset.
+    """
+    return reference_now()
 
 
 def create_database_engine():
@@ -87,23 +100,23 @@ def publish_state(
             "Database advisory-lock session lost"
         )
 
-    timestamp = utc_now()
-
     worker_state = (
         "ACTIVE"
         if state == "CONNECTED"
         else "STANDBY"
     )
 
-    metadata = json.dumps({
-        "message_count": message_count,
-        "last_message_at": (
-            last_message.isoformat()
-            if last_message
-            else None
-        ),
-        "socket_state": state,
-    })
+    def metadata_json(local_clock):
+        return json.dumps({
+            "message_count": message_count,
+            "last_message_at": (
+                last_message.isoformat()
+                if last_message
+                else None
+            ),
+            "socket_state": state,
+            "local_clock": local_clock,
+        })
 
     if state in (
         "DEGRADED",
@@ -115,6 +128,12 @@ def publish_state(
         )[:500]
 
     with engine.begin() as db:
+        # Heartbeat and feed rows are aged by other processes: stamp them
+        # with the PostgreSQL reference clock (this also recalibrates the
+        # offset used for frame arrival times).
+        timestamp = db_now(db)
+        local_clock = local_clock_evidence()
+        metadata = metadata_json(local_clock)
 
         db.execute(
             text("""
@@ -230,6 +249,10 @@ def publish_state(
                 "connected": state == "CONNECTED",
                 "error": error,
             },
+        )
+
+        sync_local_clock_drift(
+            db, producer=WORKER_ID, evidence=local_clock, stamp=timestamp,
         )
 
 
@@ -382,6 +405,13 @@ async def monitor(
 
 def main():
     engine = create_database_engine()
+    # Measure this container's offset to the PostgreSQL reference clock
+    # before the first frame arrival time is taken; every heartbeat
+    # refreshes it.
+    try:
+        calibrate(engine)
+    except Exception:
+        log.exception("Reference clock calibration failed at startup")
 
     lock_connection = None
     acquired = False

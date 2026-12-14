@@ -29,6 +29,8 @@ from typing import Any
 
 from sqlalchemy import text
 
+from app.core.reference_clock import reference_now
+
 LOG = logging.getLogger("fomocopy.critical_evidence")
 
 VERIFIED = "VERIFIED"
@@ -103,7 +105,8 @@ def load_thresholds(environ: dict[str, str] | None = None) -> EvidenceThresholds
 
 
 def utc_now() -> datetime:
-    return datetime.now(UTC)
+    """Internal "now": PostgreSQL reference time (see app.core.reference_clock)."""
+    return reference_now()
 
 
 def _aware(value: datetime | None) -> datetime | None:

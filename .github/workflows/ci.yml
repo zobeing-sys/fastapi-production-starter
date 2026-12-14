@@ -131,6 +131,8 @@ jobs:
           python -m ruff check tests/test_global_health_states.py
           python -m ruff check app/services/critical_evidence.py
           python -m ruff check app/services/clock_health.py
+          python -m ruff check app/core/reference_clock.py
+          python -m ruff check tests/test_clock_reference.py
           python -m ruff check app/services/asset_risk_health.py
           python -m ruff check app/services/position_reconciliation.py
           python -m ruff check alembic/versions/0017_critical_evidence.py

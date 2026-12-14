@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 from sqlalchemy import text
 
 from app.core.config import get_settings
+from app.core.reference_clock import db_now, local_clock_evidence, reference_now
 from app.db.session import create_engine_from_settings
+from app.services.clock_health import sync_local_clock_drift
 from app.services.service_incidents import (
     global_health_evidence,
     open_or_observe_incident,
@@ -25,13 +27,15 @@ from app.workers.position_monitor_worker import (
 )
 
 LOG = logging.getLogger("fomocopy.position_watchdog")
+WATCHDOG_ID = "position-worker-watchdog"
 WATCHDOG_INTERVAL_SECONDS = 10
 HEARTBEAT_STALE_SECONDS = 20
 STOP = False
 
 
 def utc_now() -> datetime:
-    return datetime.now(UTC)
+    """Internal "now": PostgreSQL reference time (see app.core.reference_clock)."""
+    return reference_now()
 
 
 def request_stop(_signum: int, _frame: object) -> None:
@@ -92,7 +96,10 @@ def inspect_worker(engine) -> dict:
             lock_pid = row["metadata"].get("lock_backend_pid")
         if isinstance(lock_pid, int) and not isinstance(lock_pid, bool):
             lock_held = advisory_lock_is_held(connection, lock_pid, LOCK_KEY)
-    state, reason = classify_worker(row, lock_held)
+        # Age the heartbeat (stamped by the worker with the PostgreSQL clock)
+        # against the same PostgreSQL clock.
+        reference = db_now(connection)
+    state, reason = classify_worker(row, lock_held, now=reference)
     return {
         "state": state,
         "reason": reason,
@@ -107,9 +114,11 @@ def inspect_worker(engine) -> dict:
 
 def record_watchdog_result(engine, result: dict, latency_ms: int | None = None) -> None:
     """Store every inspection, and deduplicate incident state separately."""
-    checked_at = utc_now()
-    detail = json.dumps(result)
     with engine.begin() as connection:
+        # checked_at is aged by the API: stamp it with the PostgreSQL clock.
+        checked_at = db_now(connection)
+        local_clock = local_clock_evidence()
+        detail = json.dumps({**result, "local_clock": local_clock})
         connection.execute(
             text("""
                 UPDATE system_connections
@@ -152,7 +161,11 @@ def record_watchdog_result(engine, result: dict, latency_ms: int | None = None) 
                 evidence={**result, "observed_at": checked_at.isoformat()},
                 observed_at=checked_at,
             )
-        health = global_health_evidence(connection)
+        sync_local_clock_drift(
+            connection, producer=WATCHDOG_ID, evidence=local_clock,
+            stamp=checked_at,
+        )
+        health = global_health_evidence(connection, now=checked_at)
         connection.execute(
             text("""
                 INSERT INTO service_health (service, state, latency_ms, detail, checked_at)
