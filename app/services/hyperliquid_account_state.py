@@ -7,11 +7,12 @@ Only public /info requests are made. No key, signing, orders, or DB writes.
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from app.core.reference_clock import reference_now
 from app.services.rate_limit_priority import (
     admit_hyperliquid_info,
     settle_hyperliquid_failure,
@@ -45,7 +46,12 @@ class AccountSnapshot:
 
 
 def utc_now():
-    return datetime.now(timezone.utc)
+    """Observation time: PostgreSQL reference time (app.core.reference_clock).
+
+    It becomes wallet_source_evidence.last_success_at, which other processes
+    age. The Hyperliquid source time (source_time_ms) is kept as returned.
+    """
+    return reference_now()
 
 
 def normalize_wallet(value):

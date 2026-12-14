@@ -525,3 +525,62 @@ def test_application_runs_with_runtime_privileges_only(
             WHERE n.nspname = 'public' AND c.relkind = 'S'
         """)).scalar_one() in (True, None)
     engine.dispose()
+
+
+def test_clock_reference_paths_run_with_runtime_privileges_only(
+    cluster, separated, monkeypatch
+):
+    """PR #26 clock reference under the PR #24 runtime role (fomocopy_app):
+    heartbeat, watchdog, reference clock check, local-drift incident (in a
+    savepoint) and Global Health, with every worker clock 3 s ahead."""
+    import time as _time
+
+    from app.core import reference_clock
+    from app.services import clock_health
+    from app.services.service_incidents import global_health_evidence
+    from app.workers import position_monitor_worker as worker
+    from app.workers import position_worker_watchdog as watchdog
+
+    settings = runtime_settings(separated)
+    engine = create_engine_from_settings(settings)
+    skewed = reference_clock.ReferenceClock(wall_clock=lambda: _time.time() + 3.0)
+    monkeypatch.setattr(reference_clock, "REFERENCE_CLOCK", skewed)
+    holder = engine.connect()
+    try:
+        assert holder.execute(text("SELECT current_user")).scalar_one() == (
+            cluster["names"]["app"])
+        pid = holder.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        assert holder.execute(text("SELECT pg_try_advisory_lock(:key)"),
+                              {"key": worker.LOCK_KEY}).scalar_one() is True
+        holder.commit()
+
+        assert worker.publish_heartbeat(
+            engine, instance_id="role-clock-test",
+            started_at=datetime.now(UTC), backend_pid=pid) is True
+        result = watchdog.inspect_worker(engine)
+        assert result["state"] == "CONNECTED", result
+        watchdog.record_watchdog_result(engine, result, latency_ms=1)
+        check = clock_health.run_clock_check(
+            engine, measure=lambda **_: {"offset_ms": -3000.0,
+                                         "uncertainty_ms": 20.0,
+                                         "source": "test"})
+        assert check["status"] == "VERIFIED", check
+
+        with engine.connect() as connection:
+            evidence = global_health_evidence(connection, feed_status="VERIFIED")
+            assert evidence["heartbeat_age_seconds"] >= 0
+            assert evidence["watchdog_status"] == "CONNECTED"
+            assert evidence["position_worker_state"] == "ACTIVE"
+            assert evidence["critical_evidence"]["clock"] == "VERIFIED"
+            drift = connection.execute(text(
+                "SELECT severity, lifecycle_status FROM service_incidents "
+                "WHERE incident_key = "
+                "'backend:LOCAL_CLOCK_DRIFT_POSITION_MONITOR_PRIMARY'"
+            )).one()
+            assert tuple(drift) == ("WARNING", "OPEN")
+    finally:
+        holder.execute(text("SELECT pg_advisory_unlock(:key)"),
+                       {"key": worker.LOCK_KEY})
+        holder.commit()
+        holder.close()
+        engine.dispose()

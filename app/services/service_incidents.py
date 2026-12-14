@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
+from app.core.reference_clock import db_now
 from app.services.critical_evidence import (
     collect_critical_evidence,
     load_thresholds,
@@ -91,7 +92,7 @@ def open_or_observe_incident(
     """
     if severity not in SEVERITY_ORDER:
         raise ValueError(f"Unsupported incident severity: {severity}")
-    stamp = observed_at or datetime.now(UTC)
+    stamp = observed_at or db_now(connection)
     incident_key = f"{service}:{incident_type}"
     connection.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
@@ -190,7 +191,7 @@ def resolve_verified_incidents(
     resolved_at: datetime | None = None,
 ) -> int:
     """Resolve open/acknowledged incidents only on positive recovery evidence."""
-    stamp = resolved_at or datetime.now(UTC)
+    stamp = resolved_at or db_now(connection)
     rows = connection.execute(
         text("""
             SELECT incident_id, incident_key, lifecycle_status, evidence
@@ -240,7 +241,7 @@ def resolve_incident_by_key(
     Targeted by key so that one producer's recovery never resolves another
     producer's incident. REQUIRES_REVIEW incidents are never auto-resolved.
     """
-    stamp = resolved_at or datetime.now(UTC)
+    stamp = resolved_at or db_now(connection)
     rows = connection.execute(
         text("""
             SELECT incident_id, lifecycle_status, evidence
@@ -399,7 +400,13 @@ def global_health_evidence(
       watchdog not connected, unresolved critical incident).
     - WATCH: foundation is good but some critical evidence is unverified.
     - HEALTHY: all critical evidence verified.
+
+    Every age is measured against ONE clock: the PostgreSQL reference clock
+    (clock_timestamp()), which also stamped the rows being aged. A negative
+    age (a row from the future) is still rejected, fail closed.
     """
+    if now is None:
+        now = db_now(connection)
     worker = connection.execute(
         text("""
             SELECT state, heartbeat_at, metadata FROM worker_registry
@@ -417,7 +424,7 @@ def global_health_evidence(
         if heartbeat is not None and heartbeat.tzinfo is None:
             heartbeat = heartbeat.replace(tzinfo=UTC)
         heartbeat_age = (
-            (datetime.now(UTC) - heartbeat).total_seconds() if heartbeat else None
+            (now - heartbeat).total_seconds() if heartbeat else None
         )
         metadata = worker["metadata"] if isinstance(worker["metadata"], dict) else {}
         pid = metadata.get("lock_backend_pid")
@@ -456,7 +463,7 @@ def global_health_evidence(
         checked_at = watchdog["checked_at"]
         if checked_at.tzinfo is None:
             checked_at = checked_at.replace(tzinfo=UTC)
-        watchdog_age = (datetime.now(UTC) - checked_at).total_seconds()
+        watchdog_age = (now - checked_at).total_seconds()
         if 0 <= watchdog_age <= WATCHDOG_STALE_SECONDS:
             watchdog_status = (
                 "CONNECTED" if watchdog["state"] == "CONNECTED" else "DEGRADED"

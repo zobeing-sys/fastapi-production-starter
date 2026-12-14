@@ -41,12 +41,18 @@ import socket
 import sys
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, text, update
 
 from app.core.config import get_settings
+from app.core.reference_clock import (
+    calibrate,
+    db_now,
+    local_clock_evidence,
+    reference_now,
+)
 from app.db.session import create_engine_from_settings, create_session_factory
 from app.models.trader_watchlist import MAX_ACTIVE_WALLETS, TraderWatchlist
 from app.services.asset_risk_health import (
@@ -61,7 +67,7 @@ from app.services.backfill_retry import (
     record_recovery_gap,
     retry_after_from,
 )
-from app.services.clock_health import run_clock_check
+from app.services.clock_health import run_clock_check, sync_local_clock_drift
 from app.services.critical_evidence import (
     load_thresholds,
     record_reconciliation,
@@ -133,7 +139,8 @@ EXIT_FAILURE = 1
 
 
 def utc_now() -> datetime:
-    return datetime.now(UTC)
+    """Internal "now": PostgreSQL reference time (see app.core.reference_clock)."""
+    return reference_now()
 
 
 def request_stop(_signum: int, _frame: object) -> None:
@@ -837,21 +844,25 @@ def publish_heartbeat(
 ) -> bool:
     """Persist worker heartbeat and observed lock ownership independently."""
     lock_held = _lock_is_held(engine, backend_pid)
-    stamp = utc_now()
     effective_state = status if status != "ACTIVE" or lock_held else "STANDBY"
-    metadata = {
-        "worker_identity": WORKER_ID,
-        "role": ROLE,
-        "instance_id": instance_id,
-        "status": effective_state,
-        "heartbeat_at": stamp.isoformat(),
-        "started_at": started_at.isoformat(),
-        "lock_key": LOCK_KEY,
-        "lock_backend_pid": backend_pid,
-        "lock_held": lock_held,
-        "last_error": last_error[:500] if last_error else None,
-    }
     with engine.begin() as connection:
+        # The heartbeat is aged by other processes: stamp it with the
+        # PostgreSQL reference clock, never this container's wall clock.
+        stamp = db_now(connection)
+        local_clock = local_clock_evidence()
+        metadata = {
+            "worker_identity": WORKER_ID,
+            "role": ROLE,
+            "instance_id": instance_id,
+            "status": effective_state,
+            "heartbeat_at": stamp.isoformat(),
+            "started_at": started_at.isoformat(),
+            "lock_key": LOCK_KEY,
+            "lock_backend_pid": backend_pid,
+            "lock_held": lock_held,
+            "last_error": last_error[:500] if last_error else None,
+            "local_clock": local_clock,
+        }
         connection.execute(
             text("""
                 INSERT INTO worker_registry
@@ -876,6 +887,9 @@ def publish_heartbeat(
                 "started": started_at,
                 "metadata": json.dumps(metadata),
             },
+        )
+        sync_local_clock_drift(
+            connection, producer=WORKER_ID, evidence=local_clock, stamp=stamp
         )
     return lock_held
 
@@ -958,6 +972,12 @@ def run() -> int:
     # Every Hyperliquid request from this process reserves weight in the
     # shared durable budget.
     configure_rate_limit_store(engine, producer=WORKER_ID)
+    # Measure this container's offset to the PostgreSQL reference clock
+    # before taking any internal timestamp; every heartbeat refreshes it.
+    try:
+        calibrate(engine)
+    except Exception:
+        LOG.exception("Reference clock calibration failed at startup")
     lock_connection = None
     heartbeat_stop = threading.Event()
     heartbeat_thread = None
