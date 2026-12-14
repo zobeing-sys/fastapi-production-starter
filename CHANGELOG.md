@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prompt 3 / Day-2 batch B1: shared Decision Engine foundations, **SHADOW ONLY** (migration `0024_day2_foundations`). No worker, route, network call, order or signing; nothing reads these tables yet.
+  - `app/decision/`: pure, deterministic and versioned in code (OD-4). `policy.py` holds `decision-engine-v1.0.0`, `capital-v1.0.0`, `risk-v1.0.0` and `order-sizing-v1.0.0` with the values approved on 2026-12-11 for Shadow only (D1, D2, D3, OD-1 to OD-6, A1); `register_policies()` stores each version once in `policy_versions` and fails closed on any mismatch.
+  - Capital Engine: capital exactly $100 / $500 / $1,000; STANDARD 10 units (default) or CUSTOM 8 units for $100 only; Management Reserve = 1 unit and never part of new-risk capacity; fallback maximum 25%; max 3 positions; `final_auto_fallback` = MIN of the six Prompt 3 Section 12 terms, $0 for RISK_HIGH / RISK_BLOCKED.
+  - Risk Engine: PASS / PASS_WITH_REDUCED_SIZE / BLOCK with sorted reasons and canonical input/output hashes. Gross-notional limits (90% portfolio, 25% asset) independent of leverage; reduced size below the asset minimum blocks; max 2 traders per asset; 10% daily simulated loss; 15 s event age for OPEN and INCREASE; Entry Quality GOOD <= 0.3%, MOVED <= 1.0%, TOO_LATE > 1.0%; every asset risk state except RISK_NORMAL blocks new risk; REDUCE and FULL_CLOSE are never blocked.
+  - Order Sizing: price <= 5 significant figures and <= (6 - szDecimals) decimals; size rounded down to szDecimals, notional never above the target, never padded to the asset minimum (`UNIT_TOO_SMALL_FOR_ASSET`); leverage min(3, asset max), isolated; partial REDUCE below the minimum deferred and accumulated; FULL_CLOSE below the minimum flagged `EXIT_BELOW_MINIMUM_UNVERIFIED`.
+  - T10 decision (product owner, 2026-12-13): an order reduced below the asset's minimum executable notional is BLOCKED with `UNIT_TOO_SMALL_FOR_ASSET`; the calculated amount is kept for audit (`calculated_notional`). Minimums are asset-specific (`AssetExecutionConstraints`, per-venue table plus per-asset overrides; no universal $10). See `docs/architecture/day2-t10-minimum-notional.md`.
+  - Append-only tables `policy_versions`, `capital_configurations`, `execution_intents` (triggers from 0023, listed in `APPEND_ONLY_TABLES` for runtime INSERT + SELECT only). `execution_mode` is CHECKed to `SHADOW`, `live_eligible` to false, and all five Master Section 6 versions are NOT NULL. `persist_intent()` writes an `EXECUTION_INTENT_RECORDED` audit event in the same transaction.
+
 ### Security
 
 - PostgreSQL role separation (no new migration):
