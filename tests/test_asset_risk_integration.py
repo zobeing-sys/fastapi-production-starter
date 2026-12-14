@@ -259,48 +259,58 @@ def test_registration_does_not_authorize_trading(
 
 # ==================================================
 # DAY-1 REMEDIATION: INFO NEVER PROMOTES RISK,
-# RISK_NORMAL ONLY VIA VERIFIED COMPLETE COVERAGE
+# RISK_NORMAL ONLY VIA A SIGNED REVIEW OF COLLECTOR EVIDENCE
 # ==================================================
 
 import threading  # noqa: E402
 from datetime import timedelta  # noqa: E402
 
-from app.services.asset_registry_service import (  # noqa: E402
-    get_mainnet_eligibility,
+from app.services import asset_risk_market_evidence as market  # noqa: E402
+from app.services.asset_registry_service import register_asset  # noqa: E402
+from app.services.asset_risk_coverage import ensure_category_rows  # noqa: E402
+from app.services.asset_risk_policy import (  # noqa: E402
+    CRITICAL_CHECK_NAMES,
+    CRITICAL_COVERAGE_VERIFIED,
 )
+from app.services.asset_risk_reviewers import ReviewRejected  # noqa: E402
 from app.services.asset_risk_service import (  # noqa: E402
     CERTIFICATION_CATEGORY,
     CRITICAL_COVERAGE_CATEGORIES,
     RiskCertificationRefused,
-    certify_risk_normal,
+)
+from app.services.critical_evidence import MARKET_IDENTIFIER_PREFIX  # noqa: E402
+from tests.asset_risk_review_helpers import (  # noqa: E402
+    make_reviewer,
+    purge_asset_risk_rows,
+    seed_collector_evidence,
+    submit,
 )
 
 
-def full_coverage(at):
-    return {
-        category: {
-            "status": "VERIFIED",
-            "source": "integration_test",
-            "verified_at": at.isoformat(),
-            "reference": f"ref-{category}",
-        }
-        for category in CRITICAL_COVERAGE_CATEGORIES
-    }
+@pytest.fixture
+def signed_env(migrated_postgres):
+    """Committed assets plus one allowlisted test reviewer (in-memory key)."""
+    engine = create_engine_from_settings(migrated_postgres)
+    factory = create_session_factory(engine)
+    reviewer = make_reviewer(factory)
+    created: list = []
 
+    def add_asset():
+        coin = f"I{uuid4().hex[:8].upper()}"
+        with factory.begin() as session:
+            asset = register_asset(session, asset_symbol=coin,
+                                   market_identifier=MARKET_IDENTIFIER_PREFIX + coin)
+            session.flush()
+            ensure_category_rows(session, asset)
+            created.append(asset.id)
+            return asset.id
 
-def certify(session, asset, at, coverage=None):
-    return certify_risk_normal(
-        session,
-        asset=asset,
-        coverage_inputs=(
-            full_coverage(at) if coverage is None else coverage
-        ),
-        source="integration_test",
-        evidence_summary="All critical categories verified",
-        certified_at=at,
-        max_evidence_age=timedelta(hours=1),
-        source_reference=f"cert-{uuid4().hex}",
-    )
+    try:
+        yield engine, factory, reviewer, add_asset
+    finally:
+        purge_asset_risk_rows(engine, asset_ids=created,
+                              reviewer_ids=[reviewer.reviewer_id])
+        engine.dispose()
 
 
 @pytest.mark.integration
@@ -344,163 +354,119 @@ def test_info_warning_does_not_promote_unknown_to_normal(
     assert stored == 0
 
 
-@pytest.mark.integration
-def test_certification_requires_complete_coverage(
-    risk_session,
-):
-    session = risk_session
-    asset = create_test_asset(session)
-    now = datetime.now(UTC)
-
-    coverage = full_coverage(now)
-    coverage.pop("PRICE_INTEGRITY_RISK")
-
-    with pytest.raises(RiskCertificationRefused):
-        certify(session, asset, now, coverage)
-
-    coverage = full_coverage(now)
-    coverage["SECURITY_RISK"]["status"] = "UNVERIFIED"
-
-    with pytest.raises(RiskCertificationRefused):
-        certify(session, asset, now, coverage)
-
-    with pytest.raises(RiskCertificationRefused):
-        certify(
-            session,
-            asset,
-            now,
-            full_coverage(now - timedelta(hours=2)),
-        )
-
-    session.refresh(asset)
-    assert asset.risk_state == "RISK_UNKNOWN"
 
 
 @pytest.mark.integration
-def test_certification_refused_with_unresolved_warning(
-    risk_session,
-):
-    session = risk_session
-    asset = create_test_asset(session)
+def test_certification_requires_complete_coverage(signed_env):
+    engine, factory, reviewer, add_asset = signed_env
+    asset_id = add_asset()
+    old = datetime.now(UTC) - timedelta(hours=2)
 
-    # A blocking-category INFO escalates; a plain WARNING escalates too.
-    record_risk_warning(
-        session,
-        asset=asset,
-        category="LIQUIDITY_RISK",
-        severity="WARNING",
-        source="integration_test",
-        evidence_summary="Thin liquidity",
-        observed_at=datetime(2026, 12, 7, 9, 0, tzinfo=UTC),
-        source_reference="warn-1",
-    )
-    session.flush()
+    seed_collector_evidence(factory, asset_id, at=old)
+    with pytest.raises(RiskCertificationRefused, match="expired"):
+        submit(factory, reviewer, asset_id)
 
-    assert asset.risk_state == "RISK_CAUTION"
+    seed_collector_evidence(factory, asset_id, book_payload=None)
+    with pytest.raises(RiskCertificationRefused, match="SPREAD"):
+        submit(factory, reviewer, asset_id)
 
+    # Bare caller-built checks (no raw provider inputs) are never trusted.
+    with factory.begin() as session:
+        now = datetime.now(UTC)
+        market.persist_asset_evidence(
+            session, session.get(AssetRegistry, asset_id),
+            checks={n: {"outcome": "PASS"} for n in CRITICAL_CHECK_NAMES},
+            source_time=now, collected_at=now, policy=market.load_policy())
+    with pytest.raises(ReviewRejected, match="evidence_not_trusted"):
+        submit(factory, reviewer, asset_id)
+
+    with factory() as session:
+        assert session.get(AssetRegistry, asset_id).risk_state == "RISK_UNKNOWN"
+
+
+@pytest.mark.integration
+def test_certification_refused_with_unresolved_warning(signed_env):
+    engine, factory, reviewer, add_asset = signed_env
+    asset_id = add_asset()
+    with factory.begin() as session:
+        record_risk_warning(
+            session, asset=session.get(AssetRegistry, asset_id),
+            category="LIQUIDITY_RISK", severity="WARNING",
+            source="integration_test", evidence_summary="Thin liquidity",
+            observed_at=datetime.now(UTC), source_reference="warn-1")
+    seed_collector_evidence(factory, asset_id)
     with pytest.raises(RiskCertificationRefused, match="RISK_CAUTION"):
-        certify(session, asset, datetime.now(UTC))
-
-    session.refresh(asset)
-    assert asset.risk_state == "RISK_CAUTION"
+        submit(factory, reviewer, asset_id)
+    with factory() as session:
+        assert session.get(AssetRegistry, asset_id).risk_state == "RISK_CAUTION"
 
 
 @pytest.mark.integration
-def test_verified_certification_reaches_normal_with_audit(
-    risk_session,
-):
-    session = risk_session
-    asset = create_test_asset(session)
-    now = datetime.now(UTC)
+def test_verified_certification_reaches_normal_with_audit(signed_env):
+    engine, factory, reviewer, add_asset = signed_env
+    asset_id = add_asset()
+    seed_collector_evidence(factory, asset_id)
+    result = submit(factory, reviewer, asset_id)
 
-    event = certify(session, asset, now)
-    session.flush()
-    session.refresh(asset)
-
-    assert asset.risk_state == "RISK_NORMAL"
-    assert asset.risk_coverage["status"] == "RISK_COVERAGE_COMPLETE"
-    assert set(asset.risk_coverage["inputs"]) == set(
-        CRITICAL_COVERAGE_CATEGORIES
-    )
-    assert asset.risk_recheck_at is not None
-
-    # Authorization is independent and untouched.
-    assert asset.authorization_state == "LIVE_ELIGIBLE"
-    assert get_mainnet_eligibility(asset) == "NOT_YET_AUTHORIZED"
-
-    stored = session.get(AssetRiskEvent, event.id)
-    assert stored.risk_category == CERTIFICATION_CATEGORY
-    assert stored.previous_risk_state == "RISK_UNKNOWN"
-    assert stored.new_risk_state == "RISK_NORMAL"
+    with factory() as session:
+        asset = session.get(AssetRegistry, asset_id)
+        authorization_before = asset.authorization_state
+        assert asset.risk_state == "RISK_NORMAL"
+        assert asset.risk_coverage["status"] == CRITICAL_COVERAGE_VERIFIED
+        assert asset.risk_coverage["certification_record_id"] == (
+            result["certification_record_id"])
+        assert set(asset.risk_coverage["critical_categories"]) == set(
+            CRITICAL_COVERAGE_CATEGORIES)
+        assert asset.risk_coverage["coverage_level"] == "PARTIALLY_SUPPORTED"
+        assert asset.risk_recheck_at is not None
+        # Authorization is independent and untouched.
+        assert asset.authorization_state != "LIVE_AUTHORIZED"
+        stored = session.get(AssetRiskEvent, result["event_id"])
+        assert stored.risk_category == CERTIFICATION_CATEGORY
+        assert stored.previous_risk_state == "RISK_UNKNOWN"
+        assert stored.new_risk_state == "RISK_NORMAL"
 
     # A later warning still escalates a certified asset.
-    record_risk_warning(
-        session,
-        asset=asset,
-        category="SPREAD_RISK",
-        severity="HIGH",
-        source="integration_test",
-        evidence_summary="Spread blowout",
-        observed_at=now + timedelta(minutes=1),
-        source_reference="post-cert-high",
-    )
-    session.flush()
-    session.refresh(asset)
-    assert asset.risk_state == "RISK_HIGH"
+    with factory.begin() as session:
+        asset = session.get(AssetRegistry, asset_id)
+        record_risk_warning(
+            session, asset=asset, category="SPREAD_RISK", severity="HIGH",
+            source="integration_test", evidence_summary="Spread blowout",
+            observed_at=datetime.now(UTC) + timedelta(seconds=1),
+            source_reference="post-cert-high")
+    with factory() as session:
+        asset = session.get(AssetRegistry, asset_id)
+        assert asset.risk_state == "RISK_HIGH"
+        assert asset.authorization_state == authorization_before
 
 
 @pytest.mark.integration
-def test_concurrent_escalation_wins_over_certification(
-    migrated_postgres,
-):
+def test_concurrent_escalation_wins_over_certification(signed_env):
     """A HIGH warning holding the asset row lock must not be overwritten."""
-
-    engine = create_engine_from_settings(migrated_postgres)
-    factory = create_session_factory(engine)
-
-    setup = factory()
-    asset = create_test_asset(setup)
-    asset_id = asset.id
-    setup.commit()
-    setup.close()
-
+    engine, factory, reviewer, add_asset = signed_env
+    asset_id = add_asset()
+    seed_collector_evidence(factory, asset_id)
     warner = factory()
     certifier_result: dict = {}
-
     try:
-        warned = warner.get(AssetRegistry, asset_id)
         record_risk_warning(
-            warner,
-            asset=warned,
-            category="LIQUIDITY_RISK",
-            severity="HIGH",
-            source="integration_test",
+            warner, asset=warner.get(AssetRegistry, asset_id),
+            category="LIQUIDITY_RISK", severity="HIGH", source="integration_test",
             evidence_summary="Concurrent high warning",
-            observed_at=datetime(2026, 12, 7, 10, 0, tzinfo=UTC),
-            source_reference=f"race-{uuid4().hex}",
-        )
+            observed_at=datetime.now(UTC), source_reference=f"race-{uuid4().hex}")
         warner.flush()
 
         def run_certifier():
-            session = factory()
             try:
-                target = session.get(AssetRegistry, asset_id)
-                certify(session, target, datetime.now(UTC))
-                session.commit()
+                submit(factory, reviewer, asset_id)
                 certifier_result["outcome"] = "certified"
-            except RiskCertificationRefused as exc:
-                session.rollback()
+            except ReviewRejected as exc:
                 certifier_result["outcome"] = str(exc)
-            finally:
-                session.close()
 
         thread = threading.Thread(target=run_certifier)
         thread.start()
         thread.join(timeout=1.0)
-
-        # Certifier must be blocked on the asset row lock.
-        assert thread.is_alive()
-
+        assert thread.is_alive()          # blocked on the asset row lock
         warner.commit()
         thread.join(timeout=10)
         assert not thread.is_alive()
@@ -508,13 +474,5 @@ def test_concurrent_escalation_wins_over_certification(
         warner.close()
 
     assert "RISK_HIGH" in certifier_result["outcome"]
-
-    check = factory()
-    try:
-        assert (
-            check.get(AssetRegistry, asset_id).risk_state
-            == "RISK_HIGH"
-        )
-    finally:
-        check.close()
-        engine.dispose()
+    with factory() as session:
+        assert session.get(AssetRegistry, asset_id).risk_state == "RISK_HIGH"

@@ -39,8 +39,15 @@ def test_consent_migration_is_single_head_after_service_incidents():
     script = ScriptDirectory.from_config(alembic_config())
     # 0017 (critical evidence) is the next linear revision, followed by
     # 0018 (Day-1 final compliance), 0019 (discovery/lifecycle audit) and
-    # 0020 (Day-1 reliability) and 0021 (recovery gap); one head only.
-    assert script.get_heads() == ["0021_day1_recovery_gap"]
+    # 0020 (Day-1 reliability), 0021 (recovery gap), 0022 (asset risk
+    # evidence) and 0023 (signed asset risk certification); one head only.
+    assert script.get_heads() == ["0023_asset_risk_signed_cert"]
+    assert script.get_revision("0023_asset_risk_signed_cert").down_revision == (
+        "0022_asset_risk_evidence"
+    )
+    assert script.get_revision("0022_asset_risk_evidence").down_revision == (
+        "0021_day1_recovery_gap"
+    )
     assert script.get_revision("0021_day1_recovery_gap").down_revision == (
         "0020_day1_reliability"
     )

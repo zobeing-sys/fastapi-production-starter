@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import delete, select, text
 
 from app.db.session import create_engine_from_settings, create_session_factory
-from app.models.asset_registry import RISK_CATEGORIES, AssetRegistry
+from app.models.asset_registry import AssetRegistry
 from app.models.trader_candidate import TraderCandidate
 from app.models.trader_position_event import TraderPositionEvent
 from app.models.trader_position_monitor_state import TraderPositionMonitorState
@@ -768,8 +768,33 @@ def test_observed_assets_register_as_risk_unknown_and_stay_unknown(
     asset = f"EVT{uuid4().hex[:6].upper()}"
     observe(factory, owner, wallet, monkeypatch,
             snapshot(wallet, [(asset, "LONG", "1", "10")]))
-    assert run_asset_risk_check(factory)["status"] == "AVAILABLE"
-    assert run_asset_risk_check(factory)["status"] == "AVAILABLE"
+    from app.services import asset_risk_market_evidence as market_evidence
+
+    original_select = market_evidence.select_assets_for_refresh
+
+    def scoped(session, limit, only_asset_ids=None):
+        rows = original_select(session, 1000, None)
+        return [r for r in rows if r.market_identifier.endswith(f":{asset}")]
+
+    monkeypatch.setattr(market_evidence, "select_assets_for_refresh", scoped)
+    requests = []
+
+    def fixture_fetch(body):
+        requests.append(body["type"])
+        if body["type"] == "metaAndAssetCtxs":
+            return [{"universe": [{"name": asset, "szDecimals": 2}]},
+                    [{"markPx": "10", "oraclePx": "10", "midPx": "10",
+                      "dayNtlVlm": "50000000"}]]
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        return {"coin": asset, "time": now_ms, "levels": [
+            [{"px": "9.999", "sz": "100000", "n": 1}],
+            [{"px": "10.001", "sz": "100000", "n": 1}]]}
+
+    assert run_asset_risk_check(factory, market_fetch=fixture_fetch)[
+        "status"] == "AVAILABLE"
+    assert run_asset_risk_check(factory, market_fetch=fixture_fetch)[
+        "status"] == "AVAILABLE"
+    assert set(requests) == {"metaAndAssetCtxs", "l2Book"}
     try:
         with factory() as session:
             row = session.execute(select(AssetRegistry).where(
@@ -780,13 +805,21 @@ def test_observed_assets_register_as_risk_unknown_and_stay_unknown(
             assert row.risk_coverage["status"] == "RISK_COVERAGE_INCOMPLETE"
         with engine.connect() as connection:
             produced = collect_critical_evidence(connection)
-        assert produced["asset_risk"]["status"] == "INCOMPLETE"
+        # Service available and fresh; the asset is still RISK_UNKNOWN even
+        # with passing market evidence (no automatic RISK_NORMAL).
+        assert produced["asset_risk"]["status"] == "VERIFIED"
         assert produced["asset_risk"]["risk_unknown_assets"] >= 1
+        assert produced["asset_risk"]["critical_coverage_verified_assets"] >= 1
         assert produced["asset_risk"]["risk_approval"] == "NOT_GRANTED_BY_HEALTH"
+        assert produced["asset_risk"]["asset_safety_implied"] is False
     finally:
-        with factory.begin() as session:
-            session.execute(delete(AssetRegistry).where(
-                AssetRegistry.market_identifier == f"hyperliquid-perp:{asset}"))
+        from tests.asset_risk_review_helpers import purge_asset_risk_rows
+
+        with factory() as session:
+            ids = session.execute(select(AssetRegistry.id).where(
+                AssetRegistry.market_identifier == f"hyperliquid-perp:{asset}"
+            )).scalars().all()
+        purge_asset_risk_rows(engine, asset_ids=ids)
 
 
 @pytest.mark.integration
@@ -805,16 +838,29 @@ def test_incomplete_risk_coverage_never_claims_full_coverage(scenario):
     # c is observed but not registered at all.
     evidence = global_health_evidence(scenario, feed_status="VERIFIED", now=now)
     detail = evidence["critical_evidence_detail"]["asset_risk"]
-    assert evidence["critical_evidence"]["asset_risk"] == "INCOMPLETE"
-    assert evidence["state"] == "WATCH"
-    assert (detail["observed_assets"], detail["fully_covered_assets"],
+    # Master §56: Global Health needs the Asset Risk SERVICE, not per-asset
+    # coverage. Held positions with an available producer do not by
+    # themselves block HEALTHY; the per-asset gate blocks those assets.
+    assert evidence["critical_evidence"]["asset_risk"] == "VERIFIED"
+    assert evidence["state"] == "HEALTHY"
+    assert (detail["observed_assets"], detail["critical_coverage_verified_assets"],
             detail["risk_unknown_assets"], detail["unregistered_assets"]) == (
         3, 0, 1, 1)
     assert detail["per_category"]["LIQUIDITY_RISK"]["MISSING"] == 2
+    assert detail["risk_approval"] == "NOT_GRANTED_BY_HEALTH"
+    gate = evidence["asset_risk_gate"]
+    assert gate["new_open_blocked"] >= 2
+    assert gate["new_open_allowed_evidence_only"] == 0
+    assert gate["basis"] == "PER_ASSET_SEPARATE_FROM_GLOBAL_HEALTH"
 
 
 @pytest.mark.integration
-def test_per_category_coverage_is_required_for_every_category(scenario):
+def test_critical_coverage_counts_only_critical_categories(scenario):
+    from app.services.asset_risk_policy import (
+        CRITICAL_COVERAGE_CATEGORIES,
+        NON_CRITICAL_CATEGORIES,
+    )
+
     now = datetime.now(UTC)
     wallet = seed_all_verified(scenario, now)
     candidate = scenario.execute(text(
@@ -828,35 +874,38 @@ def test_per_category_coverage_is_required_for_every_category(scenario):
     add_registry_asset(scenario, blocked, risk_state="RISK_BLOCKED",
                        evaluated_age=60, now=now)
 
-    # Fifteen of sixteen categories verified is not coverage.
+    # One critical category missing: not critical coverage.
     set_category_coverage(scenario, covered, now,
-                          categories=RISK_CATEGORIES[:-1])
+                          categories=CRITICAL_COVERAGE_CATEGORIES[:-1])
     set_category_coverage(scenario, covered, now,
-                          categories=RISK_CATEGORIES[-1:],
+                          categories=NON_CRITICAL_CATEGORIES,
                           status="NOT_CONFIGURED")
     detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
-    assert detail["status"] == "INCOMPLETE"
-    assert detail["per_category"][RISK_CATEGORIES[-1]]["NOT_CONFIGURED"] == 1
+    assert detail["status"] == "VERIFIED"              # service availability
+    assert detail["critical_coverage_verified_assets"] == 0
     assert detail["blocked_assets"] == 1
 
-    # Every category verified (and the other asset blocked) is coverage.
-    set_category_coverage(scenario, covered, now)
-    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
-    assert detail["status"] == "VERIFIED"
-    assert detail["fully_covered_assets"] == 1
-    assert detail["coverage_basis"] == "ALL_CATEGORIES_VERIFIED_OR_BLOCKED"
-
-    # Expired category evidence ages out at read time.
+    # Every critical category verified; the nine others stay visible as
+    # NOT_CONFIGURED and do not prevent critical coverage.
     set_category_coverage(scenario, covered, now,
-                          categories=RISK_CATEGORIES[:1], verified_age=7200,
-                          ttl=3600)
+                          categories=CRITICAL_COVERAGE_CATEGORIES)
     detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
-    assert detail["status"] == "INCOMPLETE"
-    assert detail["per_category"][RISK_CATEGORIES[0]]["STALE"] == 1
+    assert detail["critical_coverage_verified_assets"] == 1
+    assert detail["per_category"][NON_CRITICAL_CATEGORIES[0]]["NOT_CONFIGURED"] == 1
+
+    # Expired critical evidence ages out at read time.
+    set_category_coverage(scenario, covered, now,
+                          categories=CRITICAL_COVERAGE_CATEGORIES[:1],
+                          verified_age=7200, ttl=3600)
+    detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
+    assert detail["critical_coverage_verified_assets"] == 0
+    assert detail["per_category"][CRITICAL_COVERAGE_CATEGORIES[0]]["STALE"] == 1
 
 
 @pytest.mark.integration
 def test_verified_categories_never_cover_risk_unknown(scenario):
+    from app.services.asset_risk_gate import evaluate_asset_risk_gate
+
     now = datetime.now(UTC)
     wallet = seed_all_verified(scenario, now)
     candidate = scenario.execute(text(
@@ -867,8 +916,27 @@ def test_verified_categories_never_cover_risk_unknown(scenario):
     add_registry_asset(scenario, asset, risk_state="RISK_UNKNOWN", now=now)
     set_category_coverage(scenario, asset, now)
     detail = collect_critical_evidence(scenario, now=now)["asset_risk"]
-    assert detail["status"] == "INCOMPLETE"
     assert detail["risk_unknown_assets"] == 1
+    decision = evaluate_asset_risk_gate(
+        scenario, market_identifier=f"hyperliquid-perp:{asset}",
+        action="NEW_OPEN_LIVE", now=now)
+    assert decision["decision"] == "BLOCKED"
+    assert "risk_state:RISK_UNKNOWN" in decision["reasons"]
+
+
+@pytest.mark.integration
+def test_normal_without_certified_critical_coverage_requires_review(scenario):
+    now = datetime.now(UTC)
+    wallet = seed_all_verified(scenario, now)
+    candidate = scenario.execute(text(
+        "SELECT id FROM trader_candidates WHERE wallet_address = :w"
+    ), {"w": wallet}).scalar_one()
+    asset = f"NRM{uuid4().hex[:5].upper()}"
+    add_position(scenario, candidate, wallet, asset)
+    add_registry_asset(scenario, asset, risk_state="RISK_NORMAL", now=now)
+    evidence = global_health_evidence(scenario, feed_status="VERIFIED", now=now)
+    assert evidence["state"] == "REQUIRES_REVIEW"
+    assert "asset_risk_normal_without_coverage" in evidence["reasons"]
 
 
 @pytest.mark.integration
@@ -926,7 +994,7 @@ def test_all_verified_evidence_is_healthy(scenario):
 @pytest.mark.parametrize("breaker", [
     "source_missing", "source_stale", "reconciliation_unavailable",
     "clock_missing", "clock_unavailable", "asset_producer_missing",
-    "asset_unknown", "feed_unverified",
+    "asset_producer_unavailable", "feed_unverified",
 ])
 def test_false_healthy_prevention(scenario, breaker):
     now = datetime.now(UTC)
@@ -947,13 +1015,8 @@ def test_false_healthy_prevention(scenario, breaker):
         scenario.execute(text(
             "DELETE FROM critical_evidence_checks "
             "WHERE evidence_key = 'asset_risk'"))
-    elif breaker == "asset_unknown":
-        candidate = scenario.execute(text(
-            "SELECT id FROM trader_candidates WHERE wallet_address = :w"
-        ), {"w": wallet}).scalar_one()
-        asset = f"UNK{uuid4().hex[:5].upper()}"
-        add_position(scenario, candidate, wallet, asset)
-        add_registry_asset(scenario, asset, now=now)
+    elif breaker == "asset_producer_unavailable":
+        set_check(scenario, "asset_risk", now, status="UNAVAILABLE")
     elif breaker == "feed_unverified":
         feed = "UNVERIFIED"
     evidence = global_health_evidence(scenario, feed_status=feed, now=now)

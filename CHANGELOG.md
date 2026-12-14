@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- PostgreSQL role separation (no new migration):
+  - Alembic and the operator tools use `MIGRATION_DATABASE_URL`. It is required when `ENVIRONMENT=production` and must use a different database user from `DATABASE_URL`. Outside production it falls back to `DATABASE_URL`. `DATABASE_URL` is for the API and workers only.
+  - `DB_OWNER_ROLE`: the migration connection runs `SET ROLE <owner>`, so a NOLOGIN owner role owns every object. Migrations refuse to run if the role switch did not happen.
+  - `DB_RUNTIME_ROLE`: Alembic re-applies the least-privilege runtime grants (`app/db/privileges.py`) after every upgrade. The runtime role gets DML on operational tables; INSERT and SELECT only on `audit_events`, certifications, nonces and evidence snapshots; SELECT only on `risk_reviewers` and `alembic_version`; no TRUNCATE, TRIGGER, grant option or schema CREATE.
+  - `python -m app.db.privileges inspect | show-grants | show-ownership` provides a read-only privilege check and prints the operator SQL.
+  - Reviewer and snapshot row locks (`FOR SHARE`) are replaced by advisory locks, because the runtime role cannot take row locks on tables it may only read. The lock order is now reviewer, then asset, for both certification and revocation.
+  - The reviewer CLI uses the migration/owner connection.
+  - Production plan: `docs/operations/postgres-role-separation.md`.
+
+- Signed Asset Risk certification (migration `0023_asset_risk_signed_cert`); replaces the unsigned `certify_risk_normal` / `review_elevated_risk` calls described below:
+  - Per-reviewer Ed25519 public-key allowlist (`risk_reviewers`, permissions CERTIFY / REVIEW). Keys are registered and revoked only with the operator CLI `python -m app.services.asset_risk_reviewer_cli` (no HTTP route), which refuses private key files. The server never generates, receives or stores a private key; reviewers sign locally with `tools/reviewer/asset_risk_review_sign.py`, which is outside the `app` package and not copied into any image.
+  - `POST /service/assets/{id}/risk-reviews` needs the service token AND a reviewer signature over reviewer, asset, decision, evidence snapshot id + content hash, policy version, approval scope (SHADOW / MAINNET), review note hash, UUIDv4 nonce and issue time. Validity window is the database clock (120 s old, 30 s ahead at most). Nonces are single use and consumed before any risk precondition is checked. Unknown, revoked, unpermitted, expired, replayed or invalid requests are refused and audited. `GET /service/assets/{id}/risk-evidence/latest` returns what a reviewer signs.
+  - Evidence is trusted only if the authoritative collector wrote it: snapshots now store the raw provider inputs, producer and a content hash; certification recomputes every critical check from the raw inputs with the server policy and refuses on any mismatch. Caller clock, thresholds and provenance are never used.
+  - Legacy RISK_COVERAGE_COMPLETE and any RISK_NORMAL without a matching, unexpired, unsuperseded signed record under the current policy from an ACTIVE reviewer are rejected by the gate and by Global Health; the migration lapses existing unsigned RISK_NORMAL assets to RISK_UNKNOWN (audited).
+  - Append-only audit: database triggers reject UPDATE / DELETE / TRUNCATE on `audit_events`, evidence snapshots, nonces and certification records; reviewer rows only allow ACTIVE to REVOKED. Accepted decisions form a SHA-256 hash chain; Global Health re-verifies links, hashes and every signature and reports REQUIRES_REVIEW on any integrity failure.
+  - Reviewer revocation locks the reviewer row (serialized with in-flight certifications) and lapses every asset certified by that key to RISK_UNKNOWN.
+  - Mainnet asset-risk policy approval defaults to FALSE (`MAINNET_APPROVED_POLICY_VERSIONS` is empty; changeable only in code, no environment switch). `asset-risk-v1.0.0` is approved for SHADOW only. Live actions are blocked with `policy_not_approved_for_mainnet` and need a MAINNET-scope certification. Execution stays DISABLED.
+  - New dependency: `cryptography==51.0.1`.
+
+### Changed
+
+- Asset Risk final compliance (migration `0022_asset_risk_evidence`, policy `asset-risk-v1.0.0`):
+  - Asset Authorization, Asset Risk State and Risk Coverage stay separate. RISK_NORMAL now requires a reviewed certification (`certify_risk_normal(reviewed_by, review_note)`) that reads persisted evidence only and refuses unless the latest evidence snapshot is current, produced under the current policy version and every critical check passed, every critical coverage category is VERIFIED and unexpired, and no unresolved non-INFO risk event exists. The former caller-supplied `coverage_inputs` certification is removed. Certifications expire after `certification_ttl_seconds` (24 h default) and lapse to RISK_UNKNOWN (audited, `CERTIFICATION_EXPIRED`).
+  - Critical checks for a reviewed RISK_NORMAL: asset identity, market availability, market suspension, price integrity, liquidity, order-book depth, spread and execution feasibility (7 risk categories). The other 9 categories stay visible with their actual coverage; while any lacks evidence the asset carries RISK_COVERAGE_INCOMPLETE and coverage level PARTIALLY_SUPPORTED (Master §21 vocabulary). Nothing claims an asset is fully screened. Thresholds are env-overridable policy values (`FOMOCOPY_ASSET_RISK_*`).
+  - Read-only evidence producer from Hyperliquid `metaAndAssetCtxs` (weight 20, once per run) and `l2Book` (weight 2 per asset, at most 10 assets per run) through the shared weighted limiter under work class ASSET_RISK_REFRESH (P2). Evidence snapshots record policy version, source, source time, collection time, expiry and every check with its inputs. Failing checks escalate risk (deduplicated, escalate only); unavailable evidence records NOT_AVAILABLE and never changes risk state.
+  - `review_elevated_risk` (ACKNOWLEDGE / RESOLVE_TO_UNKNOWN) gives a controlled, audited way down from CAUTION/HIGH/BLOCKED, only to RISK_UNKNOWN and only while current evidence no longer fails.
+  - Per-asset Asset Risk gate (`asset_risk_gate`, `GET /service/assets/{id}/risk-gate`): NEW_OPEN_LIVE / INCREASE / AUTO_FALLBACK require LIVE_AUTHORIZED + certified RISK_NORMAL + fresh passing critical evidence + no hard blocker; REDUCE / FULL_CLOSE / RECOVERY_CLOSE / RECONCILIATION are never blocked by asset risk. Execution stays DISABLED.
+  - Global Health `asset_risk` now means the Asset Risk service is available and fresh (Master §56). Per-asset coverage and the gate summary are reported separately (`asset_risk_coverage`, `asset_risk_gate`) and never make an asset safe. RISK_NORMAL without a reviewed certification still forces REQUIRES_REVIEW.
+  - A credible manipulation warning is a hard flag (at least RISK_HIGH).
+
 ### Documentation
 
 - ADR-001 Amendment 1 (`docs/architecture/ADR-001-watchlist-capacity.md`, Section 13): FOLLOW offers signed monitoring consent and never grants consent, reserves a slot, activates monitoring or authorizes trading by itself. The temporary global 10-wallet MVP policy is unchanged. The ADR now points to the stored Master (`docs/specs/PROMPT_1_MASTER.md`).

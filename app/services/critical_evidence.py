@@ -576,23 +576,33 @@ def asset_risk_evidence(
     *,
     source_state_status: str,
 ) -> dict:
-    """Asset Risk availability, per-category coverage and freshness.
+    """Asset Risk SERVICE evidence for Global Health (Master §56).
 
-    Availability (the producer ran recently) is reported separately from
-    approval. An observed asset is covered only when EVERY risk category
-    carries fresh VERIFIED evidence, or when it is RISK_BLOCKED (no new risk
-    can ever be taken on it). RISK_UNKNOWN is never coverage.
+    status is VERIFIED when the Asset Risk producer (registration plus the
+    read-only market evidence pass) ran successfully and recently. It does
+    NOT say that any asset is safe: per-asset coverage is reported below for
+    visibility only (risk_approval NOT_GRANTED_BY_HEALTH), and every
+    risk-increasing action is decided per asset by the Asset Risk gate
+    (asset_risk_gate), which requires LIVE_AUTHORIZED, a reviewed RISK_NORMAL
+    certification and fresh passing critical evidence.
     """
     from app.models.asset_registry import RISK_CATEGORIES
+    from app.services.asset_risk_policy import (
+        CERTIFIED_COVERAGE_STATUSES,
+        CRITICAL_COVERAGE_CATEGORIES,
+        RISK_POLICY_VERSION,
+    )
 
     row = _check_row(connection, "asset_risk")
     if row is None:
         return {"status": "NOT_AVAILABLE", "service_status": "NOT_AVAILABLE",
                 "reason": "asset_risk_producer_never_ran"}
     age = _age_seconds(now, row["checked_at"])
+    measurement = row.get("measurement") if hasattr(row, "get") else None
     if row["status"] != "AVAILABLE":
         return {"status": "UNAVAILABLE", "service_status": "UNAVAILABLE",
-                "checked_at": _iso(row["checked_at"])}
+                "checked_at": _iso(row["checked_at"]),
+                "measurement": measurement if isinstance(measurement, dict) else {}}
     if age is None or age < -thresholds.source_time_max_skew_seconds or (
         age > thresholds.asset_risk_stale_seconds
     ):
@@ -649,60 +659,59 @@ def asset_risk_evidence(
         for category in RISK_CATEGORIES
     }
     observed = len(assets)
-    registered = unknown = blocked = fully_covered = incomplete_normal = 0
+    registered = unknown = blocked = critical_covered = incomplete_normal = 0
+    risk_states: dict[str, int] = {}
     for asset in assets:
         if asset["registry_id"] is None:
             continue
         registered += 1
         categories = by_asset.get(asset["registry_id"], {})
-        verified_all = True
+        critical_ok = True
         for category in RISK_CATEGORIES:
             status = category_status(categories.get(category))
             per_category[category][status] = per_category[category].get(status, 0) + 1
-            verified_all = verified_all and status == VERIFIED
-        state = asset["risk_state"]
-        if state in (None, "RISK_UNKNOWN"):
+            if category in CRITICAL_COVERAGE_CATEGORIES:
+                critical_ok = critical_ok and status == VERIFIED
+        state = asset["risk_state"] or "RISK_UNKNOWN"
+        risk_states[state] = risk_states.get(state, 0) + 1
+        if state == "RISK_UNKNOWN":
             unknown += 1
-        if state == "RISK_NORMAL" and asset["coverage_status"] != (
-            "RISK_COVERAGE_COMPLETE"
+        if state == "RISK_NORMAL" and asset["coverage_status"] not in (
+            CERTIFIED_COVERAGE_STATUSES
         ):
             incomplete_normal += 1
-        if verified_all and state not in (None, "RISK_UNKNOWN"):
-            fully_covered += 1
-        elif state == "RISK_BLOCKED":
+        if critical_ok:
+            critical_covered += 1
+        if state == "RISK_BLOCKED":
             blocked += 1
 
-    covered = fully_covered + blocked
     if observed == 0:
-        # An empty risk set is only "covered" when fresh source evidence
-        # proves the monitored wallets hold no positions.
-        complete = source_state_status == VERIFIED
-        basis = "NO_OPEN_POSITIONS_SOURCE_VERIFIED" if complete else (
-            "NO_OBSERVED_ASSETS_SOURCE_UNVERIFIED"
-        )
+        basis = ("NO_OPEN_POSITIONS_SOURCE_VERIFIED" if source_state_status == VERIFIED
+                 else "NO_OBSERVED_ASSETS_SOURCE_UNVERIFIED")
     else:
-        complete = covered == observed and incomplete_normal == 0
-        basis = "ALL_CATEGORIES_VERIFIED_OR_BLOCKED" if complete else "INCOMPLETE"
-    category_complete = {
-        category: counts["VERIFIED"] == registered and registered == observed
-        for category, counts in per_category.items()
-    }
+        basis = "PER_ASSET_GATE_REQUIRED"
     return {
-        "status": VERIFIED if complete else "INCOMPLETE",
+        "status": VERIFIED,
         "service_status": "AVAILABLE",
+        "status_basis": "ASSET_RISK_SERVICE_AVAILABLE_AND_FRESH",
         "checked_at": _iso(row["checked_at"]),
+        "producer_age_seconds": age,
+        "policy_version": RISK_POLICY_VERSION,
+        "producer_measurement": measurement if isinstance(measurement, dict) else {},
         "observed_assets": observed,
         "registered_assets": registered,
         "unregistered_assets": observed - registered,
         "risk_unknown_assets": unknown,
-        "fully_covered_assets": fully_covered,
         "blocked_assets": blocked,
-        "normal_without_complete_coverage": incomplete_normal,
-        "categories_required": len(RISK_CATEGORIES),
-        "categories_fully_covered": sum(category_complete.values()),
+        "risk_states": risk_states,
+        "critical_coverage_verified_assets": critical_covered,
+        "normal_without_certified_coverage": incomplete_normal,
+        "critical_categories": list(CRITICAL_COVERAGE_CATEGORIES),
+        "categories_total": len(RISK_CATEGORIES),
         "per_category": per_category,
         "coverage_basis": basis,
         "risk_approval": "NOT_GRANTED_BY_HEALTH",
+        "asset_safety_implied": False,
     }
 
 

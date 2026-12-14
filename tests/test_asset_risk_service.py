@@ -241,11 +241,14 @@ def test_trading_not_automatically_authorized() -> None:
 # DAY-1 REMEDIATION: INFO MUST NEVER PROMOTE RISK
 # ==================================================
 
+from app.services.asset_risk_policy import (  # noqa: E402
+    CRITICAL_CHECK_NAMES,
+    coverage_level,
+)
 from app.services.asset_risk_service import (  # noqa: E402
     CRITICAL_COVERAGE_CATEGORIES,
     LEVELS,
-    RiskCertificationRefused,
-    validate_critical_coverage,
+    submit_signed_review,
     warning_target_state,
 )
 
@@ -314,60 +317,58 @@ def test_info_warning_keeps_unknown_asset_unknown() -> None:
     session.refresh.assert_called_with(asset, with_for_update=True)
 
 
-def _full_coverage(at: datetime) -> dict:
-    return {
-        category: {
-            "status": "VERIFIED",
-            "source": "unit-test",
-            "verified_at": at.isoformat(),
-        }
-        for category in CRITICAL_COVERAGE_CATEGORIES
+def test_critical_coverage_is_the_reviewed_subset() -> None:
+    # Hans's minimum critical set (asset identity, market availability,
+    # suspension, price integrity, liquidity, depth, spread, execution
+    # feasibility) maps to these seven categories; the other nine stay
+    # visible but do not block a reviewed certification.
+    assert set(CRITICAL_COVERAGE_CATEGORIES) == {
+        "UNVERIFIED_ASSET", "MARKET_SUSPENSION", "PRICE_INTEGRITY_RISK",
+        "LIQUIDITY_RISK", "MARKET_DEPTH_RISK", "SPREAD_RISK", "SLIPPAGE_RISK",
+    }
+    assert set(CRITICAL_CHECK_NAMES) == {
+        "ASSET_IDENTITY", "MARKET_AVAILABILITY", "MARKET_SUSPENSION",
+        "PRICE_INTEGRITY", "LIQUIDITY", "ORDER_BOOK_DEPTH", "SPREAD",
+        "EXECUTION_FEASIBILITY",
     }
 
 
-def test_coverage_requires_every_critical_category() -> None:
-    now = datetime(2026, 12, 6, tzinfo=UTC)
-    coverage = _full_coverage(now)
-    coverage.pop("LIQUIDITY_RISK")
+def test_certification_api_has_no_caller_supplied_evidence() -> None:
+    import inspect
 
-    with pytest.raises(RiskCertificationRefused, match="incomplete"):
-        validate_critical_coverage(
-            coverage,
-            certified_at=now,
-            max_evidence_age=timedelta(hours=1),
-        )
+    params = inspect.signature(submit_signed_review).parameters
+    # Only a signed request: no caller evidence, clock or policy.
+    assert list(params) == ["factory", "request"]
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        {"status": "UNVERIFIED"},
-        {"status": "NOT_AVAILABLE"},
-        {"source": ""},
-        {"verified_at": "2026-12-06T00:00:00"},
-        {"verified_at": None},
-    ],
-)
-def test_coverage_rejects_unverified_evidence(mutation: dict) -> None:
-    now = datetime(2026, 12, 6, tzinfo=UTC)
-    coverage = _full_coverage(now)
-    coverage["SPREAD_RISK"] = coverage["SPREAD_RISK"] | mutation
+def test_coverage_level_vocabulary() -> None:
+    from app.models.asset_registry import RISK_CATEGORIES
 
-    with pytest.raises(RiskCertificationRefused):
-        validate_critical_coverage(
-            coverage,
-            certified_at=now,
-            max_evidence_age=timedelta(hours=1),
-        )
+    all_verified = {c: "VERIFIED" for c in RISK_CATEGORIES}
+    assert coverage_level(all_verified) == "SUPPORTED"
+    critical_only = {c: "VERIFIED" for c in CRITICAL_COVERAGE_CATEGORIES}
+    assert coverage_level(critical_only) == "PARTIALLY_SUPPORTED"
+    missing_critical = dict(critical_only, SPREAD_RISK="NOT_AVAILABLE")
+    assert coverage_level(missing_critical) == "NOT_AVAILABLE"
+    assert coverage_level({}) == "NOT_AVAILABLE"
 
 
-def test_coverage_rejects_stale_evidence() -> None:
-    now = datetime(2026, 12, 6, 12, tzinfo=UTC)
-    coverage = _full_coverage(now - timedelta(hours=2))
+def test_manipulation_warning_is_a_hard_flag() -> None:
+    assert warning_target_state(
+        "RISK_NORMAL", "MARKET_MANIPULATION_RISK", "WARNING") == "RISK_HIGH"
+    assert warning_target_state(
+        "RISK_UNKNOWN", "MARKET_MANIPULATION_RISK", "INFO") == "RISK_UNKNOWN"
 
-    with pytest.raises(RiskCertificationRefused, match="stale"):
-        validate_critical_coverage(
-            coverage,
-            certified_at=now,
-            max_evidence_age=timedelta(hours=1),
-        )
+
+def test_policy_overrides_are_validated() -> None:
+    from app.services.asset_risk_policy import AssetRiskPolicy, load_policy
+
+    assert load_policy({}) == AssetRiskPolicy()
+    spread = {"FOMOCOPY_ASSET_RISK_MAX_SPREAD_BPS": "30"}
+    assert load_policy(spread).max_spread_bps == 30
+    negative = {"FOMOCOPY_ASSET_RISK_MAX_SPREAD_BPS": "-1"}
+    assert load_policy(negative) == AssetRiskPolicy()
+    # Soft threshold above hard threshold: defaults, never a looser policy.
+    assert load_policy({
+        "FOMOCOPY_ASSET_RISK_PRICE_DIVERGENCE_SOFT_BPS": "900",
+    }) == AssetRiskPolicy()

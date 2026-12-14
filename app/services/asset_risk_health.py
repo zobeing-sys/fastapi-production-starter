@@ -3,12 +3,15 @@ FomoCopy V1 - Asset Risk health evidence producer.
 
 Registers every asset currently held by a monitored wallet through the
 existing Asset Registry (new rows start RISK_UNKNOWN, coverage incomplete,
-and never LIVE_AUTHORIZED), then records that the Asset Risk producer ran.
+and never LIVE_AUTHORIZED), runs one bounded read-only market evidence pass
+(asset_risk_market_evidence, through the weighted Hyperliquid limiter), and
+records whether the Asset Risk service is available.
 
-This producer never evaluates, certifies, or authorizes anything: it does
-not call record_risk_warning or certify_risk_normal and never writes
-risk_state or authorization_state. Coverage and freshness are recomputed by
-Global Health from the registry at read time.
+The service is AVAILABLE only when registration succeeded and the market
+evidence pass could read market data (or there was nothing to evaluate).
+This producer never certifies RISK_NORMAL and never writes
+authorization_state; the evidence pass may only escalate risk or lapse an
+expired certification.
 
 NO TRADING. NO SIGNING. NO ORDERS.
 """
@@ -96,12 +99,24 @@ def _write_check(connection, *, status: str, measurement: dict, stamp: datetime)
     )
 
 
+_DEFAULT = object()
+
+
 def run_asset_risk_check(
     factory,
     *,
     now: Callable[[], datetime] = utc_now,
+    market_fetch=_DEFAULT,
+    policy=None,
 ) -> dict:
-    """Register currently observed assets and record producer availability."""
+    """Register observed assets, collect market evidence, record availability.
+
+    market_fetch defaults to the real read-only post_info_request (weighted
+    limiter); tests pass fixture payloads. None skips the market pass and
+    leaves the service UNAVAILABLE (no market evidence is not availability).
+    """
+    from app.services.asset_risk_market_evidence import run_asset_market_evidence
+
     stamp = now().astimezone(UTC)
     try:
         with factory.begin() as session:
@@ -124,13 +139,27 @@ def run_asset_risk_check(
                 "unregistrable": outcome["unregistrable"][:50],
                 "category_rows_initialized": initialized,
             }
+        if market_fetch is None:
+            market = {"status": "UNAVAILABLE",
+                      "reason": "market_evidence_not_configured"}
+        else:
+            market = run_asset_market_evidence(
+                factory, now=now, policy=policy,
+                fetch=None if market_fetch is _DEFAULT else market_fetch)
+        measurement["market_evidence"] = {
+            k: market.get(k) for k in ("status", "policy_version", "evaluated",
+                                       "persisted", "meta_error", "book_failures",
+                                       "outcomes", "reason")
+        }
+        status = "AVAILABLE" if market.get("status") == "AVAILABLE" else "UNAVAILABLE"
+        with factory.begin() as session:
             _write_check(
                 session.connection(),
-                status="AVAILABLE",
+                status=status,
                 measurement=measurement,
                 stamp=stamp,
             )
-        return {"status": "AVAILABLE", **measurement}
+        return {"status": status, **measurement}
     except Exception as exc:
         LOG.exception("Asset risk evidence producer failed")
         measurement = {"error": f"{type(exc).__name__}"[:200]}
