@@ -88,6 +88,48 @@ def decide_outcome(
     return "ACCEPTED", None
 
 
+def find_primary_decision(
+    connection, source_event_id: UUID, normalized_event_type: str
+) -> UUID | None:
+    """The decision already recorded for this source event and type, if any."""
+    return connection.execute(
+        text("""
+            SELECT execution_intent_id FROM execution_intents
+            WHERE source_event_id = :event AND normalized_event_type = :type
+              AND parent_intent_id IS NULL
+        """),
+        {"event": source_event_id, "type": normalized_event_type},
+    ).scalar_one_or_none()
+
+
+def persist_decision_once(
+    connection,
+    fields: dict[str, Any],
+    risk: RiskResult,
+    sized: SizedOrder | None = None,
+) -> tuple[UUID, bool]:
+    """Restart-safe ``persist_intent`` for primary decisions.
+
+    Returns (intent id, created). A repeated event returns the decision made
+    the first time and writes nothing, even if inputs or capital changed since
+    (history is never re-decided). Concurrent callers are serialized per event;
+    the unique index from migration 0025 is the database backstop.
+    """
+    if fields.get("parent_intent_id") is not None:
+        raise ValueError("A primary decision has no parent intent")
+    event_id = fields.get("source_event_id")
+    connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"fomocopy_shadow_decision_v1:{event_id}"},
+    )
+    existing = find_primary_decision(
+        connection, event_id, fields.get("normalized_event_type")
+    )
+    if existing is not None:
+        return existing, False
+    return persist_intent(connection, fields, risk, sized), True
+
+
 def persist_intent(
     connection,
     fields: dict[str, Any],

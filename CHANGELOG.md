@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 batch B2 foundations, **SHADOW ONLY, development and local testing only** (migration `0025_shadow_api_foundations`). No decision pipeline, scoring, worker or network call.
+  - Shadow API routes `GET` / `POST /shadow/capital-configuration`, `GET /shadow/traders` and `POST /shadow/traders/{wallet}/pause` / `/resume`. They exist only with `SHADOW_API_ENABLED=true`, which settings refuse in production.
+  - Every `/shadow` route needs the service token and a v2 owner signature, GET included, and answers with the contract envelope and error codes. Database failures answer 503 and write nothing.
+  - Idempotent writes: the result is stored with the change in one transaction (`shadow_api_requests`).
+  - Pausing a trader is append-only (`shadow_trader_pause_events`) and survives unfollow and re-follow.
+  - `SHADOW_PRIMARY_OWNER_ID` maps one Base44 user id to the Day-1 Follow owner `primary`; unset fails closed.
+  - `persist_decision_once()` and a unique index allow one primary decision per source event and type.
+  - Scoring policy proposal (`docs/architecture/b2-scoring-policy-proposal.md`): draft, not approved, not in code.
 - Asset Risk gate action `SHADOW_NEW_OPEN` (F2, no migration): a separate decision for opening a simulated position.
   - RISK_UNKNOWN, RISK_HIGH, RISK_BLOCKED, unregistered assets, hard blockers and assets with a revoked live authorization are blocked. RISK_NORMAL needs a current signed certification and fresh critical evidence.
   - RISK_CAUTION passes only within the CAUTION limits (at most one Base Unit, one CAUTION position, GOOD entry), and is blocked when the caller does not supply those facts.

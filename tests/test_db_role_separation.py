@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0024_day2_foundations"
+HEAD = "0025_shadow_api_foundations"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:
@@ -386,6 +386,37 @@ def test_runtime_role_cannot_alter_disable_rewrite_or_escalate(cluster, separate
         for table in APPEND_ONLY_TABLES:
             assert not any(rights[table].values()), table
     engine.dispose()
+
+
+def test_shadow_api_writes_work_with_runtime_privileges_only(cluster, separated):
+    """Migration 0025 tables: the runtime role may append, never change."""
+    from app.services.shadow_api_requests import run_idempotent
+    from app.services.shadow_traders import set_new_risk_paused
+
+    owner, wallet, request_id = "role-test-owner", "0x" + "ab" * 20, uuid4()
+    engine = create_engine_from_settings(runtime_settings(separated))
+    with engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO trader_candidates (id, wallet_address, source)
+            VALUES (gen_random_uuid(), :w, 'role_test')
+        """), {"w": wallet})
+        connection.execute(text("""
+            INSERT INTO trader_follows (id, owner_id, trader_candidate_id, status)
+            SELECT gen_random_uuid(), 'primary', id, 'FOLLOWED'
+            FROM trader_candidates WHERE wallet_address = :w
+        """), {"w": wallet})
+        status, data = run_idempotent(
+            connection, owner_id=owner, client_request_id=request_id,
+            operation="test", payload={}, status=200,
+            action=lambda: set_new_risk_paused(
+                connection, owner_id=owner, follow_owner="primary", wallet=wallet,
+                paused=True, client_request_id=request_id))
+    engine.dispose()
+    assert (status, data["new_risk_paused"]) == (200, True)
+    for table in ("shadow_api_requests", "shadow_trader_pause_events"):
+        for statement in (f"DELETE FROM {table}", f"TRUNCATE {table}",
+                          f"UPDATE {table} SET owner_id = 'x'"):
+            assert "permission denied" in expect_denied(separated["app"], statement)
 
 
 def test_inspection_flags_an_owner_or_superuser_runtime(cluster, separated):
