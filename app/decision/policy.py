@@ -13,7 +13,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import text
 
@@ -60,6 +60,7 @@ class _Policy:
     kind: str
     version: str
     approved_scope: str
+    approved_on: ClassVar[str] = APPROVED_ON  # not part of the parameters
 
     def params(self) -> dict[str, Any]:
         raw = asdict(self)  # type: ignore[call-overload]
@@ -215,7 +216,7 @@ def register_policies(
                 "params": canonical_json(params),
                 "hash": digest,
                 "approved_by": APPROVED_BY,
-                "approved_on": APPROVED_ON,
+                "approved_on": policy.approved_on,
             },
         )
         inserted += result.rowcount or 0

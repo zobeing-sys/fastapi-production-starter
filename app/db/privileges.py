@@ -49,6 +49,9 @@ APPEND_ONLY_TABLES = (
     "policy_versions",
     "capital_configurations",
     "execution_intents",
+    # Day-2 (Prompt 3) B2 foundations, SHADOW only.
+    "shadow_api_requests",
+    "shadow_trader_pause_events",
 )
 # Changed only by migrations or the operator CLI: SELECT only at runtime.
 READ_ONLY_TABLES = (

@@ -10,13 +10,14 @@ refused values documented here. Day 2 never makes an intent live-eligible.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 
 from app.decision.order_sizing import ACCEPTED, SizedOrder
-from app.decision.policy import register_policies
+from app.decision.policy import CURRENT_POLICIES, _Policy, register_policies
 from app.decision.reasons import LIVE_NOT_AUTHORIZED_DAY2, UNIT_TOO_SMALL_FOR_ASSET
 from app.decision.risk_engine import BLOCK, RiskResult
 from app.decision.versions import (
@@ -62,6 +63,7 @@ OPTIONAL_FIELDS = (
     "auto_profile",
     "source_state_version",
     "t0_source_event_at",
+    "decision_detail",
 )
 JSON_FIELDS = frozenset(
     {
@@ -71,8 +73,22 @@ JSON_FIELDS = frozenset(
         "asset_risk_coverage",
         "opportunity_score",
         "sizing",
+        "decision_detail",
     }
 )
+
+
+@dataclass(frozen=True)
+class EngineVerdict:
+    """Outcome of the full decision pipeline for one decision.
+
+    ``reject_code`` is the stored code, or None to accept. A verdict can turn
+    a Risk Engine pass into a rejection, never a block into an acceptance.
+    """
+
+    policy: _Policy
+    reject_code: str | None
+    live_ineligible_reasons: tuple[str, ...] = ()
 
 
 def decide_outcome(
@@ -88,11 +104,55 @@ def decide_outcome(
     return "ACCEPTED", None
 
 
+def find_primary_decision(
+    connection, source_event_id: UUID, normalized_event_type: str
+) -> UUID | None:
+    """The decision already recorded for this source event and type, if any."""
+    return connection.execute(
+        text("""
+            SELECT execution_intent_id FROM execution_intents
+            WHERE source_event_id = :event AND normalized_event_type = :type
+              AND parent_intent_id IS NULL
+        """),
+        {"event": source_event_id, "type": normalized_event_type},
+    ).scalar_one_or_none()
+
+
+def persist_decision_once(
+    connection,
+    fields: dict[str, Any],
+    risk: RiskResult,
+    sized: SizedOrder | None = None,
+    verdict: EngineVerdict | None = None,
+) -> tuple[UUID, bool]:
+    """Restart-safe ``persist_intent`` for primary decisions.
+
+    Returns (intent id, created). A repeated event returns the decision made
+    the first time and writes nothing, even if inputs or capital changed since
+    (history is never re-decided). Concurrent callers are serialized per event;
+    the unique index from migration 0025 is the database backstop.
+    """
+    if fields.get("parent_intent_id") is not None:
+        raise ValueError("A primary decision has no parent intent")
+    event_id = fields.get("source_event_id")
+    connection.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"fomocopy_shadow_decision_v1:{event_id}"},
+    )
+    existing = find_primary_decision(
+        connection, event_id, fields.get("normalized_event_type")
+    )
+    if existing is not None:
+        return existing, False
+    return persist_intent(connection, fields, risk, sized, verdict), True
+
+
 def persist_intent(
     connection,
     fields: dict[str, Any],
     risk: RiskResult,
     sized: SizedOrder | None = None,
+    verdict: EngineVerdict | None = None,
 ) -> UUID:
     """Insert one execution intent and its audit event; returns its id."""
     missing = [name for name in REQUIRED_FIELDS if fields.get(name) is None]
@@ -102,9 +162,18 @@ def persist_intent(
     if unknown:
         raise ValueError(f"Unknown execution intent fields: {sorted(unknown)}")
 
-    register_policies(connection)  # fail closed on any policy mismatch
     versions = current_versions(fields["source_normalization_version"])
     outcome, reason = decide_outcome(risk, sized)
+    policies, live_reasons = CURRENT_POLICIES, [LIVE_NOT_AUTHORIZED_DAY2]
+    if verdict is not None:
+        if verdict.reject_code is None and outcome != "ACCEPTED":
+            raise ValueError("A blocked decision cannot be accepted")
+        outcome = "REJECTED" if verdict.reject_code else "ACCEPTED"
+        reason = verdict.reject_code
+        policies += (verdict.policy,)
+        versions["decision_engine_version"] = verdict.policy.version
+        live_reasons += verdict.live_ineligible_reasons
+    register_policies(connection, policies)  # fail closed on any policy mismatch
     row = {name: fields.get(name) for name in REQUIRED_FIELDS + OPTIONAL_FIELDS}
     row.update(versions)
     row.update(
@@ -120,7 +189,7 @@ def persist_intent(
             "decision_outcome": outcome,
             "reject_reason_code": reason,
             "live_eligible": False,
-            "live_ineligible_reasons": [LIVE_NOT_AUTHORIZED_DAY2],
+            "live_ineligible_reasons": live_reasons,
             "sizing": sized.record() if sized is not None else None,
         }
     )

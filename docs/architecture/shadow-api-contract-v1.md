@@ -2,11 +2,11 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. Contract only; **not implemented** |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 are implemented for development and local testing (Section 6); the rest is **not implemented** |
 | Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
 | Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
 
-**No endpoint exists yet.** Each endpoint below names the implementation batch that delivers it. This contract is for whoever
+**No endpoint is available in production.** Each endpoint below names the implementation batch that delivers it. This contract is for whoever
 builds the Base44 Shadow Lab UI. The backend stays authoritative (Master Section 4).
 
 ### Approved Shadow-only decisions recorded in this contract (2026-12-11)
@@ -275,3 +275,55 @@ Batches: B1 decision foundations · B2 Decision Engine · B3 Pending Entry and 6
 | B3 | 3.4, 3.5, 3.6 |
 | B4 | 3.8 |
 | B5 | 3.3 (full), 3.9 |
+
+## 6. Addendum: B2 (2026-12-15) — PROPOSED, owner approval pending
+
+Built for development and local testing only. The routes are mounted only when `SHADOW_API_ENABLED=true`, and the backend
+refuses to start with that flag when `ENVIRONMENT=production`. The Prompt 2 verdict is still NO_GO.
+
+Implemented: 3.1, 3.2, 3.7, 3.10. Decisions use the PROVISIONAL scoring policy (`b2-scoring-policy-proposal.md`). The shapes below fill gaps the approved text left open.
+
+| Topic | Definition |
+|---|---|
+| List wrapper | `"data": {"items": [...], "next_cursor": null}`. Intended for every list (3.4, 3.7, 3.8, 3.10) |
+| Trader item (3.10) | `trader: {wallet, display_name}`, `trader_state`, `shadow_active`, `new_risk_paused`, `live_authorized` (always `false`), `followed_at`. `display_name` may be `null` |
+| Opportunity item (3.7) | One per decided OPEN, newest first: `execution_intent_id`, `decision_timestamp`, `trader: {wallet, display_name}`, `asset`, `direction`, `outcome`, `reject_reason_code`, `sizing`, the five versions as separate fields, `live_eligible` (always `false`), `live_ineligible_reasons`. No scores |
+| `sizing` (3.7) | `target_notional` and `final_notional` as money strings rounded down (`final_notional` is `"0.00"` when rejected); `rounding: {szDecimals, size, price, direction: "DOWN"}`, or `null` when no order was sized |
+| Query (3.7) | `from` inclusive and `to` exclusive, ISO-8601 with an offset; `limit` 1 to 100, default 20; an empty value means no filter; an invalid value answers 422 `VALIDATION_ERROR`. `cursor` is opaque |
+| Reject codes (3.7) | `ASSET_NOT_AUTHORIZED`, `ASSET_RISK_BLOCKED`, `ASSET_RISK_HIGH`, `ASSET_RISK_UNKNOWN`, `ASSET_RISK_CAUTION`, `SIGNAL_UNRELIABLE`, `NEW_RISK_PAUSED`, `TOO_LATE`, `DIRECTION_CONFLICT`, `COPY_QUALITY_REJECT`, `OPPORTUNITY_NOT_SELECTED`, `CONCENTRATION_LIMIT`, `CAPITAL_UNAVAILABLE`, `UNIT_TOO_SMALL`, `RISK_BLOCKED` |
+| `trader_state` | `NEW_RISK_PAUSED` if paused; else `SHADOW_ACTIVE` if monitored; else `FOLLOWED` |
+| `shadow_active` | `true` only with an ACTIVE, consented Watchlist entry and a heartbeat at most 30 s old |
+| Pause / resume response | 200 with the trader item as `data`. Repeating the current state is accepted and changes nothing |
+| Pause lifetime | A pause survives unfollow and re-follow until the owner resumes. Resume removes only this pause; every other gate still applies |
+| 401 code | `UNAUTHORIZED` |
+| New 503 code | `OWNER_MAPPING_NOT_CONFIGURED`: the backend does not know which Base44 user owns the follows |
+| Idempotency | Only successful results are stored, so a refused request may be corrected and resent with the same id. Bodies are compared by value, not by byte. An id is tied to its route, wallet and action. Stored results do not expire |
+| Retry content | A retry returns the original `data`, which can be older than the current state. Read the GET for the current state |
+
+### 6.1 Owner identity
+
+`X-Owner-Id` is the Base44 user id. Capital, Watchlist and pause rows store that id. Day-1 Follow rows store the single V1 owner
+`primary` (database CHECK), which contradicts Section 1 ("the same id used for Follow / Watchlist").
+
+`SHADOW_PRIMARY_OWNER_ID` names the one Base44 user id that owns the `primary` follows.
+
+- Unset: 3.10 answers 503.
+- Any other signed user: an empty list, and 404 on pause and resume.
+- The mapping is never inferred from a request, and Follow data is not rewritten.
+
+If FomoCopy ever has more than one owner, Follow needs its own per-owner migration; this mapping does not cover that.
+
+### 6.2 Restart-safe decisions
+
+- **Identity:** one primary decision per `(source_event_id, normalized_event_type)`, enforced by a unique index (migration 0025).
+  Capital and scores are not part of the identity, so a restart after a change never decides the same event again.
+- **Reversal:** two decisions, `FULL_CLOSE` then `OPEN`. The `OPEN` must not be evaluated before the close is recorded.
+- **Re-evaluation (B3, T+60):** a child row with `parent_intent_id`, outside the unique index.
+- **Atomicity:** decision and audit event commit together. `persist_decision_once()` serializes per event and returns the first
+  decision on any repeat.
+- **Consumer:** `app/workers/shadow_decision_worker.py`, not deployed. No separate checkpoint. Pending work is every source event without a primary decision, oldest first, so
+  a crash cannot skip or repeat one. After downtime, OPEN and INCREASE events older than 15 s are recorded as `TOO_LATE`.
+  REDUCE and FULL_CLOSE are still processed.
+- **Ranking:** all waiting OPENs are ranked and stored in one transaction, so a crash cannot produce two top picks.
+- **Start:** events recorded before the owner's first capital configuration are never decided.
+- **Assumption:** the identity assumes one owner per monitored wallet, which the current Watchlist policy guarantees.
