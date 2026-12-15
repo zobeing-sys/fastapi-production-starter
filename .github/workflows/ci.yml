@@ -84,6 +84,7 @@ jobs:
           python -m py_compile alembic/versions/0023_asset_risk_signed_certification.py
           python -m py_compile alembic/versions/0024_day2_foundations.py
           python -m py_compile alembic/versions/0025_shadow_api_foundations.py
+          python -m py_compile alembic/versions/0026_shadow_decision_pipeline.py
           python -m py_compile tools/reviewer/asset_risk_review_sign.py
           python -m compileall -q app
 
@@ -178,11 +179,15 @@ jobs:
           python -m ruff check tests/test_db_role_separation.py
           python -m ruff check alembic/versions/0024_day2_foundations.py
           python -m ruff check alembic/versions/0025_shadow_api_foundations.py
+          python -m ruff check alembic/versions/0026_shadow_decision_pipeline.py
+          python -m ruff check app/services/shadow_opportunities.py
+          python -m ruff check app/services/market_snapshot.py
+          python -m ruff check app/workers/shadow_decision_worker.py
           python -m ruff check app/core/shadow_api.py app/api/routes/shadow.py
           python -m ruff check app/services/shadow_api_requests.py
           python -m ruff check app/services/shadow_traders.py
           python -m ruff check app/decision
-          python -m ruff check tests/day2_helpers.py tests/test_day2_*.py
+          python -m ruff check tests/day2_*.py tests/test_day2_*.py
 
       - name: Apply migrations
         run: |

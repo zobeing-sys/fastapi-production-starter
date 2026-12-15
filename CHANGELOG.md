@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 batch B2 decision pipeline, **SHADOW ONLY, development and synthetic testing only** (migration `0026_shadow_decision_pipeline`). Not deployed; the scoring policy is PROVISIONAL.
+  - `decision-engine-v1.1.0-provisional` (`app/decision/scoring_policy.py`): Trader Score, Copyability, Copy Quality, Opportunity Score and the AUTO profiles STANDARD >= 50, SELECTIVE >= 65 and BEST_OPPORTUNITIES_ONLY >= 75. Missing inputs give `INSUFFICIENT_DATA`, never a number. `decision-engine-v1.0.0` and every risk limit are unchanged.
+  - Nansen ROI is read as a fraction, as the provider documents. A snapshot is refused when it predates the provider's 2026-08-24 correction or when ROI does not agree with PnL and volume.
+  - `app/decision/pipeline.py`: decides every pending source event in order. Asset Risk, Capital Engine, Risk Engine, signal, Global Health and pause blockers apply before scores. OPEN candidates are ranked and stored in one transaction; a REVERSAL is a FULL_CLOSE then an OPEN; exits are never blocked.
+  - Stored decisions are the only checkpoint, so a restart neither skips nor repeats an event. Accepted decisions are projected as Shadow positions until the B4 executor exists.
+  - `GET /shadow/opportunities` (contract 3.7): filters, cursor pages, owner-scoped, without scores or predictions.
+  - `app/workers/shadow_decision_worker.py` runs only with `SHADOW_DECISION_ENGINE_ENABLED=true`, which settings refuse in production. It is not part of any deployment.
 - Prompt 3 / Day-2 batch B2 foundations, **SHADOW ONLY, development and local testing only** (migration `0025_shadow_api_foundations`). No decision pipeline, scoring, worker or network call.
   - Shadow API routes `GET` / `POST /shadow/capital-configuration`, `GET /shadow/traders` and `POST /shadow/traders/{wallet}/pause` / `/resume`. They exist only with `SHADOW_API_ENABLED=true`, which settings refuse in production.
   - Every `/shadow` route needs the service token and a v2 owner signature, GET included, and answers with the contract envelope and error codes. Database failures answer 503 and write nothing.

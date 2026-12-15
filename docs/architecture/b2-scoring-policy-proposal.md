@@ -1,14 +1,14 @@
-# B2 Scoring Policy: proposal for owner approval
+# B2 Scoring Policy (PROVISIONAL)
 
 | Field | Value |
 | --- | --- |
-| Status | **DRAFT. NOT APPROVED. NOT IN CODE. NOT ACTIVE** (2026-12-15) |
+| Status | **PROVISIONAL.** Approved by the product owner on 2026-12-15 for development and synthetic testing only. **Not approved for production activation** |
 | Scope | Shadow only. No Testnet, no Mainnet, no real orders |
-| Policy version | None assigned. Approval creates one; `decision-engine-v1.0.0` is not changed |
+| Policy version | `decision-engine-v1.1.0-provisional` (`app/decision/scoring_policy.py`); `decision-engine-v1.0.0` is not changed |
 | Spec basis | Prompt 3 §14–16, §20–25, §53; Master §39–40 |
 
 Prompt 3 names the scores, their inputs and their states, but gives **no formulas, weights or thresholds**. Every number below
-is a proposal based on judgement. None has been backtested or checked against live data.
+is based on judgement. None has been backtested or checked against live data.
 
 ## 1. Rules that do not change
 
@@ -48,8 +48,24 @@ Known limits:
 - **Drawdown is not available** from the current feed (always NULL). It is not scored, and each score carries `drawdown: NOT_AVAILABLE`.
 - Candidates come from a leaderboard, so they are already selected for recent success. Scores will look better than the traders are.
 - Daily snapshots cover overlapping 30-day windows, so consistency reacts slowly.
-- **Verify first:** the code does not record whether Nansen ROI is a fraction (0.4) or a percentage (40). This must be confirmed
-  against the provider documentation before implementation.
+- **The Return component needs recalibration.** See §2.1.
+
+### 2.1 What Nansen ROI means (checked in the provider documentation, 2026-12-15)
+
+- **Unit:** a fraction. `0.15` means 15%.
+- **Definition:** total PnL ÷ (traded notional + open notional). It is profit **per dollar traded, not return on capital**. A round trip
+  counts both fills. It is null when nothing was traded.
+- **History:** the provider corrected the calculation on 2026-08-24; earlier values used coin units.
+
+The code uses ROI only when the snapshot is from 2026-08-25 or later, `|ROI| ≤ |total PnL| ÷ volume` (5% tolerance) and the signs agree.
+Anything else is `INSUFFICIENT_DATA`. A percentage sent by mistake fails this check; it is never rescaled.
+
+**Consequence:** a ramp of 0% to 50% suits return on capital, not profit per dollar traded. A trader who earns $80,000 on $20 million of
+volume has an ROI of 0.4% and gets 0.24 of the 30 points. The other components add up to 70, and HIGH starts at 70, so few or no traders
+may reach HIGH and BEST_OPPORTUNITIES_ONLY may never accept anything. The approved formula is implemented unchanged.
+
+Sources: [leaderboard](https://docs.nansen.ai/api/hyperliquid/hyperliquid-leaderboard),
+[correction](https://docs.nansen.ai/api/changelog/24-08-2026-perp-leaderboard-roi-corrections).
 
 ## 3. Copyability: can FomoCopy reproduce this trader at this size?
 
@@ -156,9 +172,17 @@ and 30 observed OPENs. SELECTIVE or STANDARD would produce evidence sooner.
 
 The detailed internal reasons stay in `risk_reasons`, so nothing is lost.
 
-## 9. Decisions needed
+## 9. Decisions
 
-| # | Decision | Recommendation |
+S1 to S7 were approved as recommended on 2026-12-15, for development and synthetic testing only. One new decision is open:
+
+| # | Decision | Options |
+|---|---|---|
+| S8 | Return component (§2.1) | Lower the 50% ceiling after looking at real ROI values, or score PnL ÷ account value instead |
+
+Approved:
+
+| # | Decision | Approved as |
 |---|---|---|
 | S1 | Trader Score weights, bands and states (§2) | Approve as a first Shadow version |
 | S2 | No drawdown data: score without it, or cap the band at MEDIUM? | Score without it and show `NOT_AVAILABLE`. A MEDIUM cap would stop the default profile from ever accepting |
@@ -168,5 +192,14 @@ The detailed internal reasons stay in `risk_reasons`, so nothing is lost.
 | S6 | Profile thresholds 50 / 65 / 75 (§6) | Approve, and review after 30 days of Shadow evidence |
 | S7 | Reason-code priority and the new `NEW_RISK_PAUSED` code (§8) | Approve |
 
-After approval the values go into code as a new decision-engine policy version with the approval date. Any later change needs another
-version; stored decisions are never rescored.
+Any change needs a new policy version; stored decisions are never rescored.
+
+## 10. Choices made during implementation
+
+- Scores are rounded **down** to 0.01 before any comparison.
+- Unknown timing, price or size on a past OPEN counts against Copyability, never in its favour.
+- A pass is one run of the consumer over everything pending. BEST_OPPORTUNITIES_ONLY accepts at most one OPEN per pass.
+- The same-asset penalty applies when another trader's projected position is on the asset.
+- An OPEN or INCREASE recovered after an outage is history and is never copied (`TOO_LATE`).
+- Daily loss is realized P&L of the UTC day plus open losses; open gains never offset it. If a price is missing, new risk is blocked.
+- INCREASE uses no score. It is proportional to the projected position and passes the same blockers as an OPEN.

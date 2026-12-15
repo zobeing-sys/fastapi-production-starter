@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0025_shadow_api_foundations"
+HEAD = "0026_shadow_decision_pipeline"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:

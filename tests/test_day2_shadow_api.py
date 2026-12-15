@@ -181,7 +181,7 @@ def test_production_refuses_the_shadow_api():
         make_settings(**production, shadow_api_enabled=True)
 
 
-def test_only_the_b2_foundation_routes_exist(api):
+def test_only_the_b2_routes_exist(api):
     routes = {
         (method, route.path)
         for route in shadow_router.routes
@@ -190,6 +190,7 @@ def test_only_the_b2_foundation_routes_exist(api):
     assert routes == {
         ("GET", CAPITAL),
         ("POST", CAPITAL),
+        ("GET", "/shadow/opportunities"),
         ("GET", TRADERS),
         ("POST", TRADERS + "/{wallet}/pause"),
         ("POST", TRADERS + "/{wallet}/resume"),

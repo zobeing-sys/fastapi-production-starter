@@ -1,4 +1,4 @@
-"""Shadow API v1, batch B2 foundations (contract 3.1, 3.2 and 3.10).
+"""Shadow API v1, batch B2 (contract 3.1, 3.2, 3.7 and 3.10).
 
 Mounted only when SHADOW_API_ENABLED is true, which settings refuse in
 production. No route here evaluates a decision, opens a position (simulated or
@@ -40,6 +40,11 @@ from app.decision.policy import CapitalPolicy
 from app.decision.versions import RISK_POLICY_VERSION
 from app.services.audit_journal import record_audit
 from app.services.shadow_api_requests import DuplicateRequestConflict, run_idempotent
+from app.services.shadow_opportunities import (
+    InvalidOpportunityQuery,
+    list_opportunities,
+    parse_query,
+)
 from app.services.shadow_traders import (
     OwnerMappingNotConfigured,
     ShadowTraderNotFound,
@@ -225,6 +230,25 @@ def _save_capital(request: Request, owner_id: str, body: CapitalConfigurationBod
                 422, "VALIDATION_ERROR", "Unknown auto_profile."
             ) from None
         return success_response(connection, data, status)
+
+
+# --------------------------------------------------------------------------
+# 3.7 Opportunities (accepted / rejected ledger)
+# --------------------------------------------------------------------------
+
+
+@router.get("/opportunities")
+def get_opportunities(request: Request, owner_id: ShadowOwner):
+    try:
+        query = parse_query(request.query_params.multi_items())
+    except InvalidOpportunityQuery as exc:
+        raise ShadowApiError(
+            422, "VALIDATION_ERROR", f"Invalid query parameter: {exc}."
+        ) from None
+    with request.app.state.engine.connect() as connection:
+        return success_response(
+            connection, list_opportunities(connection, owner_id, query)
+        )
 
 
 # --------------------------------------------------------------------------

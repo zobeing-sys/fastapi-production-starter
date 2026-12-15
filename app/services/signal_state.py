@@ -498,6 +498,32 @@ def read_signal_states(
     return _summarize(states)
 
 
+def read_subject_signal_states(
+    connection,
+    wallet: str,
+    *,
+    now: datetime,
+    thresholds: EvidenceThresholds | None = None,
+) -> dict[str, str]:
+    """Read-time state of every market feed and of one exact wallet.
+
+    ``read_signal_states`` shortens wallets for display; a decision needs the
+    exact subject. A wallet that is not monitored has no entry. Never writes.
+    """
+    thresholds = thresholds or load_thresholds()
+    policies = load_policies(thresholds=thresholds)
+    stored = _stored(connection, for_update=False)
+    return {
+        subject: next_signal_state(
+            stored.get((feed_class, subject)), obs, now,
+            evaluator_gap_seconds=_gap_seconds(thresholds),
+        ).state
+        for feed_class, subject, obs in _observations(
+            connection, now, policies, thresholds)
+        if feed_class == MARKET_DATA_FEED or subject == wallet.lower()
+    }
+
+
 def stored_signal_state(connection, feed_class: str, subject_key: str) -> str | None:
     return connection.execute(text("""
         SELECT state FROM signal_states

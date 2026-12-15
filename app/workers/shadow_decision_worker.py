@@ -1,0 +1,107 @@
+"""Shadow decision consumer. DEVELOPMENT AND SYNTHETIC TESTING ONLY.
+
+Not part of any deployment. It refuses to start unless
+SHADOW_DECISION_ENGINE_ENABLED is true, and settings refuse that flag in
+production. One process at a time owns the advisory lock.
+
+    python -m app.workers.shadow_decision_worker --once
+    python -m app.workers.shadow_decision_worker
+
+It writes Shadow decisions only. NO TRADING. NO SIGNING. NO ORDERS.
+"""
+
+from __future__ import annotations
+
+import logging
+import signal
+import sys
+import threading
+
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.core.config import Settings, get_settings
+from app.core.reference_clock import calibrate
+from app.db.session import create_engine_from_settings
+from app.decision.pipeline import PassResult, run_pass
+from app.services.market_snapshot import fetch_market_snapshot
+from app.services.rate_limit_priority import configure_rate_limit_store
+from app.services.shadow_traders import follow_owner_for
+
+LOG = logging.getLogger("fomocopy.shadow_decision_worker")
+LOCK_KEY = 74021010
+POLL_SECONDS = 2
+
+
+class ConsumerRefused(RuntimeError):
+    """The consumer is disabled, or another one is running."""
+
+
+def run_once(
+    engine, settings: Settings, *, market_provider=fetch_market_snapshot
+) -> PassResult:
+    owner = settings.shadow_primary_owner_id
+    return run_pass(
+        engine,
+        owner_id=owner,
+        follow_owner=follow_owner_for(owner, owner),
+        market_provider=market_provider,
+    )
+
+
+def consume(engine, settings: Settings, stop: threading.Event, *, once=False) -> None:
+    if not settings.shadow_decision_engine_enabled:
+        raise ConsumerRefused("SHADOW_DECISION_ENGINE_ENABLED is not true")
+    if settings.environment == "production":  # settings refuse this already
+        raise ConsumerRefused("The Shadow decision engine is not approved")
+    with engine.connect() as lock:
+        if not lock.execute(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": LOCK_KEY}
+        ).scalar_one():
+            raise ConsumerRefused("Another Shadow decision consumer is running")
+        lock.commit()
+        try:
+            while not stop.is_set():
+                # Raises when the connection, and with it the lock, is gone.
+                lock.execute(text("SELECT 1"))
+                lock.commit()
+                result = run_once(engine, settings)
+                if result.decided or result.failed:
+                    LOG.info(
+                        "Shadow pass decided=%d accepted=%d rejected=%d failed=%d",
+                        result.decided,
+                        result.accepted,
+                        result.rejected,
+                        len(result.failed),
+                    )
+                if once:
+                    return
+                stop.wait(POLL_SECONDS)
+        finally:
+            try:
+                # Explicit, so an immediate restart finds the lock free.
+                lock.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": LOCK_KEY})
+                lock.commit()
+            except SQLAlchemyError:
+                lock.invalidate()  # a dead session has released it already
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    stop = threading.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stop.set())
+    settings = get_settings()
+    engine = create_engine_from_settings(settings)
+    try:
+        configure_rate_limit_store(engine, producer="shadow-decision")
+        calibrate(engine)
+        consume(engine, settings, stop, once="--once" in sys.argv[1:])
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()

@@ -46,3 +46,74 @@ ENTRY_QUALITY_UNAVAILABLE = "ENTRY_QUALITY_UNAVAILABLE"
 
 # Live eligibility (Day 2 never authorizes Live).
 LIVE_NOT_AUTHORIZED_DAY2 = "LIVE_NOT_AUTHORIZED_DAY2"
+
+# Decision pipeline (decision-engine-v1.1.0-provisional), internal reasons.
+ASSET_NOT_REGISTERED = "ASSET_NOT_REGISTERED"
+ASSET_AUTHORIZATION_REVOKED = "ASSET_AUTHORIZATION_REVOKED"
+GLOBAL_HEALTH_BLOCKED = "GLOBAL_HEALTH_BLOCKED"
+NEW_RISK_PAUSED = "NEW_RISK_PAUSED"
+SOURCE_POSITION_CHANGED = "SOURCE_POSITION_CHANGED"
+HISTORICAL_NOT_ACTIONABLE = "HISTORICAL_NOT_ACTIONABLE"
+TRADER_NOT_FOLLOWED = "TRADER_NOT_FOLLOWED"
+TRADER_NOT_AUTHORIZED = "TRADER_NOT_AUTHORIZED"
+COPY_QUALITY_REJECT = "COPY_QUALITY_REJECT"
+OPPORTUNITY_NOT_SELECTED = "OPPORTUNITY_NOT_SELECTED"
+DAILY_LOSS_UNKNOWN = "DAILY_LOSS_UNKNOWN"
+NO_MAPPED_POSITION = "NO_MAPPED_POSITION"
+MAPPED_POSITION_EXISTS = "MAPPED_POSITION_EXISTS"
+
+LIVE_INELIGIBLE_ASSET = "LIVE_INELIGIBLE_ASSET"
+LIVE_INELIGIBLE_DIRECTION_CONFLICT = "LIVE_INELIGIBLE_DIRECTION_CONFLICT"
+
+# Stored reject code by priority (scoring policy S7). The first row with a
+# matching internal reason wins; every internal reason stays in the decision
+# detail. A reason missing from this table is stored as RISK_BLOCKED.
+RISK_BLOCKED = "RISK_BLOCKED"
+STORED_CODES: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "ASSET_NOT_AUTHORIZED",
+        frozenset({ASSET_NOT_REGISTERED, ASSET_AUTHORIZATION_REVOKED}),
+    ),
+    (ASSET_RISK_BLOCKED, frozenset({ASSET_RISK_BLOCKED})),
+    (ASSET_RISK_HIGH, frozenset({ASSET_RISK_HIGH})),
+    (ASSET_RISK_UNKNOWN, frozenset({ASSET_RISK_UNKNOWN})),
+    (ASSET_RISK_CAUTION, frozenset({ASSET_RISK_CAUTION})),
+    (SIGNAL_UNRELIABLE, frozenset({SIGNAL_UNRELIABLE, GLOBAL_HEALTH_BLOCKED})),
+    (NEW_RISK_PAUSED, frozenset({NEW_RISK_PAUSED})),
+    (
+        "TOO_LATE",
+        frozenset(
+            {
+                EVENT_TOO_OLD,
+                EVENT_AGE_UNKNOWN,
+                ENTRY_DEVIATION,
+                ENTRY_DEVIATION_UNKNOWN,
+                SOURCE_POSITION_CHANGED,
+                HISTORICAL_NOT_ACTIONABLE,
+            }
+        ),
+    ),
+    (DIRECTION_CONFLICT, frozenset({DIRECTION_CONFLICT})),
+    (COPY_QUALITY_REJECT, frozenset({COPY_QUALITY_REJECT})),
+    (OPPORTUNITY_NOT_SELECTED, frozenset({OPPORTUNITY_NOT_SELECTED})),
+    (CONCENTRATION_LIMIT, frozenset({CONCENTRATION_LIMIT})),
+    (
+        CAPITAL_UNAVAILABLE,
+        frozenset(
+            {CAPITAL_UNAVAILABLE, PORTFOLIO_EXPOSURE_LIMIT, ASSET_EXPOSURE_LIMIT}
+        ),
+    ),
+    ("UNIT_TOO_SMALL", frozenset({UNIT_TOO_SMALL_FOR_ASSET})),
+)
+ALL_STORED_CODES = frozenset({code for code, _ in STORED_CODES} | {RISK_BLOCKED})
+
+
+def stored_code(reasons) -> str | None:
+    """The single code stored for a rejection; None when nothing rejects."""
+    present = set(reasons)
+    if not present:
+        return None
+    for code, causes in STORED_CODES:
+        if present & causes:
+            return code
+    return RISK_BLOCKED
