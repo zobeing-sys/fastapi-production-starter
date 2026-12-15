@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Asset Risk gate action `SHADOW_NEW_OPEN` (F2, no migration): a separate decision for opening a simulated position.
-  - RISK_UNKNOWN, RISK_HIGH, RISK_BLOCKED, unregistered assets and hard blockers are blocked. RISK_NORMAL needs a current signed certification and fresh critical evidence.
+  - RISK_UNKNOWN, RISK_HIGH, RISK_BLOCKED, unregistered assets, hard blockers and assets with a revoked live authorization are blocked. RISK_NORMAL needs a current signed certification and fresh critical evidence.
   - RISK_CAUTION passes only within the CAUTION limits (at most one Base Unit, one CAUTION position, GOOD entry), and is blocked when the caller does not supply those facts.
   - `SHADOW_OBSERVE` and all live actions are unchanged. `risk-v1.0.0` in the Risk Engine still blocks RISK_CAUTION.
 - Prompt 3 / Day-2 batch B1: shared Decision Engine foundations, **SHADOW ONLY** (migration `0024_day2_foundations`). No worker, route, network call, order or signing; nothing reads these tables yet.

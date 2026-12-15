@@ -17,7 +17,8 @@ Behaviour (Master §23/§24):
   evidence and no unresolved warning. Anything else is BLOCKED.
 - SHADOW_OBSERVE: allowed in every risk state (no real-money effect).
 - SHADOW_NEW_OPEN: a new simulated position. RISK_UNKNOWN / RISK_HIGH /
-  RISK_BLOCKED, unregistered assets and hard blockers are BLOCKED.
+  RISK_BLOCKED, unregistered assets, hard blockers and assets whose
+  authorization was explicitly revoked are BLOCKED.
   RISK_NORMAL needs a current signed certification and fresh passing critical
   evidence. RISK_CAUTION passes only inside the CAUTION limits (Shadow API
   contract, "Asset risk"), checked against the caller's
@@ -62,6 +63,9 @@ RISK_REDUCING = ("REDUCE", "FULL_CLOSE", "RECOVERY_CLOSE", "RECONCILIATION")
 OBSERVATION = ("SHADOW_OBSERVE",)
 SHADOW_NEW_OPEN = "SHADOW_NEW_OPEN"
 SHADOW_NEW_RISK = (SHADOW_NEW_OPEN,)
+# An explicit revocation also stops new simulated positions (product owner,
+# 2026-12-15). Every other authorization state may be simulated.
+REVOKED_AUTHORIZATION = "LIVE_AUTHORIZATION_REVOKED"
 ACTIONS = RISK_INCREASING + RISK_REDUCING + OBSERVATION + SHADOW_NEW_RISK
 HARD_BLOCK_STATES = ("RISK_HIGH", "RISK_BLOCKED")
 
@@ -246,6 +250,7 @@ def evaluate_asset_risk_gate(
     if action in SHADOW_NEW_RISK:
         return {**base, **detail, **_shadow_new_open(
             risk_state=risk_state, hard_blockers=hard_blockers,
+            authorization_state=asset["authorization_state"],
             unresolved=bool(unresolved), certification=certification,
             evidence_missing=evidence["missing"], caution=caution)}
 
@@ -282,14 +287,16 @@ def evaluate_asset_risk_gate(
     return {**base, **detail, "decision": decision, "reasons": reasons}
 
 
-def _shadow_new_open(*, risk_state, hard_blockers, unresolved, certification,
-                     evidence_missing, caution) -> dict:
-    """SHADOW_NEW_OPEN decision. Authorization state is reported, not required:
-    SHADOW_ONLY assets may be simulated (Prompt 3 §68)."""
+def _shadow_new_open(*, risk_state, authorization_state, hard_blockers,
+                     unresolved, certification, evidence_missing, caution) -> dict:
+    """SHADOW_NEW_OPEN decision. No live authorization is required (Prompt 3
+    §68: SHADOW_ONLY assets may be simulated), but a revoked one blocks."""
     is_caution = risk_state == "RISK_CAUTION"
     reasons: list[str] = []
     if risk_state not in ("RISK_NORMAL", "RISK_CAUTION"):
         reasons.append(f"risk_state:{risk_state}")
+    if authorization_state == REVOKED_AUTHORIZATION:
+        reasons.append(f"authorization:{authorization_state}")
     reasons.extend(f"hard_blocker:{c}" for c in hard_blockers)
     if risk_state == "RISK_NORMAL":
         if unresolved and not hard_blockers:

@@ -20,7 +20,11 @@ from app.db.session import create_engine_from_settings, create_session_factory
 from app.decision.entry_quality import GOOD, MOVED, TOO_LATE
 from app.decision.reasons import ENTRY_QUALITY_UNAVAILABLE
 from app.main import create_app
-from app.models.asset_registry import RISK_STATES, AssetRegistry
+from app.models.asset_registry import (
+    AUTHORIZATION_STATES,
+    RISK_STATES,
+    AssetRegistry,
+)
 from app.services import asset_risk_policy
 from app.services.asset_registry_service import register_asset
 from app.services.asset_risk_coverage import ensure_category_rows
@@ -159,6 +163,14 @@ def gate(engine, asset_id, action=SHADOW_NEW_OPEN, **kwargs):
             connection, asset_id=asset_id, action=action, policy=POLICY, **kwargs)
 
 
+def set_authorization(engine, asset_id, value):
+    """Test-only: the code under test never writes authorization."""
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE asset_registry SET authorization_state = :v WHERE id = :a"),
+            {"v": value, "a": asset_id})
+
+
 EXPECTED = {
     "RISK_UNKNOWN": "BLOCKED",
     "RISK_NORMAL": ALLOWED_SHADOW_ONLY,
@@ -221,6 +233,41 @@ def test_existing_actions_are_unchanged_per_risk_state(engine, make_asset, state
         assert gate(engine, asset_id, action)["decision"] == "ALLOWED"
     for action in ("SHADOW_OBSERVE", *RISK_INCREASING, *RISK_REDUCING):
         assert "caution_limits" not in gate(engine, asset_id, action)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("authorization", AUTHORIZATION_STATES)
+@pytest.mark.parametrize("state", ["RISK_NORMAL", "RISK_CAUTION"])
+def test_only_a_revoked_authorization_blocks_a_new_open(
+    engine, make_asset, state, authorization
+):
+    """The two states that can pass, across every authorization state."""
+    asset_id = make_asset(state)
+    set_authorization(engine, asset_id, authorization)
+    decision = gate(engine, asset_id, caution=WITHIN)
+    assert decision["authorization_state"] == authorization
+    assert decision["live_eligible"] is False
+    if authorization == "LIVE_AUTHORIZATION_REVOKED":
+        assert decision["decision"] == "BLOCKED"
+        assert decision["reasons"] == ["authorization:LIVE_AUTHORIZATION_REVOKED"]
+    else:
+        assert decision["decision"] == EXPECTED[state], decision["reasons"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("state", RISK_STATES)
+def test_revocation_keeps_observation_and_exits_available(engine, make_asset, state):
+    asset_id = make_asset(state)
+    set_authorization(engine, asset_id, "LIVE_AUTHORIZATION_REVOKED")
+    blocked = gate(engine, asset_id, caution=WITHIN)
+    assert blocked["decision"] == "BLOCKED"
+    assert "authorization:LIVE_AUTHORIZATION_REVOKED" in blocked["reasons"]
+    for action in ("SHADOW_OBSERVE", *RISK_REDUCING):
+        assert gate(engine, asset_id, action)["decision"] == "ALLOWED"
+    for action in RISK_INCREASING:
+        live = gate(engine, asset_id, action)
+        assert live["decision"] == "BLOCKED"
+        assert "authorization:LIVE_AUTHORIZATION_REVOKED" in live["reasons"]
 
 
 @pytest.mark.integration
