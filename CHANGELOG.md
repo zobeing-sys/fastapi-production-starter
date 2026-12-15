@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Asset Risk gate action `SHADOW_NEW_OPEN` (F2, no migration): a separate decision for opening a simulated position.
+  - RISK_UNKNOWN, RISK_HIGH, RISK_BLOCKED, unregistered assets and hard blockers are blocked. RISK_NORMAL needs a current signed certification and fresh critical evidence.
+  - RISK_CAUTION passes only within the CAUTION limits (at most one Base Unit, one CAUTION position, GOOD entry), and is blocked when the caller does not supply those facts.
+  - `SHADOW_OBSERVE` and all live actions are unchanged. `risk-v1.0.0` in the Risk Engine still blocks RISK_CAUTION.
 - Prompt 3 / Day-2 batch B1: shared Decision Engine foundations, **SHADOW ONLY** (migration `0024_day2_foundations`). No worker, route, network call, order or signing; nothing reads these tables yet.
   - `app/decision/`: pure, deterministic and versioned in code (OD-4). `policy.py` holds `decision-engine-v1.0.0`, `capital-v1.0.0`, `risk-v1.0.0` and `order-sizing-v1.0.0` with the values approved on 2026-12-11 for Shadow only (D1, D2, D3, OD-1 to OD-6, A1); `register_policies()` stores each version once in `policy_versions` and fails closed on any mismatch.
   - Capital Engine: capital exactly $100 / $500 / $1,000; STANDARD 10 units (default) or CUSTOM 8 units for $100 only; Management Reserve = 1 unit and never part of new-risk capacity; fallback maximum 25%; max 3 positions; `final_auto_fallback` = MIN of the six Prompt 3 Section 12 terms, $0 for RISK_HIGH / RISK_BLOCKED.

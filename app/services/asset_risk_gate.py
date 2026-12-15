@@ -16,6 +16,13 @@ Behaviour (Master §23/§24):
   RISK_NORMAL with a current reviewed certification, fresh passing critical
   evidence and no unresolved warning. Anything else is BLOCKED.
 - SHADOW_OBSERVE: allowed in every risk state (no real-money effect).
+- SHADOW_NEW_OPEN: a new simulated position. RISK_UNKNOWN / RISK_HIGH /
+  RISK_BLOCKED, unregistered assets and hard blockers are BLOCKED.
+  RISK_NORMAL needs a current signed certification and fresh passing critical
+  evidence. RISK_CAUTION passes only inside the CAUTION limits (Shadow API
+  contract, "Asset risk"), checked against the caller's
+  ShadowCautionContext; a missing or invalid context is BLOCKED. A passing
+  gate is necessary, not sufficient: the Risk Engine still decides.
 - REDUCE / FULL_CLOSE / RECOVERY_CLOSE / RECONCILIATION: never blocked by
   asset risk; asset blocks must not trap existing exposure.
 
@@ -26,10 +33,13 @@ NO TRADING. NO SIGNING. NO ORDERS.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import text
 
+from app.decision.entry_quality import GOOD
 from app.services.asset_risk_certification import (
     UNRESOLVED_REVIEW_STATES,
     critical_evidence_status,
@@ -37,8 +47,11 @@ from app.services.asset_risk_certification import (
 )
 from app.services.asset_risk_policy import (
     CERTIFIED_COVERAGE_STATUSES,
+    CRITICAL_CHECKS,
+    FAIL_SOFT,
     MAINNET,
     RISK_POLICY_VERSION,
+    SHADOW,
     AssetRiskPolicy,
     load_policy,
     policy_approved_for,
@@ -47,8 +60,79 @@ from app.services.asset_risk_policy import (
 RISK_INCREASING = ("NEW_OPEN_LIVE", "INCREASE", "AUTO_FALLBACK")
 RISK_REDUCING = ("REDUCE", "FULL_CLOSE", "RECOVERY_CLOSE", "RECONCILIATION")
 OBSERVATION = ("SHADOW_OBSERVE",)
-ACTIONS = RISK_INCREASING + RISK_REDUCING + OBSERVATION
+SHADOW_NEW_OPEN = "SHADOW_NEW_OPEN"
+SHADOW_NEW_RISK = (SHADOW_NEW_OPEN,)
+ACTIONS = RISK_INCREASING + RISK_REDUCING + OBSERVATION + SHADOW_NEW_RISK
 HARD_BLOCK_STATES = ("RISK_HIGH", "RISK_BLOCKED")
+
+# Decisions for SHADOW_NEW_OPEN. Neither one ever permits a live action.
+ALLOWED_SHADOW_ONLY = "ALLOWED_SHADOW_ONLY"
+ALLOWED_SHADOW_WITH_CAUTION_LIMITS = "ALLOWED_SHADOW_WITH_CAUTION_LIMITS"
+
+# CAUTION controls from docs/architecture/shadow-api-contract-v1.md.
+CAUTION_MAX_BASE_UNITS = 1
+CAUTION_MAX_POSITIONS = 1
+CAUTION_LIMITS = {
+    "max_base_units": CAUTION_MAX_BASE_UNITS,
+    "max_caution_positions": CAUTION_MAX_POSITIONS,
+    "increase_allowed": False,
+    "required_entry_quality": GOOD,
+    "label": "ASSET RISK CAUTION",
+    "separate_statistics": True,
+    "live_eligible": False,
+}
+
+
+@dataclass(frozen=True)
+class ShadowCautionContext:
+    """Facts the caller must supply to open on a RISK_CAUTION asset.
+
+    ``caution_positions`` counts the user's other RISK_CAUTION Shadow
+    positions, open and pending. Invalid values never pass a limit.
+    """
+
+    requested_notional: Decimal
+    base_unit: Decimal
+    caution_positions: int
+    entry_quality: str
+
+
+def _positive(value) -> bool:
+    return isinstance(value, Decimal) and value.is_finite() and value > 0
+
+
+def caution_limit_reasons(context: ShadowCautionContext | None) -> list[str]:
+    """Every CAUTION limit the request breaks. Pure; fails closed."""
+    if context is None:
+        return ["caution_limit:context_required"]
+    reasons: list[str] = []
+    if not _positive(context.base_unit) or not _positive(context.requested_notional):
+        reasons.append("caution_limit:amount_invalid")
+    elif context.requested_notional > CAUTION_MAX_BASE_UNITS * context.base_unit:
+        reasons.append("caution_limit:max_one_base_unit")
+    count = context.caution_positions
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        reasons.append("caution_limit:position_count_invalid")
+    elif count >= CAUTION_MAX_POSITIONS:
+        reasons.append("caution_limit:max_one_caution_position")
+    if context.entry_quality != GOOD:
+        reasons.append("caution_limit:entry_quality_not_good")
+    return reasons
+
+
+def _caution_evidence_problems(missing: list[str]) -> list[str]:
+    """Critical evidence problems that still block a RISK_CAUTION asset.
+
+    A soft check failure is what RISK_CAUTION means, so it and the FAILED
+    coverage it causes are expected. Everything else (no snapshot, expired,
+    untrusted, unavailable, hard failure) still blocks.
+    """
+    expected: set[str] = set()
+    for check in CRITICAL_CHECKS:
+        soft = f"check:{check.name}:{FAIL_SOFT}"
+        if soft in missing:
+            expected |= {soft, f"coverage:{check.category}:FAILED"}
+    return [m for m in missing if m not in expected]
 
 
 def _hard_flag_categories() -> frozenset:
@@ -73,7 +157,9 @@ def evaluate_asset_risk_gate(
     action: str,
     now: datetime | None = None,
     policy: AssetRiskPolicy | None = None,
+    caution: ShadowCautionContext | None = None,
 ) -> dict:
+    """Gate one action on one asset. ``caution`` only affects SHADOW_NEW_OPEN."""
     if action not in ACTIONS:
         raise ValueError(f"Unknown action: {action}")
     now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -157,6 +243,12 @@ def evaluate_asset_risk_gate(
         return {**base, **detail, "decision": "ALLOWED", "reasons": [],
                 "basis": "shadow_observation_no_real_money_effect"}
 
+    if action in SHADOW_NEW_RISK:
+        return {**base, **detail, **_shadow_new_open(
+            risk_state=risk_state, hard_blockers=hard_blockers,
+            unresolved=bool(unresolved), certification=certification,
+            evidence_missing=evidence["missing"], caution=caution)}
+
     reasons: list[str] = []
     if risk_state in HARD_BLOCK_STATES:
         reasons.append(f"risk_state:{risk_state}")
@@ -188,6 +280,39 @@ def evaluate_asset_risk_gate(
         reasons.append(f"authorization:{asset['authorization_state']}")
     decision = "BLOCKED" if reasons else "ALLOWED_EVIDENCE_ONLY"
     return {**base, **detail, "decision": decision, "reasons": reasons}
+
+
+def _shadow_new_open(*, risk_state, hard_blockers, unresolved, certification,
+                     evidence_missing, caution) -> dict:
+    """SHADOW_NEW_OPEN decision. Authorization state is reported, not required:
+    SHADOW_ONLY assets may be simulated (Prompt 3 §68)."""
+    is_caution = risk_state == "RISK_CAUTION"
+    reasons: list[str] = []
+    if risk_state not in ("RISK_NORMAL", "RISK_CAUTION"):
+        reasons.append(f"risk_state:{risk_state}")
+    reasons.extend(f"hard_blocker:{c}" for c in hard_blockers)
+    if risk_state == "RISK_NORMAL":
+        if unresolved and not hard_blockers:
+            reasons.append("unresolved_risk_warnings")
+        reasons.extend(certification["problems"])
+    if is_caution:
+        evidence_missing = _caution_evidence_problems(evidence_missing)
+        reasons.extend(caution_limit_reasons(caution))
+    reasons.extend(f"critical_evidence:{m}" for m in evidence_missing)
+    if not policy_approved_for(SHADOW, RISK_POLICY_VERSION):
+        reasons.append("policy_not_approved_for_shadow")
+    if reasons:
+        decision = "BLOCKED"
+    elif is_caution:
+        decision = ALLOWED_SHADOW_WITH_CAUTION_LIMITS
+    else:
+        decision = ALLOWED_SHADOW_ONLY
+    return {
+        "decision": decision, "reasons": reasons,
+        "basis": "shadow_new_position_simulation_only",
+        "live_eligible": False,
+        "caution_limits": dict(CAUTION_LIMITS) if is_caution else None,
+    }
 
 
 def gate_summary(connection, *, now: datetime | None = None,
