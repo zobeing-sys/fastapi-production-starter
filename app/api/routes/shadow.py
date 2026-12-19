@@ -63,6 +63,12 @@ from app.services.shadow_pending_entries import (
     pending_entry_data,
     record_user_override,
 )
+from app.services.shadow_positions import (
+    PositionNotFound,
+    list_positions,
+    parse_positions_query,
+    position_data,
+)
 from app.services.shadow_traders import (
     OwnerMappingNotConfigured,
     ShadowTraderNotFound,
@@ -461,3 +467,31 @@ def _override(
         except OverrideRefused as exc:
             raise ShadowApiError(exc.status_code, exc.code, exc.message) from None
         return success_response(connection, data, status)
+
+
+# --------------------------------------------------------------------------
+# 3.8 Shadow positions (B4)
+# --------------------------------------------------------------------------
+
+
+@router.get("/positions")
+def get_positions(request: Request, owner_id: ShadowOwner):
+    try:
+        query = parse_positions_query(request.query_params.multi_items())
+    except InvalidOpportunityQuery as exc:
+        raise ShadowApiError(
+            422, "VALIDATION_ERROR", f"Invalid query parameter: {exc}."
+        ) from None
+    with request.app.state.engine.connect() as connection:
+        return success_response(connection, list_positions(connection, owner_id, query))
+
+
+@router.get("/positions/{position_id}")
+def get_position(position_id: str, request: Request, owner_id: ShadowOwner):
+    identifier = _entry_id(position_id)
+    with request.app.state.engine.connect() as connection:
+        try:
+            data = position_data(connection, owner_id, identifier)
+        except PositionNotFound:
+            raise not_found() from None
+        return success_response(connection, data)

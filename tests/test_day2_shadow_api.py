@@ -181,7 +181,7 @@ def test_production_refuses_the_shadow_api():
         make_settings(**production, shadow_api_enabled=True)
 
 
-def test_only_the_b2_and_b3_routes_exist(api):
+def test_only_the_shadow_routes_so_far_exist(api):
     routes = {
         (method, route.path)
         for route in shadow_router.routes
@@ -197,6 +197,8 @@ def test_only_the_b2_and_b3_routes_exist(api):
         ("GET", "/shadow/pending-entries"),
         ("GET", "/shadow/pending-entries/{pending_entry_id}"),
         ("POST", "/shadow/pending-entries/{pending_entry_id}/override"),
+        ("GET", "/shadow/positions"),
+        ("GET", "/shadow/positions/{position_id}"),
     }
 
 

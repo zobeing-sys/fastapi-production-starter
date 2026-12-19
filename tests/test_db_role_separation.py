@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0027_shadow_pending_entries"
+HEAD = "0028_shadow_executor_ledger"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:
