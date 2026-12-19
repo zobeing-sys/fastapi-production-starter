@@ -357,7 +357,18 @@ class World:
                     SELECT 'shadow_position:' || position_id
                     FROM shadow_positions WHERE owner_id = :o)
             """), {"o": self.owner})
-            for table in ("shadow_reconciliations", "shadow_mapping_events",
+            connection.execute(text("""
+                DELETE FROM audit_events WHERE target IN (
+                    SELECT CAST(incident_id AS text) FROM service_incidents
+                    WHERE service = 'backend' AND incident_type LIKE 'DAY2_%'
+                      AND evidence ->> 'owner_id' = :o)
+            """), {"o": self.owner})
+            connection.execute(text("""
+                DELETE FROM service_incidents WHERE service = 'backend'
+                  AND incident_type LIKE 'DAY2_%' AND evidence ->> 'owner_id' = :o
+            """), {"o": self.owner})
+            for table in ("shadow_alerts", "shadow_reconciliations",
+                          "shadow_mapping_events",
                           "shadow_fills", "shadow_position_mappings",
                           "shadow_position_events", "shadow_positions",
                           "shadow_pending_entry_events", "shadow_pending_entries"):

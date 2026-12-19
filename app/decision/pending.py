@@ -37,6 +37,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from app.core.reference_clock import db_now
+from app.decision import alerts as A
 from app.decision import evidence as E
 from app.decision import pending_store as S
 from app.decision import reasons as R
@@ -62,6 +63,7 @@ REVALIDATION_GRACE = timedelta(seconds=30)
 MARKET_DATA_UNAVAILABLE = "MARKET_DATA_UNAVAILABLE"
 SHADOW_PENDING_ENTRY_RESOLVED = "SHADOW_PENDING_ENTRY_RESOLVED"
 USER_OVERRIDE_SIMULATED = "USER_OVERRIDE_SIMULATED"
+AUTO_FALLBACK_SIMULATED = "AUTO_FALLBACK_SIMULATED"
 
 AUTO_FALLBACK = "AUTO_FALLBACK"
 USER_OVERRIDE = "USER_OVERRIDE"
@@ -375,10 +377,24 @@ class _Processor:
             connection, state, status, detail=detail, result_intent_id=result_intent_id
         )
         simulated = override is not None and status == S.EXECUTED_SHADOW
+        if status == S.EXECUTED_SHADOW:
+            action = USER_OVERRIDE_SIMULATED if simulated else AUTO_FALLBACK_SIMULATED
+        else:
+            action = SHADOW_PENDING_ENTRY_RESOLVED
+        entry = state.entry
+        subject = f"pending_entry:{entry.pending_entry_id}"
+        if status == S.EXECUTED_SHADOW:
+            A.raise_alert(connection, entry.owner_id, action,
+                          str(entry.pending_entry_id), subject=subject,
+                          detail={"asset": entry.asset})
+        elif status == S.CANCELED_SIGNAL_UNRELIABLE:
+            A.raise_alert(connection, entry.owner_id,
+                          A.SIGNAL_LOSS_DURING_PENDING_ENTRY,
+                          str(entry.pending_entry_id), subject=subject,
+                          detail={"asset": entry.asset, "wallet": entry.source_wallet})
         record_audit(
             connection,
-            action=USER_OVERRIDE_SIMULATED if simulated
-            else SHADOW_PENDING_ENTRY_RESOLVED,
+            action=action,
             target=f"pending_entry:{state.entry.pending_entry_id}",
             after={
                 "pending_entry_id": str(state.entry.pending_entry_id),

@@ -37,7 +37,7 @@ HEALTHY = {
     "reasons": [],
 }
 SUMMARY_KEYS = {"capital", "reserve", "health", "opportunities", "positions",
-                "performance", "live_eligible"}
+                "performance", "alerts", "live_eligible"}
 HEALTH_KEYS = {
     "global_health", "backend", "database", "hyperliquid_websocket", "source_signal",
     "feed_freshness", "watchdog", "asset_risk_service", "clock_health",
@@ -206,6 +206,19 @@ def test_default_providers_fail_closed(lab):
 
 
 # --- 3.9 --------------------------------------------------------------------
+
+
+def test_alerts_block(lab):
+    alerts = data(lab.get(SUMMARY))["alerts"]
+    assert alerts["window"] == "today_utc"
+    assert set(alerts["counts"]) == {"critical", "high", "warning", "info"}
+    assert alerts["counts"]["info"] == 5  # 2 opens, 2 fallbacks, 1 close
+    grouped = {item["alert_code"]: item for item in alerts["items"]}
+    assert grouped["SHADOW_OPEN"]["occurrences"] == 2
+    assert grouped["SHADOW_FULL_CLOSE"]["severity"] == "INFO"
+    assert set(grouped["SHADOW_OPEN"]) == {
+        "alert_code", "severity", "occurrences", "first_at", "last_at",
+        "latest_subject"}
 
 
 def test_performance_route(lab):

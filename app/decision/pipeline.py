@@ -41,6 +41,7 @@ from sqlalchemy import text
 from app.core.reference_clock import db_now
 from app.decision import evidence as E
 from app.decision import reasons as R
+from app.decision.alerts import health_alert
 from app.decision.capital import CapitalSnapshot
 from app.decision.capital_store import current_capital_configuration
 from app.decision.entry_quality import classify
@@ -291,6 +292,7 @@ def _gather(
         blockers.append(R.NEW_RISK_PAUSED)
     if health.get("new_risk_gate") in (None, HEALTH_BLOCKED):
         blockers.append(R.GLOBAL_HEALTH_BLOCKED)
+        health_alert(connection, owner_id, health.get("state"), now)
     if event.processing_status != "APPLIED":
         # A recovered transition is history and is never replayed as a signal.
         blockers.append(R.HISTORICAL_NOT_ACTIONABLE)

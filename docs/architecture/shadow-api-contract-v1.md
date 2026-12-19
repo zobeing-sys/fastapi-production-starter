@@ -409,3 +409,30 @@ NO_GO. Day-2 alerts (Section 62) and the audit-journal coverage check (Section 6
 | 3.9 data | `label: SIMULATED`, `window`, `from` (`null` for `all`), `to`, `pnl` (gross realized, unrealized, gross simulated, fees, slippage, net realized, net simulated, max drawdown, `unrealized_pnl_status`, `exits_without_price`), `outcomes`, `max_drawdown_share`, `avg_position_duration_seconds`, `capital_utilization`, `opportunities`, `copy_fidelity` (Section 9, apart from P&L), `counterfactuals` totals (Section 9, without items), `live_eligible: false` |
 | Money | Cents. A gain is rounded down and a loss away from zero, so a figure is never more favourable than the ledger |
 | Market prices | One public Hyperliquid snapshot, cached 15 s and shared with the rate budget. A failure gives `null` unrealized values, never a guess |
+
+## 11. Addendum: B5b (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
+
+Implemented for development and local testing: Day-2 alerts (Prompt 3 Section 62) and the audit-journal coverage check
+(Section 63). Migration `0029_shadow_alerts` adds one append-only table, `shadow_alerts`. There is no new route: the 3.3
+summary gains an `alerts` block. Same flags and production refusal as Section 6. The Prompt 2 verdict is still NO_GO.
+
+| Topic | Definition |
+|---|---|
+| Storage | `shadow_alerts`: one row per occurrence (`alert_code`, `severity`, `dedup_key` unique, `subject`, `detail`, `execution_mode = SHADOW`). Append-only and not truncatable, like the other Day-2 tables. No alert is sent outside the backend in Day 2 |
+| CRITICAL | `SHADOW_LEDGER_CORRUPTION` (reconciliation `SHADOW_POSITION_MISMATCH`), `ATTRIBUTION_MISMATCH_UNRESOLVED` (`ATTRIBUTION_MISMATCH`), `DECISION_ENGINE_STATE_INCONSISTENCY` (`LIFECYCLE_MISMATCH`), `CRITICAL_SOURCE_STATE_MISMATCH` (Global Health `REQUIRES_REVIEW` while a decision is held) |
+| HIGH | `SIGNAL_LOSS_DURING_PENDING_ENTRY` (Pending Entry canceled with `CANCELED_SIGNAL_UNRELIABLE`), `SAFE_MODE` (Global Health `SAFE_MODE` while a decision is held), `RECONCILIATION_FAILURE` (any reconciliation mismatch), `ASSET_RISK_HIGH_WITH_EXPOSURE` (a decision rejected `ASSET_RISK_HIGH` or `ASSET_RISK_BLOCKED` while a Shadow position on that asset is open) |
+| WARNING | Rejected decisions coded `TOO_LATE`, `UNIT_TOO_SMALL`, `RISK_BLOCKED`, `CONCENTRATION_LIMIT`, `COPY_QUALITY_REJECT`, `ASSET_RISK_CAUTION`; `ASSET_RISK_UNKNOWN` raises `RISK_COVERAGE_INCOMPLETE`. `RESERVE_PRESSURE` when the Management Reserve status after a fill is `HIGH_USAGE` or `EXHAUSTED` |
+| INFO | `SHADOW_OPEN`, `SHADOW_INCREASE`, `SHADOW_REDUCE`, `SHADOW_FULL_CLOSE` (one per ledger mutation), `AUTO_FALLBACK_SIMULATED` and `USER_OVERRIDE_SIMULATED` (Pending Entry executed without or with a user override) |
+| Deduplication | The stored key is `code:key`; a repeated occurrence is not stored again. Key: the execution intent for decision and mutation alerts (one per mismatch code), the Pending Entry for its alerts, owner + UTC hour for `SAFE_MODE` and `CRITICAL_SOURCE_STATE_MISMATCH`, capital configuration + reserve status for `RESERVE_PRESSURE` |
+| CRITICAL → incident | A newly stored CRITICAL alert opens (or observes) a Day-1 service incident: service `backend`, type `DAY2_<code>`, severity `CRITICAL`. Global Health then reports `DEGRADED` and closes the new-risk gate, so **new Shadow risk stops until the incident is resolved** through the Day-1 incident process (Section 61). `CRITICAL_SOURCE_STATE_MISMATCH` opens none: the Day-1 incident that caused `REQUIRES_REVIEW` already exists. HIGH, WARNING and INFO never block by themselves |
+| 3.3 `alerts` | `window: today_utc`, `counts` {`critical`, `high`, `warning`, `info`} since 00:00 UTC, `items` (at most 20) grouped by code: `alert_code`, `severity`, `occurrences`, `first_at`, `last_at`, `latest_subject`; most severe first, then most recent |
+| Audit rename | The terminal Pending Entry audit is now `AUTO_FALLBACK_SIMULATED` (executed without override) or `USER_OVERRIDE_SIMULATED` (executed with one); other terminal states keep `SHADOW_PENDING_ENTRY_RESOLVED`. New audit `SHADOW_PENDING_ENTRY_CREATED` (timer start, Base Unit, fallback maximum) |
+
+Section 63 coverage map (each item is an append-only record with its reason codes and versions):
+
+| Section 63 item | Evidence |
+|---|---|
+| Trader Score, Copyability, asset authorization, Asset Risk, Copy Quality, Entry Quality, Opportunity Score, AUTO Profile | `execution_intents` columns (`trader_score`, `copyability`, `asset_authorization_state`, `asset_risk_state`, `asset_risk_coverage`, `copy_quality`, `entry_quality`, `opportunity_score` with `profile_misses`) and the `EXECUTION_INTENT_RECORDED` audit with the five policy versions |
+| Capital allocation, Risk Engine, order normalization | `capital_configuration_id`, `base_unit`, `risk_result`, `sizing`, `order_sizing_policy_version`, input and output hashes; reject code on rejection |
+| Pending Entry, timer, override, Auto Fallback | `SHADOW_PENDING_ENTRY_CREATED`, `USER_OVERRIDE_SIMULATED`, `AUTO_FALLBACK_SIMULATED`, `SHADOW_PENDING_ENTRY_RESOLVED`, plus the Pending Entry event rows |
+| Shadow OPEN / INCREASE / REDUCE / FULL_CLOSE, reversal, mapping, ledger mutation, reconciliation | `SHADOW_OPEN`, `SHADOW_INCREASE`, `SHADOW_REDUCE`, `SHADOW_FULL_CLOSE` audits on `shadow_position:<id>` with mapping, fill, source event, `reversal`, attribution before and after, reconciliation `MATCHED`/`MISMATCH`, mismatch codes and `fill_model_version` |

@@ -36,6 +36,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.decision import alerts as A
 from app.decision.evidence import Attribution, MarketSnapshot, Part
 from app.decision.shadow_fill import ENTRY_ACTIONS, FillPolicy, simulate
 from app.services.audit_journal import record_audit
@@ -51,6 +52,13 @@ LIFECYCLE_MISMATCH = "LIFECYCLE_MISMATCH"
 COPY_RELATIONSHIP = "SHADOW_FOLLOW"
 ADOPTED_RELATIONSHIP = "ADOPTED_PROJECTION"
 RECONCILIATION_MISMATCH_AUDIT = "SHADOW_RECONCILIATION_MISMATCH"
+# Section 63: one ledger-mutation audit per mirrored lifecycle change.
+LEDGER_MUTATION_AUDIT = {
+    "OPEN": "SHADOW_OPEN",
+    "INCREASE": "SHADOW_INCREASE",
+    "REDUCE": "SHADOW_REDUCE",
+    "FULL_CLOSE": "SHADOW_FULL_CLOSE",
+}
 OPEN_STATES = ("OPEN", "REDUCE_PENDING")
 
 
@@ -438,7 +446,80 @@ def record_mutation(
     mismatches = _reconcile(connection, mutation, ledger_before, position_id,
                             mapping_id)
     status = _advance_position(connection, mutation, position_id, mismatches)
-    return LedgerResult(position_id, mapping_id, fill_id, status, mismatches)
+    result = LedgerResult(position_id, mapping_id, fill_id, status, mismatches)
+    _audit_and_alert(connection, mutation, result, policy)
+    return result
+
+
+def _audit_and_alert(connection, m: Mutation, result: LedgerResult,
+                     policy: FillPolicy) -> None:
+    """Section 63 audit and Section 62 alerts for one mirrored mutation."""
+    action = m.part.action
+    reversal = m.part.event.event_type == "REVERSAL"
+    record_audit(
+        connection,
+        action=LEDGER_MUTATION_AUDIT[action],
+        target=f"shadow_position:{result.position_id}",
+        after={
+            "execution_intent_id": str(m.intent_id),
+            "position_id": str(result.position_id),
+            "mapping_id": str(result.mapping_id),
+            "fill_id": None if result.fill_id is None else str(result.fill_id),
+            "source_event_id": str(m.part.event.id),
+            "source_wallet": m.part.event.wallet,
+            "asset": m.part.event.asset,
+            "direction": m.direction,
+            "reversal": reversal,
+            "sizing_source": m.sizing_source,
+            "attribution_before": None if m.before is None else m.before.record(),
+            "attribution_after": None if m.after is None else m.after.record(),
+            "position_status": result.position_status,
+            "reconciliation": "MISMATCH" if result.mismatches else "MATCHED",
+            "mismatch_codes": list(result.mismatches),
+            "fill_model_version": policy.version,
+            "execution_mode": "SHADOW",
+        },
+    )
+    subject = f"shadow_position:{result.position_id}"
+    key = str(m.intent_id)
+    detail = {"execution_intent_id": key, "asset": m.part.event.asset,
+              "reversal": reversal}
+    A.raise_alert(connection, m.owner_id, A.ACTION_ALERT[action], key,
+                  subject=subject, detail=detail)
+    for code in result.mismatches:
+        A.raise_alert(connection, m.owner_id, A.MISMATCH_ALERT[code], key,
+                      subject=subject, detail={**detail, "mismatch_code": code})
+    if result.mismatches:
+        A.raise_alert(connection, m.owner_id, A.RECONCILIATION_FAILURE, key,
+                      subject=subject,
+                      detail={**detail, "mismatch_codes": list(result.mismatches)})
+    if result.fill_id is not None:
+        _reserve_alert(connection, m.owner_id)
+
+
+def _reserve_alert(connection, owner_id: str) -> None:
+    """RESERVE_PRESSURE once per capital configuration and reserve state."""
+    row = connection.execute(text("""
+        SELECT id, effective_from, authorized_trading_capital, allocation_mode,
+               allocation_units, auto_profile
+        FROM capital_configurations WHERE owner_id = :owner
+        ORDER BY effective_from DESC, created_at DESC, id DESC LIMIT 1
+    """), {"owner": owner_id}).one_or_none()
+    if row is None:
+        return
+    from app.decision.capital import CapitalConfigInput, derive
+
+    reserve = derive(CapitalConfigInput(
+        authorized_trading_capital=row.authorized_trading_capital,
+        allocation_mode=row.allocation_mode, allocation_units=row.allocation_units,
+        auto_profile=row.auto_profile)).management_reserve
+    used = reserve_usage(connection, owner_id, row.effective_from)
+    state = reserve_status(reserve, used)
+    if state in ("HIGH_USAGE", "EXHAUSTED"):
+        A.raise_alert(connection, owner_id, A.RESERVE_PRESSURE, f"{row.id}:{state}",
+                      subject=f"capital_configuration:{row.id}",
+                      detail={"reserve_status": state, "used": str(used),
+                              "reserve": str(reserve)})
 
 
 # --------------------------------------------------------------------------

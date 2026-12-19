@@ -23,8 +23,10 @@ from sqlalchemy import text
 
 from app.decision.capital import CapitalSnapshot
 from app.decision.evidence import Part
+from app.services.audit_journal import record_audit
 
 TIMER = timedelta(seconds=60)  # also a CHECK constraint in migration 0027
+SHADOW_PENDING_ENTRY_CREATED = "SHADOW_PENDING_ENTRY_CREATED"
 
 PENDING_ENTRY = "PENDING_ENTRY"
 USER_OVERRIDE_RECEIVED = "USER_OVERRIDE_RECEIVED"
@@ -162,7 +164,7 @@ def create_pending_entry(
     """Same transaction as the accepted decision; the timer starts at ``now``,
     the database time of that decision (Section 32)."""
     event = part.event
-    return connection.execute(
+    entry_id = connection.execute(
         text("""
             INSERT INTO shadow_pending_entries
                 (owner_id, execution_intent_id, source_event_id,
@@ -198,6 +200,24 @@ def create_pending_entry(
             "age": event_age_seconds,
         },
     ).scalar_one()
+    record_audit(  # Section 63: the timer lifecycle starts here
+        connection,
+        action=SHADOW_PENDING_ENTRY_CREATED,
+        target=f"pending_entry:{entry_id}",
+        after={
+            "pending_entry_id": str(entry_id),
+            "execution_intent_id": str(execution_intent_id),
+            "source_event_id": str(event.id),
+            "asset": event.asset,
+            "direction": direction,
+            "timer_started_at": now,
+            "timer_seconds": int(TIMER.total_seconds()),
+            "base_unit": str(capital.base_unit),
+            "fallback_maximum": str(capital.fallback_maximum),
+            "execution_mode": "SHADOW",
+        },
+    )
+    return entry_id
 
 
 _ENTRY_COLUMNS = ", ".join(EntryRow.__dataclass_fields__)

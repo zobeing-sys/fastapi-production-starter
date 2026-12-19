@@ -16,6 +16,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.decision.alerts import decision_alerts
 from app.decision.order_sizing import ACCEPTED, SizedOrder
 from app.decision.policy import CURRENT_POLICIES, _Policy, register_policies
 from app.decision.reasons import LIVE_NOT_AUTHORIZED_DAY2, UNIT_TOO_SMALL_FOR_ASSET
@@ -228,4 +229,10 @@ def persist_intent(
             "output_hash": risk.output_hash,
         },
     )
+    owner_id = connection.execute(
+        text("SELECT owner_id FROM capital_configurations WHERE id = :c"),
+        {"c": fields["capital_configuration_id"]},
+    ).scalar_one()
+    decision_alerts(connection, owner_id, intent_id, outcome=outcome, reason=reason,
+                    asset=fields["asset"])
     return intent_id

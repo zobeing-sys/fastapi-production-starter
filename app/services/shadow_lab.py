@@ -21,6 +21,7 @@ from sqlalchemy import text
 
 from app.core.shadow_api import iso_utc
 from app.decision import reasons as R
+from app.decision.alerts import alert_summary
 from app.decision.capital_store import current_capital_configuration
 from app.decision.evidence import MarketSnapshot, load_exposure
 from app.decision.policy import CapitalPolicy, RiskPolicy
@@ -366,7 +367,25 @@ def lab_summary(connection, owner_id: str, now: datetime, *,
             else "PRICE_UNAVAILABLE",
             "copy_fidelity": fidelity_summary(report["copy_fidelity"]),
         },
+        "alerts": alerts_block(connection, owner_id, utc_midnight(now)),
         "live_eligible": False,
+    }
+
+
+def alerts_block(connection, owner_id: str, since: datetime) -> dict[str, Any]:
+    """Section 62 alerts of the UTC day, deduplicated by code."""
+    summary = alert_summary(connection, owner_id, since)
+    return {
+        "window": "today_utc",
+        "counts": summary["counts"],
+        "items": [
+            {"alert_code": item["alert_code"], "severity": item["severity"],
+             "occurrences": item["occurrences"],
+             "first_at": iso_utc(item["first_at"]),
+             "last_at": iso_utc(item["last_at"]),
+             "latest_subject": item["latest_subject"]}
+            for item in summary["items"]
+        ],
     }
 
 
