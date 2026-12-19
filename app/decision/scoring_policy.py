@@ -17,7 +17,7 @@ from typing import ClassVar
 
 from app.decision.policy import SHADOW, _Policy
 
-SCORING_ENGINE_VERSION = "decision-engine-v1.2.0-provisional"
+SCORING_ENGINE_VERSION = "decision-engine-v1.3.0-provisional"
 
 D = Decimal
 
@@ -43,7 +43,7 @@ class ScoringPolicy(_Policy):
         ("track_record", D("10")),
         ("account_size", D("15")),
     )
-    return_ramp: tuple[Decimal, Decimal] = (D("0"), D("0.50"))
+    return_ramp: tuple[Decimal, Decimal] = (D("0"), D("0.25"))  # S9
     consistency_ramp: tuple[Decimal, Decimal] = (D("0.50"), D("0.90"))
     track_record_ramp: tuple[Decimal, Decimal] = (D("30"), D("200"))
     account_size_log10_ramp: tuple[Decimal, Decimal] = (D("4"), D("6"))
