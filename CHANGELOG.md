@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Prompt 3 / Day-2 batch B5b alerts and audit coverage, **SHADOW ONLY, development and synthetic testing only** (migration `0029_shadow_alerts`). Not deployed; contract Section 11 is a DRAFT awaiting product-owner approval.
+- Prompt 3 / Day-2 batch B5b alerts and audit coverage, **SHADOW ONLY, development and synthetic testing only** (migration `0029_shadow_alerts`). Not deployed; contract Section 11 approved by the product owner on 2026-12-19.
   - `app/decision/alerts.py`: the Section 62 catalogue (CRITICAL, HIGH, WARNING, INFO), stored once per occurrence in the append-only `shadow_alerts` table.
   - A CRITICAL alert opens a Day-1 incident (service `backend`, type `DAY2_<code>`), so Global Health stops new Shadow risk until it is resolved.
   - Hooks in decisions, the ledger, the Pending Entry worker and the health gate; ledger mutations are audited as `SHADOW_OPEN`/`SHADOW_INCREASE`/`SHADOW_REDUCE`/`SHADOW_FULL_CLOSE`, Pending Entries as `SHADOW_PENDING_ENTRY_CREATED`, `AUTO_FALLBACK_SIMULATED` and `USER_OVERRIDE_SIMULATED`.

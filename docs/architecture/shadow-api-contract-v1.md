@@ -410,7 +410,7 @@ NO_GO. Day-2 alerts (Section 62) and the audit-journal coverage check (Section 6
 | Money | Cents. A gain is rounded down and a loss away from zero, so a figure is never more favourable than the ledger |
 | Market prices | One public Hyperliquid snapshot, cached 15 s and shared with the rate budget. A failure gives `null` unrealized values, never a guess |
 
-## 11. Addendum: B5b (2026-12-19) — DRAFT, awaiting product-owner approval, development only
+## 11. Addendum: B5b (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
 
 Implemented for development and local testing: Day-2 alerts (Prompt 3 Section 62) and the audit-journal coverage check
 (Section 63). Migration `0029_shadow_alerts` adds one append-only table, `shadow_alerts`. There is no new route: the 3.3
