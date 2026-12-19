@@ -47,7 +47,7 @@ ENTRY_QUALITY_UNAVAILABLE = "ENTRY_QUALITY_UNAVAILABLE"
 # Live eligibility (Day 2 never authorizes Live).
 LIVE_NOT_AUTHORIZED_DAY2 = "LIVE_NOT_AUTHORIZED_DAY2"
 
-# Decision pipeline (decision-engine-v1.2.0-provisional), internal reasons.
+# Decision pipeline (decision-engine-v1.3.0-provisional), internal reasons.
 ASSET_NOT_REGISTERED = "ASSET_NOT_REGISTERED"
 ASSET_AUTHORIZATION_REVOKED = "ASSET_AUTHORIZATION_REVOKED"
 GLOBAL_HEALTH_BLOCKED = "GLOBAL_HEALTH_BLOCKED"

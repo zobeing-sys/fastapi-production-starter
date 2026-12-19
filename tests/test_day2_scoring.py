@@ -109,8 +109,8 @@ def test_ramp_and_inverse_bounds():
 
 def test_trader_a_matches_the_approved_worked_example():
     score = trader_score(history(TRADER_A, 10, 8), NOW)
-    assert (score.value, score.band, score.state) == (D("70.49"), "HIGH", "PROVISIONAL")
-    assert score.components["return"] == D("19.20")  # 80,000 / 250,000 = 32%
+    assert (score.value, score.band, score.state) == (D("81.29"), "HIGH", "PROVISIONAL")
+    assert score.components["return"] == 30  # 80,000 / 250,000 = 32%, above 25%
     assert score.components["realized_quality"] == D("11.25")
     assert score.components["consistency"] == D("22.5")
     assert score.notes["drawdown"] == "NOT_AVAILABLE"
@@ -134,13 +134,13 @@ def test_opportunity_score_matches_the_approved_worked_examples():
     trader, copyable = a_scores()
     args = (D("12"), D("6"))
     score = opportunity_score(trader, copyable, *args, position_on_asset=False)
-    assert score == D("74.94")
+    assert score == D("78.72")
     provisional = replace(trader, state="PROVISIONAL")
     assert opportunity_score(
         provisional, copyable, *args, position_on_asset=False
-    ) == D("67.45")
+    ) == D("70.85")
     assert opportunity_score(trader, copyable, *args, position_on_asset=True) == D(
-        "64.94"
+        "68.72"
     )
 
 
@@ -163,9 +163,9 @@ def test_return_is_pnl_over_account_value_capped_at_the_ramp():
         rows = history(snapshot, 10, 8)
         return trader_score(rows, NOW).components["return"]
 
-    assert points("25000", "250000") == D("6")  # 10% of a 50% ramp
-    assert points("125000", "250000") == 30  # 50%: full points
-    assert points("500000", "250000") == 30  # nothing extra above 50%
+    assert points("25000", "250000") == D("12")  # 10% of a 25% ramp (S9)
+    assert points("62500", "250000") == 30  # 25%: full points
+    assert points("500000", "250000") == 30  # nothing extra above 25%
 
 
 def test_losing_trader_earns_no_return_points():
@@ -334,7 +334,7 @@ def test_unknown_profile_is_refused():
 
 def test_policy_is_provisional_and_cannot_be_marked_for_production():
     policy = ScoringPolicy()
-    assert policy.version == "decision-engine-v1.2.0-provisional"
+    assert policy.version == "decision-engine-v1.3.0-provisional"
     assert policy.status == "PROVISIONAL"
     assert policy.params()["production_activation_approved"] is False
     assert policy.version not in {p.version for p in CURRENT_POLICIES}
@@ -359,7 +359,7 @@ def test_scores_are_deterministic_and_json_safe():
         trader_score(history(TRADER_A, 10, 8), NOW).record() for _ in range(2)
     )
     assert first == second
-    assert first["value"] == "70.49"
+    assert first["value"] == "81.29"
     assert all(isinstance(v, str) for v in first["components"].values())
 
 
