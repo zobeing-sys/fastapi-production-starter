@@ -390,7 +390,7 @@ Prompt 2 verdict is still NO_GO.
 | Fill model v1.1.0 (amends Section 8) | B4a charged an exit's fee and slippage on the entry value of the closed size. v1.1.0 charges them on the value executed (closed size × reference price), so a winning exit is no longer under-costed and a losing exit no longer over-costed. Entries are unchanged. Fills record `fill_model_version` and `detail.cost_basis_usd` |
 | Missing data | Null or an explicit count, never a favourable value (Prompt 3: never fabricate missing metrics) |
 
-## 10. Addendum: B5a (2026-12-19) — DRAFT, awaiting product-owner approval, development only
+## 10. Addendum: B5a (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
 
 Implemented for development and local testing: 3.3 (full) and 3.9, in `app/services/shadow_lab.py` (Prompt 3 Sections 52, 56,
 58, 61). The routes are read-only. No migration. Same flags and production refusal as Section 6. The Prompt 2 verdict is still

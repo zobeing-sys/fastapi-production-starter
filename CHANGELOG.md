@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Prompt 3 / Day-2 batch B5a Shadow Lab API, **SHADOW ONLY, development and synthetic testing only**. No migration; contract Section 10 is a DRAFT awaiting product-owner approval.
+- Prompt 3 / Day-2 batch B5a Shadow Lab API, **SHADOW ONLY, development and synthetic testing only**. No migration; contract Section 10 approved by the product owner on 2026-12-19.
   - `GET /shadow/lab/summary` (3.3 full): capital, Management Reserve usage, health from Global Health with `new_shadow_risk`, today's opportunity counts, open positions and attribution, simulated performance and Copy Fidelity.
   - `GET /shadow/performance?window=today_utc|7d|30d|all` (3.9): simulated P&L (gross, fees, slippage, net), outcomes, drawdown, duration, capital use, opportunities, Copy Fidelity and counterfactual totals.
   - `app/services/shadow_lab.py`; the 3.1 capital block moved there from the route module.
