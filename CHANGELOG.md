@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 batch B5b alerts and audit coverage, **SHADOW ONLY, development and synthetic testing only** (migration `0029_shadow_alerts`). Not deployed; contract Section 11 is a DRAFT awaiting product-owner approval.
+  - `app/decision/alerts.py`: the Section 62 catalogue (CRITICAL, HIGH, WARNING, INFO), stored once per occurrence in the append-only `shadow_alerts` table.
+  - A CRITICAL alert opens a Day-1 incident (service `backend`, type `DAY2_<code>`), so Global Health stops new Shadow risk until it is resolved.
+  - Hooks in decisions, the ledger, the Pending Entry worker and the health gate; ledger mutations are audited as `SHADOW_OPEN`/`SHADOW_INCREASE`/`SHADOW_REDUCE`/`SHADOW_FULL_CLOSE`, Pending Entries as `SHADOW_PENDING_ENTRY_CREATED`, `AUTO_FALLBACK_SIMULATED` and `USER_OVERRIDE_SIMULATED`.
+  - `GET /shadow/lab/summary` gains the `alerts` block (today's counts and grouped items).
+  - Tests: `tests/test_day2_shadow_alerts.py` (including the Section 63 coverage map); CI step "Run Day-2 B5b alerts and audit coverage tests".
 - Prompt 3 / Day-2 batch B5a Shadow Lab API, **SHADOW ONLY, development and synthetic testing only**. No migration; contract Section 10 approved by the product owner on 2026-12-19.
   - `GET /shadow/lab/summary` (3.3 full): capital, Management Reserve usage, health from Global Health with `new_shadow_risk`, today's opportunity counts, open positions and attribution, simulated performance and Copy Fidelity.
   - `GET /shadow/performance?window=today_utc|7d|30d|all` (3.9): simulated P&L (gross, fees, slippage, net), outcomes, drawdown, duration, capital use, opportunities, Copy Fidelity and counterfactual totals.

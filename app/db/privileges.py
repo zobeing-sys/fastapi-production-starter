@@ -62,6 +62,8 @@ APPEND_ONLY_TABLES = (
     "shadow_fills",
     "shadow_mapping_events",
     "shadow_reconciliations",
+    # Day-2 (Prompt 3) B5b alerts, SHADOW only.
+    "shadow_alerts",
 )
 # Changed only by migrations or the operator CLI: SELECT only at runtime.
 READ_ONLY_TABLES = (

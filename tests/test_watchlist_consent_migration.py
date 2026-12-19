@@ -43,8 +43,11 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # evidence), 0023 (signed asset risk certification) 0024 (Day-2 B1
     # foundations), 0025 (Shadow API foundations), 0026 (Shadow decision
     # pipeline), 0027 (Shadow pending entries) and 0028 (Shadow executor
-    # and ledger); one head only.
-    assert script.get_heads() == ["0028_shadow_executor_ledger"]
+    # and ledger) and 0029 (Shadow alerts); one head only.
+    assert script.get_heads() == ["0029_shadow_alerts"]
+    assert script.get_revision("0029_shadow_alerts").down_revision == (
+        "0028_shadow_executor_ledger"
+    )
     assert script.get_revision("0028_shadow_executor_ledger").down_revision == (
         "0027_shadow_pending_entries"
     )
