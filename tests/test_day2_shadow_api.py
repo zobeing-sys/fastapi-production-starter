@@ -181,7 +181,7 @@ def test_production_refuses_the_shadow_api():
         make_settings(**production, shadow_api_enabled=True)
 
 
-def test_only_the_shadow_routes_so_far_exist(api):
+def test_the_shadow_routes_are_exactly_the_contract_routes(api):
     routes = {
         (method, route.path)
         for route in shadow_router.routes
@@ -199,6 +199,8 @@ def test_only_the_shadow_routes_so_far_exist(api):
         ("POST", "/shadow/pending-entries/{pending_entry_id}/override"),
         ("GET", "/shadow/positions"),
         ("GET", "/shadow/positions/{position_id}"),
+        ("GET", "/shadow/lab/summary"),
+        ("GET", "/shadow/performance"),
     }
 
 
@@ -286,7 +288,7 @@ def test_database_failure_fails_closed(api, monkeypatch):
     def down(*_args, **_kwargs):
         raise OperationalError("SELECT secret_detail", {}, Exception("host=db"))
 
-    monkeypatch.setattr("app.api.routes.shadow._capital_data", down)
+    monkeypatch.setattr("app.api.routes.shadow.capital_data", down)
     response = api.get(CAPITAL)
     assert_error(response, 503, "DATABASE_UNAVAILABLE")
     assert "secret_detail" not in response.text and "host=db" not in response.text
