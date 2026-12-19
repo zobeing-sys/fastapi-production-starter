@@ -401,6 +401,22 @@ def test_tight_spread_uses_the_floor():
         "SELL", D("5"), "FLOOR")
 
 
+def test_exit_costs_are_charged_on_the_value_executed():
+    """v1.1.0: an exit pays on size x reference, not on the stale entry value."""
+    market = snapshot(mark="110000", midPx="110000", impactPxs=["109999", "110001"])
+    now = datetime.now(UTC)
+    exit_fill = F.simulate(action="FULL_CLOSE", direction="LONG",
+                           notional=D("125"), size=D("0.00125"), asset="BTC",
+                           market=market, decided_at=now)
+    assert D(exit_fill.detail["cost_basis_usd"]) == D("137.5")
+    assert exit_fill.fee_usd == D("0.061875")
+    assert exit_fill.slippage_usd == D("0.06875")
+    entry = F.simulate(action="OPEN", direction="LONG", notional=D("125"),
+                       size=D("0.00125"), asset="BTC", market=market,
+                       decided_at=now)
+    assert entry.fee_usd == D("0.05625")  # an entry's notional is already current
+
+
 def test_a_snapshot_taken_after_the_decision_is_never_used():
     decided = datetime.now(UTC)
     market = snapshot(at=decided + timedelta(seconds=1))

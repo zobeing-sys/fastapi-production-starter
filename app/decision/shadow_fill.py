@@ -24,7 +24,7 @@ from decimal import ROUND_HALF_UP, Decimal
 
 from app.decision.evidence import MarketSnapshot
 
-FILL_MODEL_VERSION = "shadow-fill-v1.0.0"
+FILL_MODEL_VERSION = "shadow-fill-v1.1.0"
 BPS = Decimal(10_000)
 ZERO = Decimal(0)
 COST_QUANTUM = Decimal("0.0000000001")
@@ -88,7 +88,11 @@ def simulate(
     market: MarketSnapshot | None,
     decided_at: datetime,
     policy: FillPolicy | None = None,
+    size: Decimal | None = None,
 ) -> SimulatedFill:
+    """Simulate one fill. Costs are charged on the value executed: an entry's
+    notional (entry value at the reference price), or for an exit the closed
+    size at the reference price, never the stale entry value."""
     policy = policy or FillPolicy()
     side = side_for(action, direction)
     reference = market.price(asset) if market is not None else None
@@ -103,18 +107,22 @@ def simulate(
     slippage = max(policy.min_slippage_bps, spread or ZERO)
     move = slippage / BPS
     simulated = reference * (1 + move) if side == BUY else reference * (1 - move)
+    executed = notional
+    if action not in ENTRY_ACTIONS and size is not None and size > 0:
+        executed = size * reference
     return SimulatedFill(
         side=side,
         price_status="KNOWN",
         reference_price=reference,
         simulated_price=simulated,
         slippage_bps=slippage,
-        slippage_usd=_cost(notional * move),
+        slippage_usd=_cost(executed * move),
         fee_rate=policy.taker_fee_rate,
-        fee_usd=_cost(notional * policy.taker_fee_rate),
+        fee_usd=_cost(executed * policy.taker_fee_rate),
         market_observed_at=market.fetched_at,
         detail={
             "partial_fill_modeled": False,
+            "cost_basis_usd": str(executed),
             "slippage_basis": "IMPACT_SPREAD" if spread is not None
             and spread > policy.min_slippage_bps else "FLOOR",
             "observed": {"mark": str(reference), "mid": None

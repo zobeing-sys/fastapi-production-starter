@@ -75,6 +75,7 @@ from app.decision.scoring import (
     trader_score,
 )
 from app.decision.scoring_policy import ScoringPolicy
+from app.decision.shadow_evidence import copyability_evidence
 from app.decision.shadow_ledger import Mutation, record_mutation
 from app.services.asset_risk_gate import (
     HARD_BLOCK_STATES,
@@ -178,6 +179,7 @@ class Candidate:
     trader: Score | None
     copyable: Score | None
     authorization: str
+    shadow_evidence: dict[str, Any] | None = None  # Section 57, not scored
 
 
 @dataclass(frozen=True)
@@ -295,8 +297,12 @@ def _gather(
     if E.source_side(connection, event.candidate_id, event.asset) != direction:
         blockers.append(R.SOURCE_POSITION_CHANGED)
 
-    trader_result = copyable = fits = None
+    trader_result = copyable = fits = shadow_evidence = None
     if part.action == "OPEN" and scored:  # scores never apply to an INCREASE
+        shadow_evidence = copyability_evidence(
+            connection, owner_id, event.wallet, now=now,
+            window_days=policy.copyability_window_days,
+        )
         trader_result = trader_score(
             E.metrics_snapshots(connection, event.candidate_id, now, policy),
             now,
@@ -333,6 +339,7 @@ def _gather(
         copyable=copyable,
         authorization="SHADOW" if trader.followed and trader.authorized
         else "NOT_AUTHORIZED",
+        shadow_evidence=shadow_evidence,
     )
 
 
@@ -632,6 +639,7 @@ def new_risk_fields(
             "daily_loss": _text(evaluation.daily_loss),
             "base_unit_executable": candidate.base_unit_executable,
             "attribution": _attribution(before, after),
+            "shadow_evidence": candidate.shadow_evidence,
         },
     }
     return fields, tuple(live_reasons)
