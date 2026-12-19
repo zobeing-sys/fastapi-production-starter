@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Prompt 3 / Day-2 batch B4 Shadow executor and Attribution Ledger, **SHADOW ONLY, development and synthetic testing only** (migration `0028_shadow_executor_ledger`). Not deployed; contract Section 8 is a draft awaiting approval.
+- Prompt 3 / Day-2 batch B4 Shadow executor and Attribution Ledger, **SHADOW ONLY, development and synthetic testing only** (migration `0028_shadow_executor_ledger`). Not deployed; contract Section 8 approved by the product owner on 2026-12-19.
   - `app/decision/shadow_fill.py`: provisional fill model `shadow-fill-v1.0.0` (observed mark price, slippage from a 5 bps floor or the impact spread, 0.045 % taker fee, never a later price).
   - `app/decision/shadow_ledger.py`: one simulated fill per accepted decision, in the decision's transaction; account-style positions with per-trader mappings; the Attribution Ledger; reconciliation after every mutation, audited on mismatch; FULL_CLOSE confirmed only at zero mapped exposure; Management Reserve usage.
   - The Risk Engine's daily loss now includes simulated fees and slippage.

@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6), 3.4, 3.5 and 3.6 (Section 7) and 3.8 (Section 8, B4 draft, not yet approved) are implemented for development and local testing; the rest is **not implemented** |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6), 3.4, 3.5 and 3.6 (Section 7) and 3.8 (Section 8) are implemented for development and local testing; the rest is **not implemented** |
 | Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
 | Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
 
@@ -351,7 +351,7 @@ production refusal as Section 6. The Prompt 2 verdict is still NO_GO. The defini
 | Append-only | `shadow_pending_entries` and `shadow_pending_entry_events`. Partial unique indexes allow one override and one terminal event per entry; `EXECUTED_SHADOW` must name its result decision |
 | Audit | `USER_OVERRIDE_RECEIVED`, then `USER_OVERRIDE_SIMULATED` (executed with an override) or `SHADOW_PENDING_ENTRY_RESOLVED` |
 
-## 8. Addendum: B4 (2026-12-19) — DRAFT, awaiting product owner approval, development only
+## 8. Addendum: B4 (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
 
 Implemented for development and local testing: the Shadow executor and Attribution Ledger (Prompt 3 Sections 29-30, 41-52)
 and 3.8 (migration `0028_shadow_executor_ledger`). Same flags and production refusal as Section 6. The Prompt 2 verdict is
