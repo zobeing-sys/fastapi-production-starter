@@ -78,7 +78,12 @@ def test_good_open_is_accepted_and_fully_recorded(ready):
         "LIVE_NOT_AUTHORIZED_DAY2", "LIVE_INELIGIBLE_ASSET"}
     assert row.sizing["notional"] == "100.00000"
     assert row.decision_detail["scoring_policy_status"] == "PROVISIONAL"
-    assert row.decision_detail["attribution"]["after"]["direction"] == "LONG"
+    # B3: an accepted NEW OPEN opens nothing yet; it waits as a Pending Entry.
+    assert row.decision_detail["pending_entry"] is True
+    assert row.decision_detail["attribution"]["after"] is None
+    entry = ready.entry(event)
+    assert entry.execution_intent_id == row.execution_intent_id
+    assert entry.reserved_notional == D("100")
     assert ready.scalar(
         "SELECT params ->> 'production_activation_approved' FROM policy_versions "
         "WHERE policy_version = :v", v=SCORING_ENGINE_VERSION) == "false"
@@ -311,6 +316,9 @@ def test_daily_loss_limit_and_unknown_loss(ready):
     event = ready.event(ready.wallet, other, "OPEN")
     ready.run()
     assert ready.decision(event).decision_outcome == "ACCEPTED"  # -$99.999 < $100
+    ready.override(event)
+    ready.pending()
+    assert ready.entry_status(event) == "EXECUTED_SHADOW"
     ready.prices[other] = D("99000")
     third = ready.event(ready.wallet, ready.asset(), "OPEN")
     ready.run()
@@ -415,7 +423,7 @@ def test_reversal_closes_before_it_opens(ready):
     assert (reopened.normalized_event_type, reopened.direction) == ("OPEN", "SHORT")
     assert reopened.decision_outcome == "ACCEPTED", reopened.decision_detail
     assert reopened.decision_detail["attribution"]["before"] is None
-    assert reopened.decision_detail["attribution"]["after"]["direction"] == "SHORT"
+    assert ready.entry(event).direction == "SHORT"  # a new Pending Entry
 
 
 def test_rejected_reversal_entry_still_closes(ready):

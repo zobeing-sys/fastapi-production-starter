@@ -52,6 +52,9 @@ APPEND_ONLY_TABLES = (
     # Day-2 (Prompt 3) B2 foundations, SHADOW only.
     "shadow_api_requests",
     "shadow_trader_pause_events",
+    # Day-2 (Prompt 3) B3 pending entries, SHADOW only.
+    "shadow_pending_entries",
+    "shadow_pending_entry_events",
 )
 # Changed only by migrations or the operator CLI: SELECT only at runtime.
 READ_ONLY_TABLES = (

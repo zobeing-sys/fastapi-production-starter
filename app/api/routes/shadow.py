@@ -1,8 +1,9 @@
-"""Shadow API v1, batch B2 (contract 3.1, 3.2, 3.7 and 3.10).
+"""Shadow API v1, batches B2 and B3 (contract 3.1, 3.2, 3.4-3.7 and 3.10).
 
 Mounted only when SHADOW_API_ENABLED is true, which settings refuse in
 production. No route here evaluates a decision, opens a position (simulated or
-real), starts monitoring or authorizes trading.
+real), starts monitoring or authorizes trading. A pending entry override is
+only recorded; the server-side T+60 revalidation decides what happens to it.
 
 SHADOW ONLY. NO TRADING. NO ORDERS. NO FUNDS MOVEMENT.
 """
@@ -11,12 +12,20 @@ from __future__ import annotations
 
 import json
 import re
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
 from sqlalchemy import text
 
 from app.core.shadow_api import (
@@ -44,6 +53,15 @@ from app.services.shadow_opportunities import (
     InvalidOpportunityQuery,
     list_opportunities,
     parse_query,
+)
+from app.services.shadow_pending_entries import (
+    OverrideRefused,
+    OverrideRequest,
+    PendingEntryNotFound,
+    list_pending_entries,
+    parse_list_query,
+    pending_entry_data,
+    record_user_override,
 )
 from app.services.shadow_traders import (
     OwnerMappingNotConfigured,
@@ -74,6 +92,13 @@ class CapitalConfigurationBody(_Body):
 
 class TraderActionBody(_Body):
     pass
+
+
+class OverrideBody(_Body):
+    sizing_choice: StrictStr
+    preset_id: StrictStr | None = None
+    amount: StrictStr | None = None
+    execute_now: StrictBool = False
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -328,3 +353,111 @@ async def resume_trader(wallet: str, request: Request, owner_id: ShadowOwner):
     return await run_in_threadpool(
         _set_paused, request, owner_id, wallet, body, paused=False
     )
+
+
+# --------------------------------------------------------------------------
+# 3.4 / 3.5 / 3.6 Pending entries (B3)
+# --------------------------------------------------------------------------
+
+MONEY_PATTERN = re.compile(r"[0-9]{1,7}\.[0-9]{2}")
+
+
+def _entry_id(value: str) -> UUID:
+    try:
+        return UUID(value)
+    except ValueError:
+        raise not_found() from None  # never reveals which ids exist
+
+
+@router.get("/pending-entries")
+def get_pending_entries(request: Request, owner_id: ShadowOwner):
+    try:
+        query = parse_list_query(request.query_params.multi_items())
+    except InvalidOpportunityQuery as exc:
+        raise ShadowApiError(
+            422, "VALIDATION_ERROR", f"Invalid query parameter: {exc}."
+        ) from None
+    with request.app.state.engine.connect() as connection:
+        return success_response(
+            connection, list_pending_entries(connection, owner_id, query)
+        )
+
+
+@router.get("/pending-entries/{pending_entry_id}")
+def get_pending_entry(pending_entry_id: str, request: Request, owner_id: ShadowOwner):
+    entry_id = _entry_id(pending_entry_id)
+    with request.app.state.engine.connect() as connection:
+        try:
+            data = pending_entry_data(connection, owner_id, entry_id)
+        except PendingEntryNotFound:
+            raise not_found() from None
+        return success_response(connection, data)
+
+
+def _override_request(body: OverrideBody) -> OverrideRequest:
+    """Contract 3.6 shape: preset_id only with PRESET, amount only with CUSTOM."""
+    choice, preset, amount = body.sizing_choice, body.preset_id, body.amount
+    invalid = (
+        choice not in ("BASE_UNIT", "PRESET", "CUSTOM")
+        or (choice == "PRESET") != (preset is not None)
+        or (choice == "CUSTOM") != (amount is not None)
+        or (preset is not None and preset not in ("BASE_UNIT", "FALLBACK_MAX"))
+        or (amount is not None and not MONEY_PATTERN.fullmatch(amount))
+    )
+    if invalid:
+        raise ShadowApiError(
+            422,
+            "VALIDATION_ERROR",
+            "The request body is invalid. Check: sizing_choice, preset_id, amount.",
+        )
+    return OverrideRequest(
+        body.client_request_id,
+        choice,
+        preset,
+        None if amount is None else Decimal(amount),
+        body.execute_now,
+    )
+
+
+@router.post("/pending-entries/{pending_entry_id}/override")
+async def post_pending_entry_override(
+    pending_entry_id: str, request: Request, owner_id: ShadowOwner
+):
+    entry_id = _entry_id(pending_entry_id)
+    body = await _parse(request, OverrideBody)
+    override = _override_request(body)
+    return await run_in_threadpool(
+        _override, request, owner_id, entry_id, body, override
+    )
+
+
+def _override(
+    request: Request,
+    owner_id: str,
+    entry_id: UUID,
+    body: OverrideBody,
+    override: OverrideRequest,
+):
+    with request.app.state.engine.begin() as connection:
+        try:
+            status, data = run_idempotent(
+                connection,
+                owner_id=owner_id,
+                client_request_id=body.client_request_id,
+                operation=f"POST pending-entries/{entry_id}/override",
+                payload=body.model_dump(mode="json", exclude={"client_request_id"}),
+                status=202,
+                action=lambda: record_user_override(
+                    connection,
+                    owner_id=owner_id,
+                    pending_entry_id=entry_id,
+                    request=override,
+                ),
+            )
+        except DuplicateRequestConflict:
+            raise _conflict() from None
+        except PendingEntryNotFound:
+            raise not_found() from None
+        except OverrideRefused as exc:
+            raise ShadowApiError(exc.status_code, exc.code, exc.message) from None
+        return success_response(connection, data, status)

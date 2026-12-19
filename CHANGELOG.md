@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 batch B3 Pending Entry and 60-second timer, **SHADOW ONLY, development and synthetic testing only** (migration `0027_shadow_pending_entries`). Not deployed; contract Section 7 approved by the product owner on 2026-12-19.
+  - An accepted NEW OPEN creates one durable Pending Entry (`app/decision/pending_store.py`) that reserves its Base Unit and a position slot for 60 s.
+  - `app/decision/pending.py`: the worker re-checks active entries every pass and revalidates them at T+60 (or at once with `execute_now`) with the current capital and gates. The result is a child decision and one terminal status: `EXECUTED_SHADOW`, a `CANCELED_*` status or `EXPIRED`.
+  - Sizing at T+60: Fallback Maximum without override, otherwise the owner's single override (Base Unit, Fallback Max or a custom amount), still capped by the Risk Engine.
+  - `GET /shadow/pending-entries`, `GET /shadow/pending-entries/{id}` and `POST /shadow/pending-entries/{id}/override` (contract 3.4, 3.5, 3.6), owner-scoped and idempotent.
+  - Append-only tables, advisory locks instead of row locks, and audit events for every override and resolution.
 - Prompt 3 / Day-2 batch B2 decision pipeline, **SHADOW ONLY, development and synthetic testing only** (migration `0026_shadow_decision_pipeline`). Not deployed; the scoring policy is PROVISIONAL.
   - `decision-engine-v1.3.0-provisional` (`app/decision/scoring_policy.py`): Trader Score, Copyability, Copy Quality, Opportunity Score and the AUTO profiles STANDARD >= 50, SELECTIVE >= 65 and BEST_OPPORTUNITIES_ONLY >= 75. Missing inputs give `INSUFFICIENT_DATA`, never a number. `decision-engine-v1.0.0` and every risk limit are unchanged.
   - Return component (decision S8): 30-day total PnL over the current account value, ramped 0–25% (decision S9 lowered the ceiling from 50%). Nansen ROI is profit per dollar traded, so it is stored for audit only and never scored. A zero or negative account value gives `INSUFFICIENT_DATA`.

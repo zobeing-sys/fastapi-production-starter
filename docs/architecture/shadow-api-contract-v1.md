@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 are implemented for development and local testing (Section 6); the rest is **not implemented** |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6) and 3.4, 3.5 and 3.6 (Section 7) are implemented for development and local testing; the rest is **not implemented** |
 | Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
 | Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
 
@@ -327,3 +327,26 @@ If FomoCopy ever has more than one owner, Follow needs its own per-owner migrati
 - **Ranking:** all waiting OPENs are ranked and stored in one transaction, so a crash cannot produce two top picks.
 - **Start:** events recorded before the owner's first capital configuration are never decided.
 - **Assumption:** the identity assumes one owner per monitored wallet, which the current Watchlist policy guarantees.
+
+## 7. Addendum: B3 (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
+
+Implemented for development and local testing: 3.4, 3.5, 3.6 (migration `0027_shadow_pending_entries`). Same flags and
+production refusal as Section 6. The Prompt 2 verdict is still NO_GO. The definitions below fill gaps the approved text left open.
+
+| Topic | Definition |
+|---|---|
+| Acceptance | An accepted NEW OPEN no longer opens a position directly: it creates one Pending Entry, durable and owner-scoped, with `timer_expires_at = timer_started_at + 60 s` (database CHECK). In 3.7, `ACCEPTED` now means "accepted into a Pending Entry" |
+| Reservation | The entry reserves the sized Base Unit and occupies one position slot from creation to its terminal status, so the Risk Engine counts it for asset gross, portfolio gross and max positions. A second OPEN on the same wallet and asset is rejected `PENDING_ENTRY_EXISTS` while it is active |
+| Stored statuses | `PENDING_ENTRY`, `USER_OVERRIDE_RECEIVED` and the terminal statuses. `REVALIDATING` is never stored: it is reported for an entry whose timer is due (or with `execute_now`) and not yet resolved. `AUTO_FALLBACK_READY` is never stored or reported |
+| During the timer | Each worker pass re-checks the entry at its reserved size. Any failure (signal, health, pause, authorization, asset risk, source closed or changed direction, risk limits) cancels it with the matching terminal status. Without market data the check is skipped, never treated as a failure |
+| T+60 revalidation | Uses the current capital and every current gate, the stored decision event age (so an on-time entry is not `TOO_LATE` because of the timer), and does not re-score or re-rank. It writes a child decision (`parent_intent_id`, stage `T60_REVALIDATION`) and then exactly one terminal event |
+| Sizing at T+60 | Without override: `AUTO_FALLBACK` (Fallback Maximum). With an override: `USER_OVERRIDE` (Base Unit, Fallback Max or the custom amount). The Risk Engine may still reduce it (`PASS_WITH_REDUCED_SIZE`); it is never raised |
+| `EXPIRED` | The entry was not revalidated within 30 s of its due time, or market data was still missing at the end of those 30 s |
+| Override (3.6) | 202 with `{status: "USER_OVERRIDE_RECEIVED", accepted_amount_requested, final_amount: null}`. Only the server-side revalidation decides the final amount. `amount` is a money string with two decimals. `execute_now: true` makes the entry due immediately. Idempotent on `client_request_id` like Section 6 |
+| Override refusals | 409 `ENTRY_NOT_PENDING`, `OVERRIDE_ALREADY_RECEIVED`, `TIMER_EXPIRED`, `DUPLICATE_REQUEST_CONFLICT`; 422 `AMOUNT_BELOW_EXCHANGE_MINIMUM`, `AMOUNT_ABOVE_AUTHORIZED_CAPITAL`, `PRESET_NOT_AVAILABLE` (Fallback Max on a RISK_CAUTION asset), `VALIDATION_ERROR`. A refused override is not stored and does not use up the single override |
+| Item (3.5) additions | `sizing_source` (`AUTO_FALLBACK`, `BASE_UNIT` or `USER_OVERRIDE`, `null` until resolved), `final_amount` (money string, `null` unless `EXECUTED_SHADOW`), `result_execution_intent_id`, `cancel_reason` (the detailed reason code, `null` unless canceled) |
+| Countdown | Non-null only in `PENDING_ENTRY` and `USER_OVERRIDE_RECEIVED` |
+| List (3.4) | `status` = `active` (default), `terminal` or `all`; `limit` 1 to 100, default 20; opaque `cursor`; newest first; Section 6 list wrapper. Another owner's entry answers 404 |
+| Concurrency | The runtime role cannot `UPDATE`, so entries are serialized with PostgreSQL advisory locks (owner pipeline lock, then one lock per entry). Two workers resolve an entry once |
+| Append-only | `shadow_pending_entries` and `shadow_pending_entry_events`. Partial unique indexes allow one override and one terminal event per entry; `EXECUTED_SHADOW` must name its result decision |
+| Audit | `USER_OVERRIDE_RECEIVED`, then `USER_OVERRIDE_SIMULATED` (executed with an override) or `SHADOW_PENDING_ENTRY_RESOLVED` |
