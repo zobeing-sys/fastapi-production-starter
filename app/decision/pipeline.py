@@ -81,6 +81,9 @@ ZERO = Decimal(0)
 MARKET_MAX_AGE = timedelta(seconds=15)  # never price a decision with older data
 MARKET_REFRESH_AGE = timedelta(seconds=5)
 UNVERSIONED_SOURCE = "unversioned"
+# A REDUCE whose source size change is unknown cannot be mirrored: the
+# projection keeps its size and the decision is flagged for reconciliation.
+SOURCE_SIZE_UNKNOWN = "SOURCE_SIZE_UNKNOWN"
 HEALTH_BLOCKED = "BLOCKED"
 ALREADY_DECIDED = "ALREADY_DECIDED"  # by a concurrent consumer; nothing written
 
@@ -565,6 +568,7 @@ def _decide_exit(
     before = exposure.positions.get(part.chain)
     after, plan, notes = before, None, []
     requested = amount = ZERO
+    reconcile = False
     realized, realized_status = None, "NONE"
     if before is None:
         notes.append(R.NO_MAPPED_POSITION)
@@ -576,7 +580,12 @@ def _decide_exit(
         else:
             share = E.changed_share(part)
             if share is None:
-                notes.append("SOURCE_SIZE_UNKNOWN")
+                notes.append(SOURCE_SIZE_UNKNOWN)
+                reconcile = True
+                LOG.warning(
+                    "REDUCE size unknown; reconciliation required event=%s",
+                    event.id,
+                )
             requested = (before.notional - before.deferred) * min(
                 share or ZERO, Decimal(1)
             )
@@ -602,6 +611,7 @@ def _decide_exit(
             "scoring_policy_status": policy.status,
             "reasons": [],
             "notes": notes,
+            "reconciliation_required": reconcile,
             "exit_plan": None
             if plan is None
             else {

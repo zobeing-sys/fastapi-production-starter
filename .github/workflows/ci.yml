@@ -288,6 +288,10 @@ jobs:
         run: |
           python -m pytest -v tests/test_day2_shadow_api.py
           python -m pytest -v tests/test_day2_decision_idempotency.py
+          python -m pytest -v tests/test_day2_scoring.py
+          python -m pytest -v tests/test_day2_decision_pipeline.py
+          python -m pytest -v tests/test_day2_shadow_opportunities.py
+          python -m pytest -v tests/test_day2_advisory_lock_keys.py
 
       - name: Run PostgreSQL role separation tests
         run: |

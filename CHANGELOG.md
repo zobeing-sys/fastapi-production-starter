@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Prompt 3 / Day-2 batch B2 decision pipeline, **SHADOW ONLY, development and synthetic testing only** (migration `0026_shadow_decision_pipeline`). Not deployed; the scoring policy is PROVISIONAL.
-  - `decision-engine-v1.1.0-provisional` (`app/decision/scoring_policy.py`): Trader Score, Copyability, Copy Quality, Opportunity Score and the AUTO profiles STANDARD >= 50, SELECTIVE >= 65 and BEST_OPPORTUNITIES_ONLY >= 75. Missing inputs give `INSUFFICIENT_DATA`, never a number. `decision-engine-v1.0.0` and every risk limit are unchanged.
-  - Nansen ROI is read as a fraction, as the provider documents. A snapshot is refused when it predates the provider's 2026-08-24 correction or when ROI does not agree with PnL and volume.
+  - `decision-engine-v1.2.0-provisional` (`app/decision/scoring_policy.py`): Trader Score, Copyability, Copy Quality, Opportunity Score and the AUTO profiles STANDARD >= 50, SELECTIVE >= 65 and BEST_OPPORTUNITIES_ONLY >= 75. Missing inputs give `INSUFFICIENT_DATA`, never a number. `decision-engine-v1.0.0` and every risk limit are unchanged.
+  - Return component (decision S8): 30-day total PnL over the current account value, ramped 0–50%. Nansen ROI is profit per dollar traded, so it is stored for audit only and never scored. A zero or negative account value gives `INSUFFICIENT_DATA`.
   - `app/decision/pipeline.py`: decides every pending source event in order. Asset Risk, Capital Engine, Risk Engine, signal, Global Health and pause blockers apply before scores. OPEN candidates are ranked and stored in one transaction; a REVERSAL is a FULL_CLOSE then an OPEN; exits are never blocked.
   - Stored decisions are the only checkpoint, so a restart neither skips nor repeats an event. Accepted decisions are projected as Shadow positions until the B4 executor exists.
   - `GET /shadow/opportunities` (contract 3.7): filters, cursor pages, owner-scoped, without scores or predictions.

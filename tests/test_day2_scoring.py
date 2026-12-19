@@ -109,8 +109,8 @@ def test_ramp_and_inverse_bounds():
 
 def test_trader_a_matches_the_approved_worked_example():
     score = trader_score(history(TRADER_A, 10, 8), NOW)
-    assert (score.value, score.band, score.state) == (D("75.29"), "HIGH", "PROVISIONAL")
-    assert score.components["return"] == 24
+    assert (score.value, score.band, score.state) == (D("70.49"), "HIGH", "PROVISIONAL")
+    assert score.components["return"] == D("19.20")  # 80,000 / 250,000 = 32%
     assert score.components["realized_quality"] == D("11.25")
     assert score.components["consistency"] == D("22.5")
     assert score.notes["drawdown"] == "NOT_AVAILABLE"
@@ -118,7 +118,7 @@ def test_trader_a_matches_the_approved_worked_example():
 
 def test_trader_b_matches_the_approved_worked_example():
     score = trader_score(history(TRADER_B, 10, 6), NOW)
-    assert (score.value, score.band, score.usable) == (D("25.48"), "LOW", False)
+    assert (score.value, score.band, score.usable) == (D("48.28"), "LOW", False)
 
 
 def test_copyability_matches_the_approved_worked_examples():
@@ -134,13 +134,13 @@ def test_opportunity_score_matches_the_approved_worked_examples():
     trader, copyable = a_scores()
     args = (D("12"), D("6"))
     score = opportunity_score(trader, copyable, *args, position_on_asset=False)
-    assert score == D("76.62")
+    assert score == D("74.94")
     provisional = replace(trader, state="PROVISIONAL")
     assert opportunity_score(
         provisional, copyable, *args, position_on_asset=False
-    ) == D("68.96")
+    ) == D("67.45")
     assert opportunity_score(trader, copyable, *args, position_on_asset=True) == D(
-        "66.62"
+        "64.94"
     )
 
 
@@ -154,39 +154,46 @@ def test_favourable_move_earns_no_more_than_an_unchanged_price():
     assert flat - worst == 15
 
 
-# --- ROI unit --------------------------------------------------------------
+# --- Return component (S8): 30-day PnL over account value -----------------
+
+
+def test_return_is_pnl_over_account_value_capped_at_the_ramp():
+    def points(pnl, account):
+        snapshot = replace(TRADER_A, total_pnl=D(pnl), account_value=D(account))
+        rows = history(snapshot, 10, 8)
+        return trader_score(rows, NOW).components["return"]
+
+    assert points("25000", "250000") == D("6")  # 10% of a 50% ramp
+    assert points("125000", "250000") == 30  # 50%: full points
+    assert points("500000", "250000") == 30  # nothing extra above 50%
+
+
+def test_losing_trader_earns_no_return_points():
+    loser = replace(TRADER_A, total_pnl=D("-5000"))
+    rows = [*history(TRADER_A, 10, 8)[:-1], replace(loser, observed_at=NOW)]
+    assert trader_score(rows, NOW).components["return"] == 0
+
+
+def test_nansen_roi_is_recorded_but_never_scored():
+    """ROI is PnL per dollar traded, not return on capital (S8)."""
+    base = trader_score(history(TRADER_A, 10, 8), NOW)
+    for roi in (None, D("0.004"), D("40")):
+        score = trader_score(history(replace(TRADER_A, roi=roi), 10, 8), NOW)
+        assert (score.value, score.components) == (base.value, base.components)
+    assert base.inputs["return_on_account"] == D("0.32")
+    assert base.notes["roi"] == "AUDIT_ONLY"
 
 
 @pytest.mark.parametrize("change,problem", [
-    ({"roi": None}, "roi"),
-    ({"roi": D("40")}, "roi:unit_mismatch"),  # a percentage, not a fraction
-    ({"roi": D("0.43")}, "roi:unit_mismatch"),
-    ({"roi": D("-0.40")}, "roi:sign_mismatch"),
-    ({"volume": None}, "roi:unit_not_verifiable"),
-    ({"volume": D("0")}, "roi:unit_not_verifiable"),
-    ({"total_pnl": None}, "roi:unit_not_verifiable"),
+    ({"total_pnl": None}, "total_pnl"),
+    ({"account_value": D("0")}, "account_value:not_positive"),
+    ({"account_value": D("-1")}, "account_value:not_positive"),
 ])
-def test_unverifiable_roi_is_rejected_not_rescaled(change, problem):
+def test_return_without_a_usable_denominator_is_insufficient_data(change, problem):
     rows = history(TRADER_A, 10, 8)
     score = trader_score([*rows[:-1], replace(rows[-1], **change)], NOW)
     assert (score.state, score.value, score.band) == ("INSUFFICIENT_DATA", None, None)
     assert problem in score.missing
-
-
-def test_roi_from_before_the_provider_correction_is_rejected():
-    now = datetime(2026, 8, 24, 23, 59, tzinfo=UTC)
-    assert "roi:before_provider_correction" in trader_score(
-        history(TRADER_A, 10, 8, now), now
-    ).missing
-    later = datetime(2026, 8, 25, 1, tzinfo=UTC)
-    assert trader_score(history(TRADER_A, 10, 8, later), later).usable
-
-
-def test_typical_turnover_roi_earns_almost_no_return_points():
-    """Documents the open calibration question: ROI is PnL per dollar traded."""
-    turnover = replace(TRADER_A, roi=D("0.004"), volume=D("20000000"))
-    score = trader_score(history(turnover, 10, 8), NOW)
-    assert score.components["return"] == D("0.24")
 
 
 # --- missing data ----------------------------------------------------------
@@ -327,7 +334,7 @@ def test_unknown_profile_is_refused():
 
 def test_policy_is_provisional_and_cannot_be_marked_for_production():
     policy = ScoringPolicy()
-    assert policy.version == "decision-engine-v1.1.0-provisional"
+    assert policy.version == "decision-engine-v1.2.0-provisional"
     assert policy.status == "PROVISIONAL"
     assert policy.params()["production_activation_approved"] is False
     assert policy.version not in {p.version for p in CURRENT_POLICIES}
@@ -352,7 +359,7 @@ def test_scores_are_deterministic_and_json_safe():
         trader_score(history(TRADER_A, 10, 8), NOW).record() for _ in range(2)
     )
     assert first == second
-    assert first["value"] == "75.29"
+    assert first["value"] == "70.49"
     assert all(isinstance(v, str) for v in first["components"].values())
 
 

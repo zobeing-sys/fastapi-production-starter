@@ -2,9 +2,9 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **PROVISIONAL.** Approved by the product owner on 2026-12-15 for development and synthetic testing only. **Not approved for production activation** |
+| Status | **PROVISIONAL.** Approved by the product owner on 2026-12-15 (S8 on 2026-12-19) for development and synthetic testing only. **Not approved for production activation** |
 | Scope | Shadow only. No Testnet, no Mainnet, no real orders |
-| Policy version | `decision-engine-v1.1.0-provisional` (`app/decision/scoring_policy.py`); `decision-engine-v1.0.0` is not changed |
+| Policy version | `decision-engine-v1.2.0-provisional` (`app/decision/scoring_policy.py`). It replaces `v1.1.0-provisional`, which was never deployed; `decision-engine-v1.0.0` is not changed |
 | Spec basis | Prompt 3 §14–16, §20–25, §53; Master §39–40 |
 
 Prompt 3 names the scores, their inputs and their states, but gives **no formulas, weights or thresholds**. Every number below
@@ -32,7 +32,7 @@ Source: stored Nansen snapshots (30-day window). "Day" is a distinct UTC day, us
 
 | Component | Weight | Formula |
 |---|---|---|
-| Return | 30 | `ramp(30-day ROI, 0%, 50%)`. Nothing extra above 50%, so extreme leverage is not rewarded |
+| Return | 30 | `ramp(30-day total PnL ÷ account value, 0%, 50%)` (S8). Nothing extra above 50%, so extreme leverage is not rewarded. Nansen ROI is not scored (§2.1) |
 | Realized quality | 15 | 0 if realized PnL ≤ 0; else realized / (realized + abs(unrealized)) × 100 |
 | Consistency | 30 | `ramp(share of the last 14 days with positive 30-day PnL, 50%, 90%)` |
 | Track record | 10 | `ramp(30-day trades, 30, 200)` |
@@ -40,7 +40,7 @@ Source: stored Nansen snapshots (30-day window). "Day" is a distinct UTC day, us
 
 | State | Condition |
 |---|---|
-| `INSUFFICIENT_DATA` | Any input missing, newest snapshot over 48 h old, fewer than 30 trades, or fewer than 3 days |
+| `INSUFFICIENT_DATA` | Any input missing, account value zero or negative, newest snapshot over 48 h old, fewer than 30 trades, or fewer than 3 days |
 | `PROVISIONAL` | 3–13 days, or fewer than 100 trades |
 | `ESTABLISHED` | At least 14 days and at least 100 trades |
 
@@ -48,7 +48,7 @@ Known limits:
 - **Drawdown is not available** from the current feed (always NULL). It is not scored, and each score carries `drawdown: NOT_AVAILABLE`.
 - Candidates come from a leaderboard, so they are already selected for recent success. Scores will look better than the traders are.
 - Daily snapshots cover overlapping 30-day windows, so consistency reacts slowly.
-- **The Return component needs recalibration.** See §2.1.
+- **Account value is today's**, not the value at the start of the 30 days, so the Return component is a proxy for return on capital. A deposit or withdrawal during the window distorts it.
 
 ### 2.1 What Nansen ROI means (checked in the provider documentation, 2026-12-15)
 
@@ -57,12 +57,9 @@ Known limits:
   counts both fills. It is null when nothing was traded.
 - **History:** the provider corrected the calculation on 2026-08-24; earlier values used coin units.
 
-The code uses ROI only when the snapshot is from 2026-08-25 or later, `|ROI| ≤ |total PnL| ÷ volume` (5% tolerance) and the signs agree.
-Anything else is `INSUFFICIENT_DATA`. A percentage sent by mistake fails this check; it is never rescaled.
-
-**Consequence:** a ramp of 0% to 50% suits return on capital, not profit per dollar traded. A trader who earns $80,000 on $20 million of
-volume has an ROI of 0.4% and gets 0.24 of the 30 points. The other components add up to 70, and HIGH starts at 70, so few or no traders
-may reach HIGH and BEST_OPPORTUNITIES_ONLY may never accept anything. The approved formula is implemented unchanged.
+**Decision S8 (2026-12-19):** a 0–50% ramp suits return on capital, not profit per dollar traded. A trader who earns $80,000 on
+$20 million of volume has an ROI of 0.4% and would get 0.24 of the 30 points. The Return component therefore scores
+**30-day total PnL ÷ current account value**. ROI is stored in the decision inputs for audit only and never changes a score.
 
 Sources: [leaderboard](https://docs.nansen.ai/api/hyperliquid/hyperliquid-leaderboard),
 [correction](https://docs.nansen.ai/api/changelog/24-08-2026-perp-leaderboard-roi-corrections).
@@ -82,7 +79,7 @@ new trader can build evidence without any trade being accepted.
 
 | State | Condition |
 |---|---|
-| `INSUFFICIENT_DATA` | Any input missing, fewer than 10 OPENs, or fewer than 7 monitored days |
+| `INSUFFICIENT_DATA` | Any input missing, account value zero or negative, fewer than 10 OPENs, or fewer than 7 monitored days |
 | `PROVISIONAL` | 10–29 OPENs |
 | `MEASURING` | 30 or more OPENs, not yet established |
 | `ESTABLISHED` | At least 100 OPENs and at least 30 monitored days |
@@ -138,16 +135,17 @@ and 30 observed OPENs. SELECTIVE or STANDARD would produce evidence sooner.
 
 | Input | Trader A | Trader B |
 |---|---|---|
-| ROI / realized / unrealized | 40% / $60,000 / $20,000 | 12% / $9,000 / $21,000 |
+| Total PnL / realized / unrealized | $80,000 / $60,000 / $20,000 | $30,000 / $9,000 / $21,000 |
 | Positive days / trades / account | 80% / 150 / $250,000 | 60% / 60 / $40,000 |
-| **Trader Score** | 24.00 + 11.25 + 22.50 + 7.06 + 10.48 = **75.29, HIGH** | **25.48, LOW** |
+| PnL ÷ account value | 32% | 75% (capped at 50%) |
+| **Trader Score** | 19.20 + 11.25 + 22.50 + 7.06 + 10.48 = **70.49, HIGH** | **48.28, LOW** |
 | On time / delay / small-unit fit | 86% / 8 s / 90% | 68% / 12 s / 60% |
 | Holding time / size changes | 180 min / 6 | 45 min / 12 |
 | **Copyability** | 24.00 + 14.00 + 18.00 + 11.09 + 13.13 = **80.21, HIGH** | **39.78, LOW** |
 
-- **Trader A**, both scores `ESTABLISHED`, 12 bps adverse, 6 s old, no position on the asset: Opportunity Score **76.62**. It qualifies
-  under all three profiles.
-- The same OPEN with a `PROVISIONAL` Trader Score: Copy Quality MEDIUM, score **68.96**. It qualifies for STANDARD and SELECTIVE only.
+- **Trader A**, both scores `ESTABLISHED`, 12 bps adverse, 6 s old, no position on the asset: Opportunity Score **74.94**. It qualifies
+  for STANDARD and SELECTIVE, and misses BEST_OPPORTUNITIES_ONLY (75) by 0.06. See S9.
+- The same OPEN with a `PROVISIONAL` Trader Score: Copy Quality MEDIUM, score **67.45**. It qualifies for STANDARD and SELECTIVE only.
 - **Trader A on a RISK_HIGH asset:** rejected with `ASSET_RISK_HIGH`. The scores are not used.
 - **Trader B:** `COPY_QUALITY_REJECT`.
 
@@ -174,11 +172,12 @@ The detailed internal reasons stay in `risk_reasons`, so nothing is lost.
 
 ## 9. Decisions
 
-S1 to S7 were approved as recommended on 2026-12-15, for development and synthetic testing only. One new decision is open:
+S1 to S7 were approved as recommended on 2026-12-15 and S8 on 2026-12-19, for development and synthetic testing only. One new
+decision is open:
 
 | # | Decision | Options |
 |---|---|---|
-| S8 | Return component (§2.1) | Lower the 50% ceiling after looking at real ROI values, or score PnL ÷ account value instead |
+| S9 | Return ramp ceiling, now that it measures 30-day return on capital | Keep 0–50% (a 32% month earns 19.2 of 30 points, and Trader A misses BEST_OPPORTUNITIES_ONLY), or lower the ceiling, for example to 25% |
 
 Approved:
 
@@ -191,6 +190,7 @@ Approved:
 | S5 | Opportunity Score formula (§5) | Approve |
 | S6 | Profile thresholds 50 / 65 / 75 (§6) | Approve, and review after 30 days of Shadow evidence |
 | S7 | Reason-code priority and the new `NEW_RISK_PAUSED` code (§8) | Approve |
+| S8 | Return component (§2.1) | 30-day total PnL ÷ current account value, ramp 0–50% unchanged. Nansen ROI kept for audit only |
 
 Any change needs a new policy version; stored decisions are never rescored.
 

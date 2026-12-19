@@ -226,12 +226,13 @@ def test_trader_without_history_is_rejected_not_assumed(ready):
     assert row.trader_score["value"] is None
 
 
-def test_percentage_roi_is_rejected(ready):
+def test_trader_score_ignores_nansen_roi(ready):
+    """S8: ROI is stored for audit; the Return component uses PnL / account."""
     event = ready.event(ready.trader(roi="40"), ready.coin, "OPEN")
     ready.run()
     row = ready.decision(event)
-    rejected(row, "COPY_QUALITY_REJECT")
-    assert "roi:unit_mismatch" in row.trader_score["missing"]
+    assert row.trader_score["state"] != "INSUFFICIENT_DATA"
+    assert row.trader_score["inputs"]["return_on_account"] == "0.32"
 
 
 def test_profile_minimum_is_enforced(world):
@@ -367,6 +368,16 @@ def test_small_reductions_are_deferred_and_accumulate(ready):
         before = after
     kept = D(row.decision_detail["attribution"]["after"]["notional"])
     assert kept == D("85.7375")  # exactly the trader's remaining share
+
+
+def test_reduce_with_unknown_size_is_flagged_for_reconciliation(ready):
+    ready.open_position(ready.wallet, ready.coin)
+    event = ready.event(ready.wallet, ready.coin, "REDUCE", before=D("0"))
+    ready.run()
+    row = ready.decision(event)
+    assert row.decision_outcome == "ACCEPTED"  # exits are never blocked
+    assert "SOURCE_SIZE_UNKNOWN" in row.decision_detail["notes"]
+    assert row.decision_detail["reconciliation_required"] is True
 
 
 def test_exits_pass_every_blocker_and_work_without_prices(ready):

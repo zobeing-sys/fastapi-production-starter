@@ -276,7 +276,7 @@ Batches: B1 decision foundations · B2 Decision Engine · B3 Pending Entry and 6
 | B4 | 3.8 |
 | B5 | 3.3 (full), 3.9 |
 
-## 6. Addendum: B2 (2026-12-15) — PROPOSED, owner approval pending
+## 6. Addendum: B2 (2026-12-15) — APPROVED by the product owner on 2026-12-19, development only
 
 Built for development and local testing only. The routes are mounted only when `SHADOW_API_ENABLED=true`, and the backend
 refuses to start with that flag when `ENVIRONMENT=production`. The Prompt 2 verdict is still NO_GO.

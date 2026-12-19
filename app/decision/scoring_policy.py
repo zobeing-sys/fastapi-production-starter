@@ -1,10 +1,12 @@
 """Scoring policy for the Shadow decision pipeline. PROVISIONAL.
 
 Approved by the product owner on 2026-12-15 for development and synthetic
-testing only, not for production activation. Formulas and reasons:
-docs/architecture/b2-scoring-policy-proposal.md. The numbers are judgement and
-have not been backtested. ``decision-engine-v1.0.0`` is unchanged; any change
-to a value below needs a new version.
+testing only, not for production activation. S8 (2026-12-19): the Return
+component scores 30-day PnL over account value instead of Nansen ROI.
+Formulas and reasons: docs/architecture/b2-scoring-policy-proposal.md. The
+numbers are judgement and have not been backtested.
+``decision-engine-v1.0.0`` is unchanged; any change to a value below needs a
+new version.
 """
 
 from __future__ import annotations
@@ -15,14 +17,14 @@ from typing import ClassVar
 
 from app.decision.policy import SHADOW, _Policy
 
-SCORING_ENGINE_VERSION = "decision-engine-v1.1.0-provisional"
+SCORING_ENGINE_VERSION = "decision-engine-v1.2.0-provisional"
 
 D = Decimal
 
 
 @dataclass(frozen=True)
 class ScoringPolicy(_Policy):
-    approved_on: ClassVar[str] = "2026-12-15"
+    approved_on: ClassVar[str] = "2026-12-19"
 
     kind: str = "decision_engine"
     version: str = SCORING_ENGINE_VERSION
@@ -53,16 +55,12 @@ class ScoringPolicy(_Policy):
     trader_established_trades: int = 100
     trader_established_days: int = 14
 
-    # Nansen perp-leaderboard ``roi``: a fraction (0.15 = 15%) of total PnL
-    # over traded notional plus open notional. Values computed before the
-    # provider's 2026-08-24 correction mixed coin units and are never used.
-    roi_unit: str = "FRACTION"
-    roi_definition: str = "PNL_PER_TRADED_NOTIONAL"
-    roi_valid_from: str = "2026-08-25"
-    roi_crosscheck_tolerance: Decimal = D("0.05")
-    roi_source: str = (
-        "https://docs.nansen.ai/api/changelog/24-08-2026-perp-leaderboard-roi-corrections"
-    )
+    # S8: the Return component is 30-day total PnL over the current account
+    # value, a return-on-capital proxy, ramped by ``return_ramp``. Nansen
+    # ``roi`` is PnL per dollar traded, not return on capital, so it is kept
+    # for audit only and never scored.
+    return_metric: str = "TOTAL_PNL_30D_OVER_ACCOUNT_VALUE"
+    roi_scored: bool = False
 
     # Copyability (S3).
     copyability_weights: tuple[tuple[str, Decimal], ...] = (

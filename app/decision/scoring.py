@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal, localcontext
 from statistics import median
 from typing import Any
@@ -120,27 +120,17 @@ class MetricsSnapshot:
     account_value: Decimal | None = None
 
 
-def roi_problem(snapshot: MetricsSnapshot, policy: ScoringPolicy) -> str | None:
-    """Why this ROI cannot be used as a fraction; None when it can.
+def return_on_account(snapshot: MetricsSnapshot) -> Decimal | None:
+    """30-day total PnL over the current account value (S8); None if unknown.
 
-    ROI is total PnL over a denominator that is at least the traded volume, so
-    its size can never exceed |PnL| / volume. A percentage (100 times larger)
-    or a value in coin units fails that check instead of scoring well.
+    The account value is today's, not the value at the start of the window,
+    so this is a proxy for return on capital. ``return_ramp`` caps the points.
     """
-    if snapshot.roi is None:
-        return "roi"
-    if snapshot.observed_at.astimezone(UTC).date() < date.fromisoformat(
-        policy.roi_valid_from
-    ):
-        return "roi:before_provider_correction"
-    if snapshot.total_pnl is None or snapshot.volume is None or snapshot.volume <= 0:
-        return "roi:unit_not_verifiable"
-    limit = abs(snapshot.total_pnl) / snapshot.volume
-    if abs(snapshot.roi) > limit * (ONE + policy.roi_crosscheck_tolerance):
-        return "roi:unit_mismatch"
-    if snapshot.roi * snapshot.total_pnl < 0:
-        return "roi:sign_mismatch"
-    return None
+    if snapshot.total_pnl is None or snapshot.account_value is None:
+        return None
+    if snapshot.account_value <= 0:
+        return None
+    return snapshot.total_pnl / snapshot.account_value
 
 
 def trader_score(
@@ -151,8 +141,8 @@ def trader_score(
     policy = policy or ScoringPolicy()
     notes = {
         "drawdown": "NOT_AVAILABLE",
-        "roi_unit": policy.roi_unit,
-        "roi_definition": policy.roi_definition,
+        "return_metric": policy.return_metric,
+        "roi": "AUDIT_ONLY",
     }
     oldest = now - timedelta(days=policy.trader_lookback_days)
     usable = sorted(
@@ -176,17 +166,19 @@ def trader_score(
         "volume": latest.volume,
         "trades": latest.trades,
         "account_value": latest.account_value,
+        "return_on_account": return_on_account(latest),
         "days": days,
         "observed_at": latest.observed_at,
     }
     missing = [
         name
-        for name in ("realized_pnl", "unrealized_pnl", "trades", "account_value")
+        for name in (
+            "total_pnl", "realized_pnl", "unrealized_pnl", "trades", "account_value"
+        )
         if getattr(latest, name) is None
     ]
-    problem = roi_problem(latest, policy)
-    if problem:
-        missing.append(problem)
+    if latest.account_value is not None and latest.account_value <= 0:
+        missing.append("account_value:not_positive")
     max_age = timedelta(hours=policy.trader_max_snapshot_age_hours)
     if now - latest.observed_at > max_age:
         missing.append("snapshot:stale")
@@ -220,7 +212,7 @@ def trader_score(
     return _finish(
         ESTABLISHED if established else PROVISIONAL,
         {
-            "return": ramp(latest.roi, *policy.return_ramp),
+            "return": ramp(return_on_account(latest), *policy.return_ramp),
             "realized_quality": realized_quality,
             "consistency": ramp(positive_share, *policy.consistency_ramp),
             "track_record": ramp(Decimal(latest.trades), *policy.track_record_ramp),

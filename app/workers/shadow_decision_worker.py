@@ -29,7 +29,7 @@ from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.shadow_traders import follow_owner_for
 
 LOG = logging.getLogger("fomocopy.shadow_decision_worker")
-LOCK_KEY = 74021010
+LOCK_KEY = 74021030  # unique: see test_advisory_lock_keys_are_unique
 POLL_SECONDS = 2
 
 
