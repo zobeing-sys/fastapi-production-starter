@@ -55,6 +55,13 @@ APPEND_ONLY_TABLES = (
     # Day-2 (Prompt 3) B3 pending entries, SHADOW only.
     "shadow_pending_entries",
     "shadow_pending_entry_events",
+    # Day-2 (Prompt 3) B4 executor and Attribution Ledger, SHADOW only.
+    "shadow_positions",
+    "shadow_position_events",
+    "shadow_position_mappings",
+    "shadow_fills",
+    "shadow_mapping_events",
+    "shadow_reconciliations",
 )
 # Changed only by migrations or the operator CLI: SELECT only at runtime.
 READ_ONLY_TABLES = (

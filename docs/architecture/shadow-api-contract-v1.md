@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6) and 3.4, 3.5 and 3.6 (Section 7) are implemented for development and local testing; the rest is **not implemented** |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6), 3.4, 3.5 and 3.6 (Section 7) and 3.8 (Section 8, B4 draft, not yet approved) are implemented for development and local testing; the rest is **not implemented** |
 | Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
 | Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
 
@@ -340,7 +340,7 @@ production refusal as Section 6. The Prompt 2 verdict is still NO_GO. The defini
 | Stored statuses | `PENDING_ENTRY`, `USER_OVERRIDE_RECEIVED` and the terminal statuses. `REVALIDATING` is never stored: it is reported for an entry whose timer is due (or with `execute_now`) and not yet resolved. `AUTO_FALLBACK_READY` is never stored or reported |
 | During the timer | Each worker pass re-checks the entry at its reserved size. Any failure (signal, health, pause, authorization, asset risk, source closed or changed direction, risk limits) cancels it with the matching terminal status. Without market data the check is skipped, never treated as a failure |
 | T+60 revalidation | Uses the current capital and every current gate, the stored decision event age (so an on-time entry is not `TOO_LATE` because of the timer), and does not re-score or re-rank. It writes a child decision (`parent_intent_id`, stage `T60_REVALIDATION`) and then exactly one terminal event |
-| Sizing at T+60 | Without override: `AUTO_FALLBACK` (Fallback Maximum). With an override: `USER_OVERRIDE` (Base Unit, Fallback Max or the custom amount). The Risk Engine may still reduce it (`PASS_WITH_REDUCED_SIZE`); it is never raised |
+| Sizing at T+60 | Without override: `AUTO_FALLBACK` (Fallback Maximum). Override Base Unit (choice or preset): `BASE_UNIT`. Override Fallback Max or a custom amount: `USER_OVERRIDE`. The Risk Engine may still reduce it (`PASS_WITH_REDUCED_SIZE`); it is never raised |
 | `EXPIRED` | The entry was not revalidated within 30 s of its due time, or market data was still missing at the end of those 30 s |
 | Override (3.6) | 202 with `{status: "USER_OVERRIDE_RECEIVED", accepted_amount_requested, final_amount: null}`. Only the server-side revalidation decides the final amount. `amount` is a money string with two decimals. `execute_now: true` makes the entry due immediately. Idempotent on `client_request_id` like Section 6 |
 | Override refusals | 409 `ENTRY_NOT_PENDING`, `OVERRIDE_ALREADY_RECEIVED`, `TIMER_EXPIRED`, `DUPLICATE_REQUEST_CONFLICT`; 422 `AMOUNT_BELOW_EXCHANGE_MINIMUM`, `AMOUNT_ABOVE_AUTHORIZED_CAPITAL`, `PRESET_NOT_AVAILABLE` (Fallback Max on a RISK_CAUTION asset), `VALIDATION_ERROR`. A refused override is not stored and does not use up the single override |
@@ -350,3 +350,26 @@ production refusal as Section 6. The Prompt 2 verdict is still NO_GO. The defini
 | Concurrency | The runtime role cannot `UPDATE`, so entries are serialized with PostgreSQL advisory locks (owner pipeline lock, then one lock per entry). Two workers resolve an entry once |
 | Append-only | `shadow_pending_entries` and `shadow_pending_entry_events`. Partial unique indexes allow one override and one terminal event per entry; `EXECUTED_SHADOW` must name its result decision |
 | Audit | `USER_OVERRIDE_RECEIVED`, then `USER_OVERRIDE_SIMULATED` (executed with an override) or `SHADOW_PENDING_ENTRY_RESOLVED` |
+
+## 8. Addendum: B4 (2026-12-19) — DRAFT, awaiting product owner approval, development only
+
+Implemented for development and local testing: the Shadow executor and Attribution Ledger (Prompt 3 Sections 29-30, 41-52)
+and 3.8 (migration `0028_shadow_executor_ledger`). Same flags and production refusal as Section 6. The Prompt 2 verdict is
+still NO_GO. Sections 54-57 (counterfactuals, Copy Fidelity, performance, Copyability evidence) come in a following batch.
+
+| Topic | Definition |
+|---|---|
+| Executor | Every accepted fill (T+60 `EXECUTED_SHADOW`, INCREASE, REDUCE, FULL_CLOSE) is simulated in the transaction that stores its decision: one fill per decision (unique index), so a restart can neither lose nor repeat one. No exchange key, Agent Wallet key or order endpoint; the executor imports no network client (test-enforced) |
+| Fill model `shadow-fill-v1.0.0` (PROVISIONAL) | Reference price = the observed mark price the order was sized at. Slippage = the larger of 5 bps and the half spread between mid and the impact price on the order's side (`impactPxs`); the simulated price moves against the order by it. Fee = taker 0.045 % of the filled notional. Partial fills and depth beyond the impact notional are not modelled (`partial_fill_modeled: false`). A snapshot taken after the decision is never used (database CHECK) |
+| Exit without a price | Still mirrored (exits are never blocked): `price_status: UNKNOWN`, no fee, slippage or P&L |
+| Amounts | `gross_notional`, attribution and fill `notional` are entry value at the reference price, as the Risk Engine counts them. Fees and slippage are separate estimated costs (Section 56: gross, fees, slippage, net) |
+| Daily loss | The Risk Engine's daily loss now includes the day's simulated fees and slippage |
+| Position | Account-style: one per owner, asset and direction, from the first mapped OPEN until `CLOSED_CONFIRMED`. Several traders share it with independent attribution (Sections 48-49). Opposite directions stay blocked (`DIRECTION_CONFLICT`); Shadow does not simulate them separately |
+| Statuses used | `OPEN`, `REDUCE_PENDING` (a reduction below the asset minimum is deferred, D1), `EXIT_RECONCILING`, `CLOSED_CONFIRMED`, `EXIT_FAILED_CRITICAL`. The other Master §69 states need real order latency and are not used in Shadow |
+| Mapping status | `ACTIVE`, `REDUCE_DEFERRED`, `CLOSED` |
+| Reconciliation (Section 51) | After every mutation: the ledger before the change must equal the decision's projected attribution (`ATTRIBUTION_MISMATCH`); mapped size must equal net filled size (`SHADOW_POSITION_MISMATCH`); the change must match the source event, including a REDUCE of unknown size (`LIFECYCLE_MISMATCH`). A mismatch is stored and audited (`SHADOW_RECONCILIATION_MISMATCH`), never repaired |
+| FULL_CLOSE | `EXIT_RECONCILING` then `CLOSED_CONFIRMED` only if reconciliation matched and no mapping remains; otherwise `EXIT_FAILED_CRITICAL` |
+| Management Reserve (Section 52) | Usage = simulated fees and slippage since a given time. `AVAILABLE` (none), `PARTIALLY_USED`, `HIGH_USAGE` (from 50 %), `EXHAUSTED` (100 %). Computed in B4, displayed in B5 |
+| 3.8 query | `status` = `open` (default; not `CLOSED_CONFIRMED`), `closed` or `all`; `limit` 1 to 100, default 20; opaque `cursor`; newest first; Section 6 list wrapper. Another owner's position answers 404 |
+| 3.8 additions | `position_id`, `opened_at`, `closed_at`, `reconciliation {result, mismatch_codes, checked_at}`, `live_eligible` (always `false`), `live_ineligible_reasons`; per mapping `sizing_source`; per fill `fill_id`, `trader_wallet`, `action`, `side`, `size`, `notional`, `price_status`, `reference_price`, `simulated_price`, `slippage_bps`, `realized_pnl_gross`, `fill_model_version`. Money is rounded down to cents; prices and sizes are exact decimal strings |
+| Append-only | `shadow_positions`, `shadow_position_events`, `shadow_position_mappings`, `shadow_fills`, `shadow_mapping_events`, `shadow_reconciliations` |

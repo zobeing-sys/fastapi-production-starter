@@ -86,6 +86,7 @@ jobs:
           python -m py_compile alembic/versions/0025_shadow_api_foundations.py
           python -m py_compile alembic/versions/0026_shadow_decision_pipeline.py
           python -m py_compile alembic/versions/0027_shadow_pending_entries.py
+          python -m py_compile alembic/versions/0028_shadow_executor_ledger.py
           python -m py_compile tools/reviewer/asset_risk_review_sign.py
           python -m compileall -q app
 
@@ -183,6 +184,8 @@ jobs:
           python -m ruff check alembic/versions/0026_shadow_decision_pipeline.py
           python -m ruff check alembic/versions/0027_shadow_pending_entries.py
           python -m ruff check app/services/shadow_pending_entries.py
+          python -m ruff check alembic/versions/0028_shadow_executor_ledger.py
+          python -m ruff check app/services/shadow_positions.py
           python -m ruff check app/services/shadow_opportunities.py
           python -m ruff check app/services/market_snapshot.py
           python -m ruff check app/workers/shadow_decision_worker.py
@@ -300,6 +303,11 @@ jobs:
         run: |
           python -m pytest -v tests/test_day2_pending_entries.py
           python -m pytest -v tests/test_day2_shadow_pending_api.py
+
+      - name: Run Day-2 B4 Shadow executor and Attribution Ledger tests
+        run: |
+          python -m pytest -v tests/test_day2_shadow_executor.py
+          python -m pytest -v tests/test_day2_shadow_positions_api.py
 
       - name: Run PostgreSQL role separation tests
         run: |

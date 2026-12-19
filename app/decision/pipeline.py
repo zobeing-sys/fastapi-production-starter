@@ -19,8 +19,11 @@ Entry with a server-side 60-second timer (batch B3, ``app.decision.pending``).
 Only its T+60 revalidation can open the position. An accepted INCREASE, REDUCE
 or FULL_CLOSE mirrors at once.
 
-There is no executor yet (batch B4): executed entries and mirrored changes are
-projected as Shadow positions at the sized price, without fees or slippage.
+Every accepted fill goes through the Shadow executor (batch B4,
+``app.decision.shadow_ledger``) in the decision's own transaction: a simulated
+fill with estimated fee and slippage, the per-trader Attribution Ledger and a
+reconciliation. The projected attribution stays in the decision record and is
+what the Risk Engine reads; reconciliation checks that the ledger agrees.
 """
 
 from __future__ import annotations
@@ -72,6 +75,7 @@ from app.decision.scoring import (
     trader_score,
 )
 from app.decision.scoring_policy import ScoringPolicy
+from app.decision.shadow_ledger import Mutation, record_mutation
 from app.services.asset_risk_gate import (
     HARD_BLOCK_STATES,
     REVOKED_AUTHORIZATION,
@@ -492,7 +496,7 @@ def _attribution(before: Attribution | None, after: Attribution | None) -> dict:
     return {
         "before": before.record() if before else None,
         "after": after.record() if after else None,
-        "basis": "SHADOW_PROJECTION_NO_EXECUTOR",
+        "basis": "SHADOW_EXECUTOR",
     }
 
 
@@ -505,6 +509,7 @@ def _persist_new_risk(
     rank: int | None = None,
     *,
     owner_id: str,
+    market: MarketSnapshot | None = None,
 ) -> str:
     part, gate = candidate.part, candidate.gate
     before = exposure.positions.get(part.chain)
@@ -527,6 +532,13 @@ def _persist_new_risk(
     )
     if not created:
         return ALREADY_DECIDED
+    if reject_code is None and not pending:  # an accepted INCREASE
+        record_mutation(
+            connection,
+            Mutation(owner_id, intent_id, part, candidate.direction, before, after,
+                     candidate.now),
+            market,
+        )
     exposure.apply(part.chain, after)
     if pending:
         entry_id = create_pending_entry(
@@ -635,6 +647,7 @@ def _decide_exit(
     market: MarketSnapshot | None,
     exposure: Exposure,
     policy: ScoringPolicy,
+    owner_id: str,
 ) -> str:
     """REDUCE / FULL_CLOSE: mirrors the trader and is never blocked."""
     event = part.event
@@ -698,11 +711,23 @@ def _decide_exit(
             "attribution": _attribution(before, after),
         },
     }
-    _, created = persist_decision_once(
+    intent_id, created = persist_decision_once(
         connection, fields, risk, None, EngineVerdict(policy, None)
     )
     if not created:
         return ALREADY_DECIDED
+    if before is not None:
+        record_mutation(
+            connection,
+            Mutation(
+                owner_id, intent_id, part, direction, before, after, now,
+                realized_pnl=realized,
+                exit_flag=R.EXIT_BELOW_MINIMUM_UNVERIFIED
+                if plan.status == R.EXIT_BELOW_MINIMUM_UNVERIFIED else None,
+                reconciliation_required=reconcile,
+            ),
+            market,
+        )
     exposure.apply(part.chain, after)
     return "ACCEPTED"
 
@@ -851,6 +876,7 @@ class _Pass:
                         market=market,
                         exposure=exposure,
                         policy=self.policy,
+                        owner_id=self.owner_id,
                     )
                 else:
                     candidate = self._candidate(
@@ -867,6 +893,7 @@ class _Pass:
                         exposure,
                         self.policy,
                         owner_id=self.owner_id,
+                        market=market,
                     )
         except Exception as exc:
             self._fail(part, exc)

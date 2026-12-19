@@ -18,7 +18,7 @@ For every active entry, in its own transaction:
   is the owner's override if any, else the Auto Fallback (Section 34: the
   Fallback Maximum, reduced by every Risk Engine allowance). The result is a
   child execution intent (``parent_intent_id``) and, if accepted, the Shadow
-  position. The fill is simulated; there is no executor yet (B4).
+  position, filled by the Shadow executor (B4, ``app.decision.shadow_ledger``).
 - If it cannot be revalidated within ``REVALIDATION_GRACE`` of being due (for
   example the worker was down, or no market data), it EXPIRES: an old timer
   never executes late.
@@ -53,6 +53,7 @@ from app.decision.pipeline import (
     opened,
 )
 from app.decision.scoring_policy import ScoringPolicy
+from app.decision.shadow_ledger import Mutation, record_mutation
 from app.services.audit_journal import record_audit
 
 LOG = logging.getLogger("fomocopy.shadow_pending")
@@ -335,6 +336,13 @@ class _Processor:
             EngineVerdict(self.policy, reject_code, live_reasons),
         )
         if reject_code is None:
+            record_mutation(
+                connection,
+                Mutation(self.owner_id, intent_id, candidate.part,
+                         candidate.direction, before, after, now,
+                         sizing_source=sizing_source),
+                market,
+            )
             status = S.EXECUTED_SHADOW
             self.result.executed += 1
         else:

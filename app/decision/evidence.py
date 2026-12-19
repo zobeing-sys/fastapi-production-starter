@@ -189,6 +189,19 @@ class MarketSnapshot:
         entry = self._entry(asset)
         return None if entry is None else positive(entry["ctx"].get("markPx"))
 
+    def mid(self, asset: str) -> Decimal | None:
+        entry = self._entry(asset)
+        return None if entry is None else positive(entry["ctx"].get("midPx"))
+
+    def impact(self, asset: str) -> tuple[Decimal, Decimal] | None:
+        """Impact bid and ask (``impactPxs``), when both are valid."""
+        entry = self._entry(asset)
+        values = None if entry is None else entry["ctx"].get("impactPxs")
+        if not isinstance(values, list) or len(values) != 2:
+            return None
+        bid, ask = positive(values[0]), positive(values[1])
+        return None if bid is None or ask is None or bid > ask else (bid, ask)
+
     def constraints(self, asset: str) -> AssetExecutionConstraints | None:
         entry = self._entry(asset)
         if entry is None:
@@ -355,6 +368,16 @@ def load_exposure(connection, owner_id: str, now: datetime) -> Exposure:
         """),
         {"owner": owner_id, "day": day},
     ).one()
+    # Simulated fees and slippage of the day are losses too (B4 executor).
+    costs = connection.execute(
+        text("""
+            SELECT COALESCE(sum(fee_usd + slippage_usd), 0) FROM shadow_fills
+            WHERE owner_id = :owner AND price_status = 'KNOWN'
+              AND simulated_execution_at >= :day
+        """),
+        {"owner": owner_id, "day": day},
+    ).scalar_one()
+    realized -= costs
     pending = {
         (row.source_wallet, row.asset): PendingHold(
             row.pending_entry_id, row.direction, row.reserved_notional

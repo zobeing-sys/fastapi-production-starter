@@ -311,11 +311,12 @@ def test_hundred_dollar_units_respect_the_exchange_minimum(world):
 
 def test_daily_loss_limit_and_unknown_loss(ready):
     ready.open_position(ready.wallet, ready.coin)
-    ready.prices[ready.coin] = D("1")  # $100 position, about -$100 = 10% of capital
+    ready.prices[ready.coin] = D("1000")  # $100 position at -99 %: -$99
     other = ready.asset()
     event = ready.event(ready.wallet, other, "OPEN")
     ready.run()
-    assert ready.decision(event).decision_outcome == "ACCEPTED"  # -$99.999 < $100
+    # -$99 plus $0.095 simulated fee and slippage (B4) < $100 (10 % of capital)
+    assert ready.decision(event).decision_outcome == "ACCEPTED"
     ready.override(event)
     ready.pending()
     assert ready.entry_status(event) == "EXECUTED_SHADOW"

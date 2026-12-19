@@ -350,7 +350,15 @@ class World:
                     SELECT 'pending_entry:' || pending_entry_id
                     FROM shadow_pending_entries WHERE owner_id = :o)
             """), {"o": self.owner})
-            for table in ("shadow_pending_entry_events", "shadow_pending_entries"):
+            connection.execute(text("""
+                DELETE FROM audit_events WHERE target IN (
+                    SELECT 'shadow_position:' || position_id
+                    FROM shadow_positions WHERE owner_id = :o)
+            """), {"o": self.owner})
+            for table in ("shadow_reconciliations", "shadow_mapping_events",
+                          "shadow_fills", "shadow_position_mappings",
+                          "shadow_position_events", "shadow_positions",
+                          "shadow_pending_entry_events", "shadow_pending_entries"):
                 connection.execute(text(
                     f"DELETE FROM {table} WHERE owner_id = :o"), {"o": self.owner})
             connection.execute(text("""
