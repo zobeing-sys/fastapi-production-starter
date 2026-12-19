@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Prompt 3 / Day-2 batch B4b Shadow evidence, **SHADOW ONLY, development and synthetic testing only**. No migration and no route; contract Section 9 is a DRAFT awaiting product-owner approval.
+- Prompt 3 / Day-2 batch B4b Shadow evidence, **SHADOW ONLY, development and synthetic testing only**. No migration and no route; contract Section 9 approved by the product owner on 2026-12-19.
   - `app/decision/shadow_evidence.py`: read-only counterfactuals (`HYPOTHETICAL`, costs excluded), Copy Fidelity (`COPY_FIDELITY_NOT_PROFITABILITY`), Shadow performance (`SIMULATED`: gross, fees, slippage, net, wins/losses, drawdown, duration, capital use, opportunity counts) and per-trader Copyability evidence (`SHADOW_EVIDENCE_NOT_MAINNET_PROOF`, not applied to the score).
   - NEW OPEN decisions store `decision_detail.shadow_evidence`.
   - Fill model `shadow-fill-v1.1.0`: exit fees and slippage are charged on the value executed (closed size × reference price) instead of the entry value.

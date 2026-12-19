@@ -374,7 +374,7 @@ still NO_GO. Sections 54-57 (counterfactuals, Copy Fidelity, performance, Copyab
 | 3.8 additions | `position_id`, `opened_at`, `closed_at`, `reconciliation {result, mismatch_codes, checked_at}`, `live_eligible` (always `false`), `live_ineligible_reasons`; per mapping `sizing_source`; per fill `fill_id`, `trader_wallet`, `action`, `side`, `size`, `notional`, `price_status`, `reference_price`, `simulated_price`, `slippage_bps`, `realized_pnl_gross`, `fill_model_version`. Money is rounded down to cents; prices and sizes are exact decimal strings |
 | Append-only | `shadow_positions`, `shadow_position_events`, `shadow_position_mappings`, `shadow_fills`, `shadow_mapping_events`, `shadow_reconciliations` |
 
-## 9. Addendum: B4b (2026-12-19) — DRAFT, awaiting product-owner approval, development only
+## 9. Addendum: B4b (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
 
 Implemented for development and local testing: Shadow evidence (Prompt 3 Sections 54-57) in `app/decision/shadow_evidence.py`.
 These are read-only computations over stored rows. They add no migration and no route. The performance route (3.9) and
