@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Prompt 3 / Day-2 batch B3 Pending Entry and 60-second timer, **SHADOW ONLY, development and synthetic testing only** (migration `0027_shadow_pending_entries`). Not deployed; contract Section 7 is a draft awaiting approval.
+- Prompt 3 / Day-2 batch B3 Pending Entry and 60-second timer, **SHADOW ONLY, development and synthetic testing only** (migration `0027_shadow_pending_entries`). Not deployed; contract Section 7 approved by the product owner on 2026-12-19.
   - An accepted NEW OPEN creates one durable Pending Entry (`app/decision/pending_store.py`) that reserves its Base Unit and a position slot for 60 s.
   - `app/decision/pending.py`: the worker re-checks active entries every pass and revalidates them at T+60 (or at once with `execute_now`) with the current capital and gates. The result is a child decision and one terminal status: `EXECUTED_SHADOW`, a `CANCELED_*` status or `EXPIRED`.
   - Sizing at T+60: Fallback Maximum without override, otherwise the owner's single override (Base Unit, Fallback Max or a custom amount), still capped by the Risk Engine.

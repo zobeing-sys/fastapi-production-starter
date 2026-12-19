@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6) and 3.4, 3.5 and 3.6 (Section 7, B3 draft, not yet approved) are implemented for development and local testing; the rest is **not implemented** |
+| Status | **APPROVED FOR SHADOW ONLY** by the product owner, 2026-12-11. 3.1, 3.2, 3.7 and 3.10 (Section 6) and 3.4, 3.5 and 3.6 (Section 7) are implemented for development and local testing; the rest is **not implemented** |
 | Scope | Prompt 3 / Day-2 Shadow. No Testnet, no Mainnet, no real orders, no funds movement |
 | Related | `docs/specs/PROMPT_1_MASTER.md`, `docs/specs/PROMPT_3_DAY2_FINAL.md`, ADR-001 (Amendment 1) |
 
@@ -328,7 +328,7 @@ If FomoCopy ever has more than one owner, Follow needs its own per-owner migrati
 - **Start:** events recorded before the owner's first capital configuration are never decided.
 - **Assumption:** the identity assumes one owner per monitored wallet, which the current Watchlist policy guarantees.
 
-## 7. Addendum: B3 (2026-12-19) — DRAFT, awaiting product owner approval, development only
+## 7. Addendum: B3 (2026-12-19) — APPROVED by the product owner on 2026-12-19, development only
 
 Implemented for development and local testing: 3.4, 3.5, 3.6 (migration `0027_shadow_pending_entries`). Same flags and
 production refusal as Section 6. The Prompt 2 verdict is still NO_GO. The definitions below fill gaps the approved text left open.
