@@ -274,7 +274,7 @@ def _fill(connection, m: Mutation, position_id: UUID, mapping_id: UUID,
         return None  # a deferred reduction (D1): nothing is filled yet
     event = m.part.event
     simulated = simulate(action=m.part.action, direction=m.direction,
-                         notional=notional, asset=event.asset, market=market,
+                         notional=notional, size=size, asset=event.asset, market=market,
                          decided_at=m.now, policy=policy)
     latency = None
     if event.source_event_at is not None and event.source_event_at <= m.now:

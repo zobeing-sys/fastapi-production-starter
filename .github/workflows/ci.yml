@@ -309,6 +309,10 @@ jobs:
           python -m pytest -v tests/test_day2_shadow_executor.py
           python -m pytest -v tests/test_day2_shadow_positions_api.py
 
+      - name: Run Day-2 B4b Shadow evidence tests
+        run: |
+          python -m pytest -v tests/test_day2_shadow_evidence.py
+
       - name: Run PostgreSQL role separation tests
         run: |
           python -m pytest -v tests/test_db_role_separation.py

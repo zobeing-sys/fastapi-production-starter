@@ -155,7 +155,7 @@ class World:
 
     def _event(self, connection, wallet, asset, kind, *, at, side="LONG", before=None,
                after=None, entry=MARK, entry_before=MARK, status="APPLIED",
-               created_at=None):
+               created_at=None, detected=None):
         defaults = {"OPEN": (None, 1), "INCREASE": (1, 2), "REDUCE": (1, D("0.5")),
                     "FULL_CLOSE": (1, None), "REVERSAL": (1, 1)}[kind]
         before = defaults[0] if before is None else before
@@ -164,11 +164,12 @@ class World:
             INSERT INTO trader_position_events
                 (id, trader_candidate_id, wallet_address, asset, event_type,
                  previous_side, current_side, previous_size, current_size,
-                 previous_entry_price, current_entry_price, source, source_event_at,
+                 previous_entry_price, current_entry_price, detected_price, source,
+                 source_event_at,
                  observed_at, deduplication_key, raw_evidence, processing_status,
                  source_normalization_version, created_at)
             VALUES (gen_random_uuid(), :c, :w, :asset, :kind, :pside, :cside, :before,
-                    :after, :pentry, :centry, 'pipeline_test', :at,
+                    :after, :pentry, :centry, :detected, 'pipeline_test', :at,
                     COALESCE(CAST(:at AS timestamptz), clock_timestamp()), :key,
                     CAST('{}' AS jsonb), :status, 'test-normalization-v1',
                     COALESCE(CAST(:created AS timestamptz), clock_timestamp()))
@@ -182,6 +183,7 @@ class World:
             "pentry": None if before is None else entry_before,
             "centry": None if after is None else entry,
             "at": at, "key": uuid4().hex, "status": status, "created": created_at,
+            "detected": detected,
         }).scalar_one()
         return event_id
 
