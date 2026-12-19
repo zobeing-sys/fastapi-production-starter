@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 gate controlled tests (Sections 64-76), **SHADOW ONLY, development and synthetic testing only**. No migration, no route, no application change.
+  - `tests/test_day2_gate.py`: the $100, $500 and $1,000 configurations end to end; timer answers at 10 s and 59 s; PostgreSQL lost during a timer and during an open lifecycle; worker restart with durable state; an existing position turning RISK_HIGH; post-entry actions without a timer; Alpha/Beta/Gamma attribution; state recovery; a full lifecycle with every outbound connection guarded.
+  - `docs/reports/day2-gate-test-map.md`: each Section 64-76 item mapped to its test (level 4 evidence).
+  - CI step "Run Day-2 gate controlled tests (Sections 64-76)".
 - Prompt 3 / Day-2 batch B5b alerts and audit coverage, **SHADOW ONLY, development and synthetic testing only** (migration `0029_shadow_alerts`). Not deployed; contract Section 11 approved by the product owner on 2026-12-19.
   - `app/decision/alerts.py`: the Section 62 catalogue (CRITICAL, HIGH, WARNING, INFO), stored once per occurrence in the append-only `shadow_alerts` table.
   - A CRITICAL alert opens a Day-1 incident (service `backend`, type `DAY2_<code>`), so Global Health stops new Shadow risk until it is resolved.
