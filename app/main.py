@@ -14,6 +14,7 @@ from app import __version__
 from app.api.routes.assets import router as assets_router
 from app.api.routes.health import router as health_router
 from app.api.routes.service import router as service_router
+from app.api.routes.shadow import router as shadow_router
 from app.api.routes.traders import router as traders_router
 from app.api.routes.watchlist import router as watchlist_router
 from app.core.config import Settings, get_settings
@@ -41,6 +42,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(traders_router)
     application.include_router(assets_router)
     application.include_router(watchlist_router)
+    if current_settings.shadow_api_enabled:
+        application.include_router(shadow_router)
     return application
 
 

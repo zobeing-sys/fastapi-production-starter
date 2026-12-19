@@ -40,9 +40,16 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # 0017 (critical evidence) is the next linear revision, followed by
     # 0018 (Day-1 final compliance), 0019 (discovery/lifecycle audit) and
     # 0020 (Day-1 reliability), 0021 (recovery gap), 0022 (asset risk
-    # evidence), 0023 (signed asset risk certification) and 0024 (Day-2 B1
-    # foundations); one head only.
-    assert script.get_heads() == ["0024_day2_foundations"]
+    # evidence), 0023 (signed asset risk certification) 0024 (Day-2 B1
+    # foundations), 0025 (Shadow API foundations) and 0026 (Shadow decision
+    # pipeline); one head only.
+    assert script.get_heads() == ["0026_shadow_decision_pipeline"]
+    assert script.get_revision("0026_shadow_decision_pipeline").down_revision == (
+        "0025_shadow_api_foundations"
+    )
+    assert script.get_revision("0025_shadow_api_foundations").down_revision == (
+        "0024_day2_foundations"
+    )
     assert script.get_revision("0024_day2_foundations").down_revision == (
         "0023_asset_risk_signed_cert"
     )

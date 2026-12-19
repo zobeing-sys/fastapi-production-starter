@@ -52,3 +52,34 @@ def test_day2_migration_downgrades_to_0023_and_back(migrated_postgres) -> None:
     engine.dispose()
     for table in DAY2_TABLES:
         assert {f"{table}_append_only", f"{table}_no_truncate"} <= triggers
+
+
+def test_shadow_api_migration_downgrades_to_0024_and_back(migrated_postgres) -> None:
+    tables = {"shadow_api_requests", "shadow_trader_pause_events"}
+    config = alembic_config()
+    engine = create_engine_from_settings(migrated_postgres)
+    index = text(
+        "SELECT count(*) FROM pg_indexes "
+        "WHERE indexname = 'uq_execution_intents_primary_decision'"
+    )
+    try:
+        command.downgrade(config, "0024_day2_foundations")
+        engine.dispose()
+        names = set(inspect(engine).get_table_names())
+        assert not tables & names and DAY2_TABLES <= names
+        with engine.connect() as connection:
+            assert connection.execute(index).scalar_one() == 0
+    finally:
+        command.upgrade(config, "head")
+        engine.dispose()
+    assert tables <= set(inspect(engine).get_table_names())
+    with engine.connect() as connection:
+        assert connection.execute(index).scalar_one() == 1
+        triggers = set(
+            connection.execute(
+                text("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal")
+            ).scalars()
+        )
+    engine.dispose()
+    for table in tables:
+        assert {f"{table}_append_only", f"{table}_no_truncate"} <= triggers

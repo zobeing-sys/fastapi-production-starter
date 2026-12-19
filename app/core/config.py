@@ -85,6 +85,17 @@ class Settings(BaseSettings):
 
     watchlist_signing_secret: str = ""
 
+    # Shadow API v1 (Prompt 3 B2): development and local testing only. The
+    # routes do not exist unless enabled, and production refuses the flag
+    # until activation is separately approved.
+    shadow_api_enabled: bool = False
+    # Shadow decision pipeline with the PROVISIONAL scoring policy: development
+    # and synthetic testing only. Production refuses the flag.
+    shadow_decision_engine_enabled: bool = False
+    # Base44 user id that owns the Day-1 Follow rows (owner "primary").
+    # Empty means unmapped: /shadow/traders fails closed.
+    shadow_primary_owner_id: str = Field(default="", max_length=50)
+
     cors_origins: str = ""
     port: int = Field(default=8000, gt=0)
 
@@ -215,6 +226,16 @@ class Settings(BaseSettings):
             if self.debug:
                 raise ValueError(
                     "DEBUG must be false in production"
+                )
+
+            if self.shadow_api_enabled:
+                raise ValueError(
+                    "SHADOW_API_ENABLED is not approved for production"
+                )
+
+            if self.shadow_decision_engine_enabled:
+                raise ValueError(
+                    "SHADOW_DECISION_ENGINE_ENABLED is not approved for production"
                 )
 
         if self.database_ssl_mode in {
