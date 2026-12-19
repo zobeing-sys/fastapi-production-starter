@@ -186,6 +186,7 @@ jobs:
           python -m ruff check app/services/shadow_pending_entries.py
           python -m ruff check alembic/versions/0028_shadow_executor_ledger.py
           python -m ruff check app/services/shadow_positions.py
+          python -m ruff check app/services/shadow_lab.py
           python -m ruff check app/services/shadow_opportunities.py
           python -m ruff check app/services/market_snapshot.py
           python -m ruff check app/workers/shadow_decision_worker.py
@@ -312,6 +313,10 @@ jobs:
       - name: Run Day-2 B4b Shadow evidence tests
         run: |
           python -m pytest -v tests/test_day2_shadow_evidence.py
+
+      - name: Run Day-2 B5 Shadow Lab and performance API tests
+        run: |
+          python -m pytest -v tests/test_day2_shadow_lab_api.py
 
       - name: Run PostgreSQL role separation tests
         run: |

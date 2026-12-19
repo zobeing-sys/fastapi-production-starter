@@ -1,4 +1,4 @@
-"""Shadow API v1, batches B2 and B3 (contract 3.1, 3.2, 3.4-3.7 and 3.10).
+"""Shadow API v1, batches B2-B5 (contract 3.1-3.10).
 
 Mounted only when SHADOW_API_ENABLED is true, which settings refuse in
 production. No route here evaluates a decision, opens a position (simulated or
@@ -32,7 +32,6 @@ from app.core.shadow_api import (
     ShadowApiError,
     ShadowOwner,
     ShadowRoute,
-    iso_utc,
     not_found,
     success_response,
 )
@@ -42,13 +41,19 @@ from app.decision.capital import (
     UnapprovedCapitalConfiguration,
 )
 from app.decision.capital_store import (
-    current_capital_configuration,
     insert_capital_configuration,
 )
 from app.decision.policy import CapitalPolicy
-from app.decision.versions import RISK_POLICY_VERSION
 from app.services.audit_journal import record_audit
 from app.services.shadow_api_requests import DuplicateRequestConflict, run_idempotent
+from app.services.shadow_lab import (
+    CachedMarket,
+    InvalidWindow,
+    capital_data,
+    lab_summary,
+    parse_window,
+    performance_report,
+)
 from app.services.shadow_opportunities import (
     InvalidOpportunityQuery,
     list_opportunities,
@@ -148,46 +153,10 @@ def _conflict() -> ShadowApiError:
 # --------------------------------------------------------------------------
 
 
-def _capital_data(connection, owner_id: str) -> dict[str, Any] | None:
-    current = current_capital_configuration(connection, owner_id)
-    if current is None:
-        return None
-    configuration_id, capital = current
-    effective_from = connection.execute(
-        text("SELECT effective_from FROM capital_configurations WHERE id = :id"),
-        {"id": configuration_id},
-    ).scalar_one()
-    policy = CapitalPolicy()
-    return {
-        "configuration_id": str(configuration_id),
-        "authorized_trading_capital": str(capital.authorized_trading_capital),
-        "allocation_mode": capital.allocation_mode,
-        "allocation_units": capital.allocation_units,
-        "base_unit": str(capital.base_unit),
-        "management_reserve": str(capital.management_reserve),
-        "normal_capacity": str(capital.normal_capacity),
-        "auto_fallback_maximum": str(capital.fallback_maximum),
-        "max_simultaneous_positions": capital.max_positions,
-        "auto_profile": capital.auto_profile,
-        "reserve_auto_use": capital.reserve_auto_use,
-        "capital_policy_version": capital.capital_policy_version,
-        "risk_policy_version": RISK_POLICY_VERSION,
-        "effective_from": iso_utc(effective_from),
-        "allowed_allocation_options": [
-            {
-                "allocation_mode": mode,
-                "allocation_units": units,
-                "default": mode == policy.default_allocation_mode,
-            }
-            for mode, units in policy.allocation_units
-        ],
-    }
-
-
 @router.get("/capital-configuration")
 def get_capital_configuration(request: Request, owner_id: ShadowOwner):
     with request.app.state.engine.connect() as connection:
-        return success_response(connection, _capital_data(connection, owner_id))
+        return success_response(connection, capital_data(connection, owner_id))
 
 
 @router.post("/capital-configuration")
@@ -217,11 +186,11 @@ def _save_capital(request: Request, owner_id: str, body: CapitalConfigurationBod
     with request.app.state.engine.begin() as connection:
 
         def save() -> dict[str, Any]:
-            before = _capital_data(connection, owner_id)
+            before = capital_data(connection, owner_id)
             insert_capital_configuration(
                 connection, owner_id, config, actor=f"user:{owner_id}"
             )
-            data = _capital_data(connection, owner_id)
+            data = capital_data(connection, owner_id)
             record_audit(
                 connection,
                 action=SHADOW_CAPITAL_CONFIGURED,
@@ -494,4 +463,53 @@ def get_position(position_id: str, request: Request, owner_id: ShadowOwner):
             data = position_data(connection, owner_id, identifier)
         except PositionNotFound:
             raise not_found() from None
+        return success_response(connection, data)
+
+
+# --------------------------------------------------------------------------
+# 3.3 Shadow Lab summary and 3.9 Shadow performance (B5)
+# --------------------------------------------------------------------------
+
+
+def _health_provider(request: Request):
+    provider = getattr(request.app.state, "shadow_health_provider", None)
+    if provider is None:
+        from app.decision.pipeline import default_health
+
+        provider = default_health
+    return provider
+
+
+def _market_provider(request: Request):
+    provider = getattr(request.app.state, "shadow_market_provider", None)
+    if provider is None:
+        from app.services.market_snapshot import fetch_market_snapshot
+
+        provider = request.app.state.shadow_market_provider = CachedMarket(
+            fetch_market_snapshot)
+    return provider
+
+
+@router.get("/lab/summary")
+def get_lab_summary(request: Request, owner_id: ShadowOwner):
+    with request.app.state.engine.connect() as connection:
+        now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+        data = lab_summary(connection, owner_id, now,
+                           health_provider=_health_provider(request),
+                           market_provider=_market_provider(request))
+        return success_response(connection, data)
+
+
+@router.get("/performance")
+def get_performance(request: Request, owner_id: ShadowOwner):
+    try:
+        window = parse_window(request.query_params.multi_items())
+    except InvalidWindow:
+        raise ShadowApiError(
+            422, "VALIDATION_ERROR", "Invalid query parameter: window."
+        ) from None
+    with request.app.state.engine.connect() as connection:
+        now = connection.execute(text("SELECT clock_timestamp()")).scalar_one()
+        data = performance_report(connection, owner_id, now, window,
+                                  market_provider=_market_provider(request))
         return success_response(connection, data)
