@@ -16,6 +16,7 @@ from sqlalchemy import text
 from app.decision.capital_store import insert_capital_configuration
 from app.decision.evidence import MarketSnapshot
 from app.decision.intents import EngineVerdict, persist_decision_once
+from app.decision.pending import process_pending
 from app.decision.pipeline import run_pass
 from app.decision.risk_engine import RiskInput, evaluate
 from app.decision.scoring_policy import ScoringPolicy
@@ -223,6 +224,72 @@ class World:
         }
         return run_pass(self.engine, **options)
 
+    def pending(self, **overrides):
+        """One pass of the Pending Entry timer (watch, revalidate, expire)."""
+        options = {
+            "owner_id": self.owner, "follow_owner": "primary",
+            "market_provider": self.market,
+            "health_provider": lambda connection, now: self.health, **overrides,
+        }
+        return process_pending(self.engine, **options)
+
+    def entry(self, event_id):
+        """The Pending Entry created by the primary OPEN decision of an event."""
+        with self.engine.connect() as connection:
+            return connection.execute(text("""
+                SELECT p.* FROM shadow_pending_entries p
+                WHERE p.source_event_id = :e AND p.owner_id = :o
+            """), {"e": event_id, "o": self.owner}).one_or_none()
+
+    def entry_events(self, entry_id):
+        with self.engine.connect() as connection:
+            return connection.execute(text("""
+                SELECT * FROM shadow_pending_entry_events
+                WHERE pending_entry_id = :p ORDER BY sequence
+            """), {"p": entry_id}).all()
+
+    def entry_status(self, event_id):
+        entry = self.entry(event_id)
+        terminal = [e for e in self.entry_events(entry.pending_entry_id)
+                    if e.status != "USER_OVERRIDE_RECEIVED"]
+        return terminal[0].status if terminal else None
+
+    def override(self, event_id, *, choice="BASE_UNIT", preset=None, amount=None,
+                 execute_now=True, request_id=None):
+        from app.services.shadow_pending_entries import (
+            OverrideRequest,
+            record_user_override,
+        )
+        entry = self.entry(event_id)
+        with self.engine.begin() as connection:
+            return record_user_override(
+                connection, owner_id=self.owner,
+                pending_entry_id=entry.pending_entry_id,
+                request=OverrideRequest(
+                    request_id or uuid4(), choice, preset,
+                    None if amount is None else D(amount), execute_now))
+
+    def expire_timer(self, event_id, seconds=61):
+        """TEST ONLY: move the timer into the past (bypasses append-only)."""
+        with self.engine.begin() as connection:
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
+            connection.execute(text("""
+                UPDATE shadow_pending_entries
+                SET timer_started_at = timer_started_at - make_interval(secs => :s),
+                    timer_expires_at = timer_expires_at - make_interval(secs => :s)
+                WHERE source_event_id = :e AND owner_id = :o
+            """), {"s": seconds, "e": event_id, "o": self.owner})
+
+    def revalidation(self, event_id):
+        """The child execution intent written at T+60, if any."""
+        with self.engine.connect() as connection:
+            return connection.execute(text("""
+                SELECT c.* FROM execution_intents c
+                JOIN execution_intents p
+                  ON p.execution_intent_id = c.parent_intent_id
+                WHERE p.source_event_id = :e
+            """), {"e": event_id}).one_or_none()
+
     def scalar(self, sql, **params):
         with self.engine.connect() as connection:
             return connection.execute(text(sql), params).scalar_one()
@@ -233,6 +300,7 @@ class World:
                 SELECT i.* FROM execution_intents i
                 JOIN capital_configurations c ON c.id = i.capital_configuration_id
                 WHERE c.owner_id = :o AND i.asset <> 'OLD'
+                  AND i.parent_intent_id IS NULL
                   AND (CAST(:e AS uuid) IS NULL OR i.source_event_id = :e)
                 ORDER BY i.decision_sequence
             """), {"o": self.owner, "e": event_id}).all()
@@ -243,10 +311,15 @@ class World:
         return rows[0]
 
     def open_position(self, wallet, asset, side="LONG"):
+        """An accepted OPEN executed at one Base Unit (owner: execute now)."""
         event_id = self.event(wallet, asset, "OPEN", side=side)
         self.run()
         row = self.decision(event_id)
         assert row.decision_outcome == "ACCEPTED", row.decision_detail
+        self.override(event_id)
+        self.pending()
+        assert self.entry_status(event_id) == "EXECUTED_SHADOW", (
+            self.entry_events(self.entry(event_id).pending_entry_id))
         return row
 
     def pause(self, wallet, paused=True):
@@ -272,6 +345,14 @@ class World:
                     JOIN capital_configurations c ON c.id = i.capital_configuration_id
                     WHERE c.owner_id = :o)
             """), {"o": self.owner})
+            connection.execute(text("""
+                DELETE FROM audit_events WHERE target IN (
+                    SELECT 'pending_entry:' || pending_entry_id
+                    FROM shadow_pending_entries WHERE owner_id = :o)
+            """), {"o": self.owner})
+            for table in ("shadow_pending_entry_events", "shadow_pending_entries"):
+                connection.execute(text(
+                    f"DELETE FROM {table} WHERE owner_id = :o"), {"o": self.owner})
             connection.execute(text("""
                 DELETE FROM execution_intents WHERE capital_configuration_id IN (
                     SELECT id FROM capital_configurations WHERE owner_id = :o)

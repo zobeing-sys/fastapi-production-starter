@@ -69,6 +69,9 @@ def _decode_cursor(value: str) -> int:
     return int(match[1])
 
 
+decode_cursor = _decode_cursor  # shared by the pending entries list (3.4)
+
+
 def parse_query(items: list[tuple[str, str]]) -> OpportunityQuery:
     """Strict. An empty value means "no filter"; unknown names are ignored."""
     values: dict[str, str] = {}

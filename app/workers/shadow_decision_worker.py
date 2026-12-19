@@ -7,6 +7,9 @@ production. One process at a time owns the advisory lock.
     python -m app.workers.shadow_decision_worker --once
     python -m app.workers.shadow_decision_worker
 
+Each pass decides new source events, then checks, revalidates or expires the
+active Pending Entries (60-second timer, batch B3).
+
 It writes Shadow decisions only. NO TRADING. NO SIGNING. NO ORDERS.
 """
 
@@ -23,6 +26,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import Settings, get_settings
 from app.core.reference_clock import calibrate
 from app.db.session import create_engine_from_settings
+from app.decision.pending import process_pending
 from app.decision.pipeline import PassResult, run_pass
 from app.services.market_snapshot import fetch_market_snapshot
 from app.services.rate_limit_priority import configure_rate_limit_store
@@ -41,12 +45,29 @@ def run_once(
     engine, settings: Settings, *, market_provider=fetch_market_snapshot
 ) -> PassResult:
     owner = settings.shadow_primary_owner_id
-    return run_pass(
+    follow_owner = follow_owner_for(owner, owner)
+    result = run_pass(
         engine,
         owner_id=owner,
-        follow_owner=follow_owner_for(owner, owner),
+        follow_owner=follow_owner,
         market_provider=market_provider,
     )
+    # After the decisions, so exits and closes are recorded first.
+    pending = process_pending(
+        engine,
+        owner_id=owner,
+        follow_owner=follow_owner,
+        market_provider=market_provider,
+    )
+    if pending.executed or pending.canceled or pending.expired or pending.failed:
+        LOG.info(
+            "Pending entries executed=%d canceled=%d expired=%d failed=%d",
+            pending.executed,
+            pending.canceled,
+            pending.expired,
+            len(pending.failed),
+        )
+    return result
 
 
 def consume(engine, settings: Settings, stop: threading.Event, *, once=False) -> None:

@@ -41,9 +41,12 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # 0018 (Day-1 final compliance), 0019 (discovery/lifecycle audit) and
     # 0020 (Day-1 reliability), 0021 (recovery gap), 0022 (asset risk
     # evidence), 0023 (signed asset risk certification) 0024 (Day-2 B1
-    # foundations), 0025 (Shadow API foundations) and 0026 (Shadow decision
-    # pipeline); one head only.
-    assert script.get_heads() == ["0026_shadow_decision_pipeline"]
+    # foundations), 0025 (Shadow API foundations), 0026 (Shadow decision
+    # pipeline) and 0027 (Shadow pending entries); one head only.
+    assert script.get_heads() == ["0027_shadow_pending_entries"]
+    assert script.get_revision("0027_shadow_pending_entries").down_revision == (
+        "0026_shadow_decision_pipeline"
+    )
     assert script.get_revision("0026_shadow_decision_pipeline").down_revision == (
         "0025_shadow_api_foundations"
     )

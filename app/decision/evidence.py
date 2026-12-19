@@ -82,6 +82,27 @@ def decision_start(connection, owner_id: str) -> datetime | None:
     ).scalar_one()
 
 
+_EVENT_COLUMNS = """
+    e.id, e.trader_candidate_id AS candidate_id,
+    lower(e.wallet_address) AS wallet, e.asset, e.event_type,
+    e.previous_side, e.current_side, e.previous_size, e.current_size,
+    e.previous_entry_price, e.current_entry_price, e.detected_price,
+    e.source_event_at,
+    GREATEST(e.observed_at, e.created_at) AS detected_at,
+    e.processing_status,
+    e.source_normalization_version AS normalization_version
+"""
+
+
+def source_event(connection, event_id: UUID) -> SourceEvent:
+    """One stored source event (a Pending Entry revalidates its own event)."""
+    row = connection.execute(
+        text(f"SELECT {_EVENT_COLUMNS} FROM trader_position_events e WHERE e.id = :id"),
+        {"id": event_id},
+    ).mappings().one()
+    return SourceEvent(**row)
+
+
 def pending_parts(connection, owner_id: str, since: datetime) -> list[Part]:
     """Every source event without all its primary decisions, oldest first.
 
@@ -90,15 +111,8 @@ def pending_parts(connection, owner_id: str, since: datetime) -> list[Part]:
     the exits of a projected position are still recorded.
     """
     rows = connection.execute(
-        text("""
-            SELECT e.id, e.trader_candidate_id AS candidate_id,
-                   lower(e.wallet_address) AS wallet, e.asset, e.event_type,
-                   e.previous_side, e.current_side, e.previous_size, e.current_size,
-                   e.previous_entry_price, e.current_entry_price, e.detected_price,
-                   e.source_event_at,
-                   GREATEST(e.observed_at, e.created_at) AS detected_at,
-                   e.processing_status,
-                   e.source_normalization_version AS normalization_version,
+        text(f"""
+            SELECT {_EVENT_COLUMNS},
                    ARRAY(
                        SELECT i.normalized_event_type FROM execution_intents i
                        WHERE i.source_event_id = e.id AND i.parent_intent_id IS NULL
@@ -238,12 +252,24 @@ class Attribution:
         return move if self.direction == "LONG" else -move
 
 
+@dataclass(frozen=True)
+class PendingHold:
+    """An active Pending Entry (B3). It holds capacity and a position slot
+    until it is executed or canceled, but it is not a position: it has no
+    P&L and nothing to exit."""
+
+    pending_entry_id: UUID | None
+    direction: str
+    notional: Decimal
+
+
 @dataclass
 class Exposure:
     """Mutable during one pass, so each acceptance counts for the next one."""
 
     positions: dict[tuple[str, str], Attribution] = field(default_factory=dict)
     realized_today: Decimal | None = ZERO  # None: an exit had no known price
+    pending: dict[tuple[str, str], PendingHold] = field(default_factory=dict)
 
     def gross(self, asset: str | None = None) -> Decimal:
         return sum(
@@ -251,10 +277,29 @@ class Exposure:
             ZERO,
         )
 
-    def others_on(self, wallet: str, asset: str) -> list[Attribution]:
+    def reserved(self, asset: str | None = None) -> Decimal:
+        return sum(
+            (p.notional for (_, a), p in self.pending.items() if asset in (None, a)),
+            ZERO,
+        )
+
+    def slots(self) -> int:
+        """Positions plus active pending entries (max simultaneous positions)."""
+        return len(self.positions) + len(self.pending)
+
+    def others_on(
+        self, wallet: str, asset: str
+    ) -> list[Attribution | PendingHold]:
         return [
-            p for (w, a), p in self.positions.items() if a == asset and w != wallet
+            p
+            for (w, a), p in (*self.positions.items(), *self.pending.items())
+            if a == asset and w != wallet
         ]
+
+    def without_pending(self, key: tuple[str, str]) -> Exposure:
+        """A copy without one pending entry: what it is revalidated against."""
+        pending = {k: v for k, v in self.pending.items() if k != key}
+        return replace(self, positions=dict(self.positions), pending=pending)
 
     def daily_loss(self, market: MarketSnapshot | None) -> Decimal | None:
         """Loss of the UTC day, or None when any part of it is unknown.
@@ -310,7 +355,26 @@ def load_exposure(connection, owner_id: str, now: datetime) -> Exposure:
         """),
         {"owner": owner_id, "day": day},
     ).one()
-    return Exposure(positions, None if unknown else realized)
+    pending = {
+        (row.source_wallet, row.asset): PendingHold(
+            row.pending_entry_id, row.direction, row.reserved_notional
+        )
+        for row in connection.execute(
+            text("""
+                SELECT p.pending_entry_id, p.source_wallet, p.asset, p.direction,
+                       p.reserved_notional
+                FROM shadow_pending_entries p
+                WHERE p.owner_id = :owner
+                  AND NOT EXISTS (
+                      SELECT 1 FROM shadow_pending_entry_events t
+                      WHERE t.pending_entry_id = p.pending_entry_id
+                        AND t.status <> 'USER_OVERRIDE_RECEIVED'
+                  )
+            """),
+            {"owner": owner_id},
+        )
+    }
+    return Exposure(positions, None if unknown else realized, pending)
 
 
 # --------------------------------------------------------------------------
@@ -473,7 +537,9 @@ def source_side(connection, candidate_id: UUID, asset: str) -> str | None:
 
 
 def caution_position_count(connection, exposure: Exposure, prefix: str) -> int:
-    markets = [prefix + asset for _, asset in exposure.positions]
+    markets = [
+        prefix + asset for _, asset in (*exposure.positions, *exposure.pending)
+    ]
     caution = set(
         connection.execute(
             text(

@@ -14,8 +14,13 @@ Order. Events of one trader and asset are decided strictly in source order. A
 REVERSAL is a FULL_CLOSE followed by an OPEN. Exits are never blocked, and a
 failing entry never delays a later exit.
 
-There is no executor yet (batch B4): accepted decisions are projected as Shadow
-positions at the sized entry price, without fees or slippage.
+An accepted NEW OPEN does not open anything: it becomes a durable Pending
+Entry with a server-side 60-second timer (batch B3, ``app.decision.pending``).
+Only its T+60 revalidation can open the position. An accepted INCREASE, REDUCE
+or FULL_CLOSE mirrors at once.
+
+There is no executor yet (batch B4): executed entries and mirrored changes are
+projected as Shadow positions at the sized price, without fees or slippage.
 """
 
 from __future__ import annotations
@@ -36,7 +41,13 @@ from app.decision import reasons as R
 from app.decision.capital import CapitalSnapshot
 from app.decision.capital_store import current_capital_configuration
 from app.decision.entry_quality import classify
-from app.decision.evidence import Attribution, Exposure, MarketSnapshot, Part
+from app.decision.evidence import (
+    Attribution,
+    Exposure,
+    MarketSnapshot,
+    Part,
+    PendingHold,
+)
 from app.decision.intents import EngineVerdict, persist_decision_once
 from app.decision.order_sizing import (
     ACCEPTED,
@@ -48,6 +59,7 @@ from app.decision.order_sizing import (
     normalize,
     reduce_plan,
 )
+from app.decision.pending_store import create_pending_entry
 from app.decision.policy import RISK_REDUCING_ACTIONS
 from app.decision.risk_engine import BLOCK, RiskInput, RiskResult, evaluate
 from app.decision.scoring import (
@@ -230,7 +242,10 @@ def _gather(
     health: dict,
     exposure: Exposure,
     policy: ScoringPolicy,
+    scored: bool = True,
 ) -> Candidate:
+    """All evidence for one OPEN or INCREASE. ``scored=False`` (the T+60
+    revalidation) skips the trader scores, which Section 35 does not refresh."""
     event, direction = part.event, part.direction
     if direction is None:
         raise ValueError("Source event has no side")
@@ -277,7 +292,7 @@ def _gather(
         blockers.append(R.SOURCE_POSITION_CHANGED)
 
     trader_result = copyable = fits = None
-    if part.action == "OPEN":  # scores never apply to an INCREASE
+    if part.action == "OPEN" and scored:  # scores never apply to an INCREASE
         trader_result = trader_score(
             E.metrics_snapshots(connection, event.candidate_id, now, policy),
             now,
@@ -322,8 +337,17 @@ def evaluate_candidate(
     exposure: Exposure,
     market: MarketSnapshot | None,
     policy: ScoringPolicy,
+    *,
+    target: Decimal | None = None,
+    sizing_source: str = "BASE_UNIT",
+    scored: bool = True,
 ) -> Evaluation:
-    """Pure. Blockers first; scores only decide among what they let through."""
+    """Pure. Blockers first; scores only decide among what they let through.
+
+    The T+60 revalidation passes its own ``target`` and ``sizing_source`` and
+    ``scored=False``: the entry was already selected, so it is not scored or
+    ranked again, but every safety check runs on current evidence.
+    """
     part, capital = candidate.part, candidate.capital
     wallet, asset = part.chain
     mapped = exposure.positions.get(part.chain)
@@ -331,9 +355,11 @@ def evaluate_candidate(
     reasons = set(candidate.blockers)
 
     if part.action == "OPEN":
-        target = capital.base_unit
+        target = capital.base_unit if target is None else target
         if mapped is not None:
             reasons.add(R.MAPPED_POSITION_EXISTS)
+        if part.chain in exposure.pending:
+            reasons.add(R.PENDING_ENTRY_EXISTS)
     elif mapped is None or mapped.direction != candidate.direction:
         target = ZERO
         reasons.add(R.NO_MAPPED_POSITION)
@@ -349,9 +375,11 @@ def evaluate_candidate(
             capital=capital,
             action=part.action,
             target_notional=target,
+            sizing_source=sizing_source,
             open_gross_notional=exposure.gross(),
-            asset_gross_notional=exposure.gross(asset),
-            open_positions=len(exposure.positions),
+            pending_reserved_notional=exposure.reserved(),
+            asset_gross_notional=exposure.gross(asset) + exposure.reserved(asset),
+            open_positions=exposure.slots(),
             traders_on_asset=len(others),
             daily_simulated_loss=daily_loss or ZERO,
             event_age_seconds=candidate.age,
@@ -377,7 +405,7 @@ def evaluate_candidate(
 
     quality = score = None
     misses: list[str] = []
-    if part.action == "OPEN":
+    if part.action == "OPEN" and scored:
         quality = copy_quality(
             candidate.trader,
             candidate.copyable,
@@ -475,20 +503,75 @@ def _persist_new_risk(
     exposure: Exposure,
     policy: ScoringPolicy,
     rank: int | None = None,
+    *,
+    owner_id: str,
 ) -> str:
     part, gate = candidate.part, candidate.gate
     before = exposure.positions.get(part.chain)
     reject_code = R.stored_code(evaluation.reasons)
     after = before
-    if reject_code is None:
-        order = evaluation.sized
-        after = (
-            before.added(order.size, order.notional)
-            if before
-            else Attribution(
-                candidate.direction, order.size, order.notional, order.price
-            )
+    # An accepted OPEN opens nothing yet: it becomes a Pending Entry (B3).
+    pending = reject_code is None and part.action == "OPEN"
+    if reject_code is None and not pending:
+        after = opened(candidate, evaluation, before)
+    fields, live_reasons = new_risk_fields(
+        candidate, evaluation, policy, rank=rank, before=before, after=after
+    )
+    fields["decision_detail"]["pending_entry"] = pending
+    intent_id, created = persist_decision_once(
+        connection,
+        fields,
+        evaluation.risk,
+        evaluation.sized,
+        EngineVerdict(policy, reject_code, live_reasons),
+    )
+    if not created:
+        return ALREADY_DECIDED
+    exposure.apply(part.chain, after)
+    if pending:
+        entry_id = create_pending_entry(
+            connection,
+            owner_id=owner_id,
+            execution_intent_id=intent_id,
+            part=part,
+            direction=candidate.direction,
+            now=candidate.now,
+            capital=candidate.capital,
+            reserved_notional=evaluation.sized.notional,
+            asset_authorization_state=gate.get("authorization_state"),
+            asset_risk_state=candidate.asset_risk_state,
+            signal_status=candidate.signal_status,
+            entry_quality=candidate.entry_quality,
+            risk_result=evaluation.risk.result,
+            event_age_seconds=candidate.age,
         )
+        exposure.pending[part.chain] = PendingHold(
+            entry_id, candidate.direction, evaluation.sized.notional
+        )
+    return "REJECTED" if reject_code else "ACCEPTED"
+
+
+def opened(
+    candidate: Candidate, evaluation: Evaluation, before: Attribution | None
+) -> Attribution:
+    """The projected position after an accepted, sized order."""
+    order = evaluation.sized
+    if before is not None:
+        return before.added(order.size, order.notional)
+    return Attribution(candidate.direction, order.size, order.notional, order.price)
+
+
+def new_risk_fields(
+    candidate: Candidate,
+    evaluation: Evaluation,
+    policy: ScoringPolicy,
+    *,
+    rank: int | None,
+    before: Attribution | None,
+    after: Attribution | None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Execution intent fields for an OPEN or INCREASE, and live reasons."""
+    part, gate = candidate.part, candidate.gate
     live_reasons = []
     if not gate.get("live_eligible"):
         live_reasons.append(R.LIVE_INELIGIBLE_ASSET)
@@ -539,17 +622,7 @@ def _persist_new_risk(
             "attribution": _attribution(before, after),
         },
     }
-    _, created = persist_decision_once(
-        connection,
-        fields,
-        evaluation.risk,
-        evaluation.sized,
-        EngineVerdict(policy, reject_code, tuple(live_reasons)),
-    )
-    if not created:
-        return ALREADY_DECIDED
-    exposure.apply(part.chain, after)
-    return "REJECTED" if reject_code else "ACCEPTED"
+    return fields, tuple(live_reasons)
 
 
 def _decide_exit(
@@ -793,6 +866,7 @@ class _Pass:
                         evaluate_candidate(candidate, exposure, market, self.policy),
                         exposure,
                         self.policy,
+                        owner_id=self.owner_id,
                     )
         except Exception as exc:
             self._fail(part, exc)
@@ -850,6 +924,7 @@ class _Pass:
                             exposure,
                             self.policy,
                             rank if evaluation.score is not None else None,
+                            owner_id=self.owner_id,
                         )
                 except Exception as exc:
                     failures.append((candidate.part, exc))

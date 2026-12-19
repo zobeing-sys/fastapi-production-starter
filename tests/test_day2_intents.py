@@ -243,7 +243,8 @@ def test_intent_update_delete_truncate_rejected(engine, setup) -> None:
     for statement in (
         "UPDATE execution_intents SET asset = 'ETH' WHERE execution_intent_id = :id",
         "DELETE FROM execution_intents WHERE execution_intent_id = :id",
-        "TRUNCATE execution_intents",
+        # CASCADE: B3 tables reference execution_intents; the trigger must still refuse.
+        "TRUNCATE execution_intents CASCADE",
     ):
         with (
             engine.begin() as connection,
