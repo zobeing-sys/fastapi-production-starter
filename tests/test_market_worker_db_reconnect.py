@@ -136,27 +136,61 @@ def test_supervise_fails_at_startup_when_database_never_reachable(monkeypatch):
         asyncio.run(run())
 
 
-def test_supervise_stands_down_if_another_worker_took_the_lock(monkeypatch):
+def test_supervise_waits_as_standby_while_another_worker_holds_the_lock(
+    monkeypatch,
+):
+    """Rolling deploy: the old container still holds the lock at startup."""
     monkeypatch.setattr(worker, "DB_RETRY_MIN_SECONDS", 0.01)
-    steps = iter(["ok", worker.LockBusy("held elsewhere")])
+    monkeypatch.setattr(worker, "DB_RETRY_MAX_SECONDS", 0.02)
+    steps = iter([worker.LockBusy("old container"),
+                  worker.LockBusy("old container"), "ok"])
+    runs = []
 
     def fake_acquire(_engine):
         step = next(steps)
         if isinstance(step, Exception):
             raise step
-        return _BrokenConnection(None), 7
+        return _BrokenConnection(None), 9
 
-    async def fake_monitor(*_args):
-        raise worker.DatabaseUnavailable("AdminShutdown")
+    async def fake_monitor(_engine, _conn, pid, stop):
+        runs.append(pid)
+        stop.set()
 
     monkeypatch.setattr(worker, "acquire_lock", fake_acquire)
     monkeypatch.setattr(worker, "monitor", fake_monitor)
+    held = {"acquired": False}
 
     async def run():
-        await worker.supervise(None, asyncio.Event(), {"acquired": False})
+        await worker.supervise(None, asyncio.Event(), held)
 
-    with pytest.raises(worker.LockBusy):
-        asyncio.run(run())
+    asyncio.run(run())
+    assert runs == [9] and held["acquired"] is True
+
+
+def test_standby_never_monitors_and_stops_on_signal(monkeypatch):
+    monkeypatch.setattr(worker, "DB_RETRY_MIN_SECONDS", 0.01)
+    monkeypatch.setattr(worker, "DB_RETRY_MAX_SECONDS", 0.02)
+    attempts = []
+
+    def fake_acquire(_engine):
+        attempts.append(1)
+        if len(attempts) == 3:
+            stop.set()
+        raise worker.LockBusy("held elsewhere")
+
+    async def fake_monitor(*_args):
+        raise AssertionError("a standby worker must not monitor")
+
+    monkeypatch.setattr(worker, "acquire_lock", fake_acquire)
+    monkeypatch.setattr(worker, "monitor", fake_monitor)
+    stop = asyncio.Event()
+    held = {"acquired": False}
+
+    async def run():
+        await worker.supervise(None, stop, held)
+
+    asyncio.run(run())
+    assert len(attempts) == 3 and held["acquired"] is False
 
 
 def test_real_postgres_session_kill_reacquires_lock(migrated_postgres, monkeypatch):
