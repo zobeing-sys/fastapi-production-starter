@@ -247,3 +247,64 @@ STOP. Not done, by instruction:
 - no Testnet Agent Wallet order;
 - Mainnet not enabled;
 - no funds moved or withdrawn.
+
+## 12. Rerun after the Prompt 2 runtime campaign (2026-12-20)
+
+Evidence: [Prompt 2 runtime campaign results](prompt2-runtime-campaign-2026-12-20.md). It ran on Railway production with one real public wallet. Steps 2 to 4 are level 4 evidence, and the snapshots are level 3.
+
+### Blocker 2 (CI): cleared
+
+The whole stack (#29 to #39) is on `main`, and CI "Ruff, migrations, and pytest" is green on `main`.
+
+### Blocker 1 (Day-1 controls): partly cleared
+
+- **Operational controls: PASS, with runtime evidence.** This covers 2C-01, 2C-03, 2C-11, 2C-12, 2E-07, 2E-08, 2E-10, 2E-11, 2E-12, 2E-13 and the release lifecycle.
+- **Global rules held:**
+  - no duplicate source event;
+  - `state_version` only moved forward;
+  - never `healthy` before a fresh `VERIFIED` reconciliation;
+  - trading stayed disabled.
+- **Base44 UI checks: PARTIAL.**
+  - The Traders and Watchlist screens match the backend at the same moment: followed, ACTIVE, RELEASING, RELEASED, slot counters.
+  - The Infrastructure page does not. It shows PostgreSQL and WebSocket as UNAVAILABLE while `/health/trading` reports `CONNECTED` (campaign defect D5), and it does not show the worker state.
+  - The "health recovered" screenshots (5 and 7) could therefore not show a correct state.
+
+#52 moves from UNVERIFIED to PARTIAL. #53 moves from UNVERIFIED to PASS.
+
+### Updated evidence summary
+
+| Count | Value |
+|---|---|
+| Total critical controls | 53 |
+| PASS | 52 |
+| PARTIAL | 1 (#52, Base44 Infrastructure page) |
+| FAIL | 0 |
+| UNVERIFIED | 0 |
+| Level 3 evidence | Runtime snapshots of the campaign, plus CI on `main` |
+| Level 4 evidence | Controlled failure injection on Railway (worker kill, PostgreSQL restart, backend restart) |
+
+**DAY-2 COMPLIANCE: 99.1 %** (52 PASS + 0.5 for 1 PARTIAL, out of 53).
+
+### Updated verdict
+
+**PROMPT 4 READINESS = CONDITIONAL_GO**
+
+- **Met:**
+  - no critical FAIL;
+  - no critical UNVERIFIED;
+  - Shadow isolation proven;
+  - no exchange execution and no funds;
+  - every operational behaviour has runtime evidence.
+- **Not met:** "Base44 screens show the same state as the backend" is still false for the health screen. That is the screen an operator relies on before Testnet. It is not declared GO while that screen is false.
+
+#### Remaining blocker: Base44 Infrastructure page contradicts the backend
+
+- **Why:** an operator who reads the Infrastructure page sees PostgreSQL and WebSocket as UNAVAILABLE while they are CONNECTED, and sees no worker state. A false-status screen is not acceptable before Testnet orders.
+- **Exact required correction (Base44, done by the product owner):** in `src/lib/infra-probe.server.js`:
+  - compare `database_status` and `websocket_status` case-insensitively, so that `CONNECTED` maps to CONNECTED;
+  - show `watchdog_status`, `source_state_status`, `reconciliation_status` and the overall `status` from `/health/trading` as backend-reported rows.
+  - No backend change is needed.
+- **Required retest:** open the Infrastructure page while `/health/trading` reports `healthy`, then while it reports `degraded` (for example, no monitored wallet).
+- **Required evidence:** two timestamped screenshots of the Infrastructure page whose values match the collector snapshot taken in the same minute.
+
+Recommended before the first Testnet order, though not blocking: campaign defect D1. `just-strength` and the position worker should roll back and reconnect on a database disconnect instead of crashing (`PendingRollbackError`).
