@@ -152,7 +152,7 @@ The operator was retaking screenshot 2 (the consent dialog) and confirmed the di
 | D2 | Low | `trader_position_monitor_states.last_reconciliation_at` is written only by the backfill path. Continuous reconciliations do not update it, so it looks stale (09:26:12) even though reconciliations happen every ~10 s. |
 | D3 | Medium | Activation writes no audit event of its own. Only `WATCHLIST_SLOT_REQUESTED` exists. |
 | D4 | Low | Backfill reconstruction: `entry_price_matches false`, while exposure matches. |
-| D5 | Medium (Base44) | The Infrastructure page shows PostgreSQL and WebSocket as UNAVAILABLE while the backend reports CONNECTED, and it does not show the worker state. |
+| D5 | Medium (Base44) | The Infrastructure page shows PostgreSQL and WebSocket as UNAVAILABLE while the backend reports CONNECTED, and it does not show the worker state. Cause: `src/lib/infra-probe.server.js` compares `database_status` and `websocket_status` case-sensitively against `["ok","connected","healthy"]`, but the backend sends `CONNECTED` in upper case. It also never reads `watchdog_status`. |
 | D6 | Low (Base44) | After STOP MONITORING, the "Removal sent" banner says the backend did not report a lifecycle state, although the row turns RELEASED. The slot counters were correct after a refresh. |
 | D7 | Resolved | The Base44 secret `BACKEND_BASE_URL` pointed elsewhere. The operator fixed it before step 0. |
 
