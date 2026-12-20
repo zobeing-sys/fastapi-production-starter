@@ -96,6 +96,10 @@ class Settings(BaseSettings):
     # Empty means unmapped: /shadow/traders fails closed.
     shadow_primary_owner_id: str = Field(default="", max_length=50)
 
+    # service_health probe rows older than this are purged by the position
+    # worker watchdog (the latest row of each service is always kept).
+    service_health_retention_hours: int = Field(default=48, ge=1)
+
     cors_origins: str = ""
     port: int = Field(default=8000, gt=0)
 

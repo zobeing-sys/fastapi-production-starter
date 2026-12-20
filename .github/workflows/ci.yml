@@ -197,6 +197,8 @@ jobs:
           python -m ruff check app/services/shadow_traders.py
           python -m ruff check app/decision
           python -m ruff check tests/day2_*.py tests/test_day2_*.py
+          python -m ruff check app/services/service_health_retention.py
+          python -m ruff check tests/test_service_health_retention.py
 
       - name: Apply migrations
         run: |

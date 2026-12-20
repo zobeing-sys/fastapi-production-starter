@@ -14,6 +14,7 @@ from app.core.config import get_settings
 from app.core.reference_clock import db_now, local_clock_evidence, reference_now
 from app.db.session import create_engine_from_settings
 from app.services.clock_health import sync_local_clock_drift
+from app.services.service_health_retention import purge_service_health
 from app.services.service_incidents import (
     global_health_evidence,
     open_or_observe_incident,
@@ -29,6 +30,7 @@ from app.workers.position_monitor_worker import (
 LOG = logging.getLogger("fomocopy.position_watchdog")
 WATCHDOG_ID = "position-worker-watchdog"
 WATCHDOG_INTERVAL_SECONDS = 10
+RETENTION_INTERVAL_SECONDS = 3600
 HEARTBEAT_STALE_SECONDS = 20
 STOP = False
 
@@ -210,15 +212,32 @@ def inspect_and_record(engine) -> dict:
     return result
 
 
+def purge_old_health_rows(engine, retention_hours: int) -> None:
+    """Purge old service_health rows; a failure never stops the watchdog."""
+    try:
+        deleted = purge_service_health(engine, retention_hours=retention_hours)
+        LOG.info(
+            "service_health retention: deleted=%s retention_hours=%s",
+            deleted, retention_hours,
+        )
+    except Exception:
+        LOG.exception("service_health retention purge failed")
+
+
 def run() -> None:
     """Run passive inspection independently of both monitored worker and API."""
     global STOP
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    engine = create_engine_from_settings(get_settings())
+    settings = get_settings()
+    engine = create_engine_from_settings(settings)
+    next_purge = time.monotonic()
     try:
         while not STOP:
+            if time.monotonic() >= next_purge:
+                purge_old_health_rows(engine, settings.service_health_retention_hours)
+                next_purge = time.monotonic() + RETENTION_INTERVAL_SECONDS
             result = inspect_and_record(engine)
             LOG.info("Position worker watchdog state=%s reason=%s", result["state"], result["reason"])
             deadline = time.monotonic() + WATCHDOG_INTERVAL_SECONDS
