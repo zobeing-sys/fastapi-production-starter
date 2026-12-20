@@ -308,3 +308,54 @@ The whole stack (#29 to #39) is on `main`, and CI "Ruff, migrations, and pytest"
 - **Required evidence:** two timestamped screenshots of the Infrastructure page whose values match the collector snapshot taken in the same minute.
 
 Recommended before the first Testnet order, though not blocking: campaign defect D1. `just-strength` and the position worker should roll back and reconnect on a database disconnect instead of crashing (`PendingRollbackError`).
+
+## 13. Final verdict after the Base44 Infrastructure fix (2026-12-20)
+
+The product owner applied the correction in Base44:
+
+- `deriveDependency` now compares statuses case-insensitively;
+- a new read-only "Backend health snapshot" block shows `status`, `watchdog_status`, `source_state_status` and `reconciliation_status` exactly as `/health/trading` reports them.
+
+I read the change back in the Base44 source, read-only. Nothing else was changed.
+
+**Retest.** Three Infrastructure screenshots were checked against the collector snapshots taken at 10:15:28 and 10:20:28 UTC:
+
+| Screenshot (UTC) | Base44 shows | Backend reports |
+|---|---|---|
+| 10:18:45 | PostgreSQL CONNECTED, WebSocket CONNECTED, trading DISABLED | `database_status` CONNECTED, `websocket_status` CONNECTED, `trading` disabled |
+| 10:21:03 | same | same |
+| 10:21:03 (same probe, 277 ms latency; Backend health snapshot block) | `status` degraded, `watchdog_status` CONNECTED, `source_state_status` UNVERIFIED, `reconciliation_status` UNVERIFIED | same values |
+
+- Nansen is shown as STALE (last check 1,617,002 s ago, freshness window 82,800 s). That is the backend's own evidence, not a false status.
+- The page's overall state is INCOMPLETE, never HEALTHY, which is correct while Nansen is stale.
+
+**Result:**
+- Campaign defect D5 is fixed.
+- The Base44 UI check passes: the Traders, Watchlist and Infrastructure screens all match the backend.
+- #52 moves from PARTIAL to PASS.
+
+| Count | Value |
+|---|---|
+| Total critical controls | 53 |
+| PASS | 53 |
+| PARTIAL / FAIL / UNVERIFIED | 0 / 0 / 0 |
+
+**DAY-2 COMPLIANCE: 100 %** (53 ÷ 53).
+
+**PROMPT 4 READINESS = GO**
+
+GO conditions (Section 81):
+
+- no critical FAIL;
+- no critical UNVERIFIED;
+- no security boundary violation;
+- Shadow isolation proven;
+- no exchange execution;
+- no funds moved;
+- every critical operational behaviour supported by runtime evidence (level 3) or controlled failure injection (level 4).
+
+**Carried into Prompt 4 as preconditions for its first Testnet action. They do not block GO.**
+
+- Campaign defect D1: `just-strength` and the position worker must roll back and reconnect on a database disconnect, instead of crashing with `PendingRollbackError`.
+- Nansen evidence is stale: rerun the backend Nansen check before relying on fresh discovery.
+- Minor defects D2, D3, D4 and D6, listed in the campaign report.
