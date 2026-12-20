@@ -46,6 +46,7 @@ from app.models.trader_watchlist import (
 from app.services.audit_journal import (
     MONITORING_CONSENT_REVOKED,
     WATCHLIST_FULL_ATTEMPT,
+    WATCHLIST_MONITORING_ACTIVATED,
     WATCHLIST_SLOT_RELEASED,
     WATCHLIST_SLOT_REQUESTED,
     record_audit,
@@ -781,6 +782,20 @@ def transition_monitoring(
         entry.activated_at = now
         entry.last_heartbeat_at = now
         entry.failure_reason = None
+        record_audit(
+            session,
+            action=WATCHLIST_MONITORING_ACTIVATED,
+            target=wallet,
+            actor_id=WORKER_AUDIT_ACTOR,
+            before={"status": previous, "slot_number": entry.slot_number},
+            after={
+                "status": "ACTIVE",
+                "slot_number": entry.slot_number,
+                "owner_id": owner,
+                "monitoring_authorized": has_monitoring_consent(entry),
+                "trading": "disabled",
+            },
+        )
 
     elif new_status in {"DEGRADED", "FAILED"}:
         entry.failure_reason = failure_reason

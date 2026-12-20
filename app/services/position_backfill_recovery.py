@@ -120,6 +120,24 @@ def _state_from_fills(
     )
 
 
+def _max_entry_price_gap(
+    reconstructed: dict[str, PositionState], source: dict[str, PositionState]
+) -> Decimal | None:
+    """Largest |replayed - venue| / venue entry price over shared assets.
+
+    None when no asset has both entry prices to compare.
+    """
+    gaps = [
+        abs(reconstructed[asset].entry_price - value.entry_price)
+        / abs(value.entry_price)
+        for asset, value in source.items()
+        if asset in reconstructed
+        and value.entry_price
+        and reconstructed[asset].entry_price is not None
+    ]
+    return max(gaps).quantize(Decimal("1e-8")) if gaps else None
+
+
 def _exposure_hash(positions: dict[str, PositionState]) -> str:
     """Hash asset/side/size only (entry price is derived and venue-rounded)."""
     return _position_hash(
@@ -290,11 +308,17 @@ def recover_positions(
     source_hash = _position_hash(current)
     entry_price_matches = reconstructed_hash == source_hash
     exposure_matches = _exposure_hash(positions) == _exposure_hash(current)
+    entry_gap = _max_entry_price_gap(positions, current)
     matches = entry_price_matches if match_entry_price else exposure_matches
     result = {
         "matches_source": matches,
         "exposure_matches": exposure_matches,
         "entry_price_matches": entry_price_matches,
+        # Campaign defect D4: show how far the replayed entry is from the
+        # venue's rounded entry, so a false entry_price_matches can be read.
+        "entry_price_max_relative_gap": (
+            None if entry_gap is None else format(entry_gap, "f")
+        ),
         "match_entry_price": match_entry_price,
         "reconstructed_state_hash": reconstructed_hash,
         "source_state_hash": source_hash,

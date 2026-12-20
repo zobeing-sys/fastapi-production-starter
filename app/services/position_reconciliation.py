@@ -317,6 +317,9 @@ def reconcile_after_gap(
                 "entry_price_matches": recovery.get("reconciliation", {}).get(
                     "entry_price_matches"
                 ),
+                "entry_price_max_relative_gap": recovery.get(
+                    "reconciliation", {}
+                ).get("entry_price_max_relative_gap"),
             },
             checked_at=stamp,
         )
@@ -380,7 +383,17 @@ def record_continuous_reconciliation(
     result: dict,
     checked_at: datetime | None = None,
 ) -> str:
-    """Record a baseline-initialized or continuous snapshot reconciliation."""
+    """Record a baseline-initialized or continuous snapshot reconciliation.
+
+    The wallet's monitor state carries the same timestamp, so
+    ``last_reconciliation_at`` follows every verified reconciliation and not
+    only the backfill path (campaign defect D2).
+    """
+    stamp = checked_at or utc_now()
+    candidate = get_candidate(session, wallet.lower())
+    monitor = get_monitor_state(session, candidate.id) if candidate else None
+    if monitor is not None:
+        monitor.last_reconciliation_at = stamp
     return record_reconciliation(
         session,
         wallet=wallet,
@@ -395,7 +408,7 @@ def record_continuous_reconciliation(
                 else None
             ),
         },
-        checked_at=checked_at,
+        checked_at=stamp,
     )
 
 

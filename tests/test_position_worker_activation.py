@@ -719,3 +719,54 @@ def test_activation_only_reads_public_state(
     assert result["trading"] == "disabled"
     assert fetch.call_count == 1
     assert snapshot_count(factory, wallet) == 0
+
+
+# --- Activation audit (campaign defect D3) ----------------------------------
+
+
+@pytest.mark.integration
+def test_activation_writes_its_own_audit_event(
+    factory,
+    rows,
+    held_worker_lock,
+    monkeypatch,
+):
+    """Activation is audited, not only the slot request."""
+    owner, wallet = rows()
+    monkeypatch.setattr(worker, "fetch_account_snapshot",
+                        Mock(side_effect=lambda w: snapshot_for(w)))
+    worker.activate_one(factory, owner, wallet,
+                        lock_backend_pid=held_worker_lock)
+    with factory() as session:
+        found = session.execute(text("""
+            SELECT actor_id, before_state, after_state FROM audit_events
+            WHERE action = 'WATCHLIST_MONITORING_ACTIVATED' AND target = :w
+        """), {"w": wallet}).all()
+    assert len(found) == 1
+    actor, before, after = found[0]
+    assert actor == "position-monitor-primary"
+    assert before["status"] == "SUBSCRIBING"
+    assert after["status"] == "ACTIVE" and after["owner_id"] == owner
+    assert after["monitoring_authorized"] is True
+    assert after["trading"] == "disabled"
+
+
+@pytest.mark.integration
+def test_failed_activation_writes_no_activation_audit(
+    factory,
+    rows,
+    held_worker_lock,
+    monkeypatch,
+):
+    owner, wallet = rows()
+    monkeypatch.setattr(worker, "fetch_account_snapshot",
+                        Mock(side_effect=RuntimeError("fetch failed")))
+    with pytest.raises(RuntimeError):
+        worker.activate_one(factory, owner, wallet,
+                            lock_backend_pid=held_worker_lock)
+    with factory() as session:
+        count = session.execute(text(
+            "SELECT count(*) FROM audit_events "
+            "WHERE action = 'WATCHLIST_MONITORING_ACTIVATED' AND target = :w"),
+            {"w": wallet}).scalar_one()
+    assert count == 0
