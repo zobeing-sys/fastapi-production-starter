@@ -206,6 +206,8 @@ jobs:
           python -m ruff check alembic/versions/0031_testnet_agent_verification.py
           python -m ruff check app/api/routes/testnet.py
           python -m ruff check tests/test_testnet_agent_verification.py
+          python -m ruff check alembic/versions/0032_testnet_order_submission.py
+          python -m ruff check tests/test_testnet_orders.py
 
       - name: Apply migrations
         run: |

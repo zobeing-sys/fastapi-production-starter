@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 4 batch 3: Testnet signer and order path, **simulated and OFF** (migration `0032_testnet_order_submission`). Nothing in the application calls it; no order is sent.
+  - `app/execution/testnet_signer.py`: signs Hyperliquid L1 actions for Testnet only (phantom agent source "b", no vault, no expiry), with the key from `HL_TESTNET_AGENT_PRIVATE_KEY`; matches signature vectors from the official Hyperliquid SDK.
+  - `app/execution/order_wire.py`: one IOC limit order per Execution Intent, exact Decimal wire values, tick and size rules, reduce-only for risk-reducing events; REVERSAL refused.
+  - `app/execution/testnet_exchange.py`: gated submission (backend flag `TESTNET_ORDER_SUBMISSION_ENABLED`, operator TESTNET switch, order state, APPROVED Agent Wallet, worker lease, execution lock, clock gate), then nonce, signature and SUBMITTED evidence before the network call; transport errors and unreadable answers become ORDER_STATUS_UNKNOWN.
+  - New runtime dependencies: `eth-account`, `msgpack`. Static guards rescoped so only the Testnet signer may import `eth_account` and only the Testnet exchange client may use the Testnet exchange route.
+  - Tests: `tests/test_testnet_orders.py` with a fake exchange.
 - Prompt 3 / Day-2 report (Sections 77-81), `docs/reports/day2-report.md`. Documentation only.
   - 53 critical controls: 51 PASS at level 4, 2 UNVERIFIED (Day-1 critical controls never established as PASS: Prompt 2 NO_GO; the stack is not yet confirmed by CI).
   - DAY-2 COMPLIANCE 96.2 %. **PROMPT 4 READINESS = CONDITIONAL_GO**: Prompt 4 may be built in development, with no Testnet order, Agent Wallet, Mainnet action or funds until both blockers are cleared. The Prompt 2 NO_GO for production stands.
