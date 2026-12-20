@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0029_shadow_alerts"
+HEAD = "0030_testnet_foundations"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:
@@ -359,6 +359,11 @@ def test_runtime_role_cannot_alter_disable_rewrite_or_escalate(cluster, separate
         "INSERT INTO risk_reviewers (reviewer_id) VALUES ('evil-reviewer')":
             "permission denied",
         "UPDATE alembic_version SET version_num = version_num": "permission denied",
+        # Prompt 4: the runtime can never switch execution on.
+        "UPDATE execution_environments SET execution_enabled = true "
+        "WHERE environment = 'TESTNET'": "permission denied",
+        "INSERT INTO execution_environments (environment) VALUES ('X')":
+            "permission denied",
         # Grant itself elevated privileges.
         f'GRANT ALL ON audit_events TO "{n["app"]}"': "",
         f'ALTER ROLE "{n["app"]}" SUPERUSER': "permission denied",

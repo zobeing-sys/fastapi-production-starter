@@ -11,6 +11,7 @@ import uuid
 from time import monotonic
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError, PendingRollbackError
 from websockets.asyncio.client import connect
 
 from app.core.reference_clock import (
@@ -34,6 +35,23 @@ INSTANCE_ID = (
 )
 
 LOCK_KEY = 74021001
+
+# Backoff between attempts to reacquire the database session and the
+# advisory lock after a PostgreSQL disconnect.
+DB_RETRY_MIN_SECONDS = 1
+DB_RETRY_MAX_SECONDS = 30
+
+
+class DatabaseUnavailable(RuntimeError):
+    """The database connection, or the advisory-lock session, was lost.
+
+    The worker does not crash on it: it drops the broken connection, waits,
+    reacquires its advisory lock on a fresh connection and resumes.
+    """
+
+
+class LockBusy(RuntimeError):
+    """Another market-data worker holds the advisory lock."""
 
 HEARTBEAT_SECONDS = 10
 STALE_SECONDS = 45
@@ -89,6 +107,29 @@ def publish_state(
     last_message,
     error=None,
 ):
+    try:
+        _publish_state(
+            engine,
+            lock_connection,
+            backend_pid,
+            state,
+            message_count,
+            last_message,
+            error,
+        )
+    except (DBAPIError, PendingRollbackError) as exc:
+        raise DatabaseUnavailable(type(exc).__name__) from exc
+
+
+def _publish_state(
+    engine,
+    lock_connection,
+    backend_pid,
+    state,
+    message_count,
+    last_message,
+    error,
+):
     current_pid = lock_connection.execute(
         text("SELECT pg_backend_pid()")
     ).scalar_one()
@@ -96,7 +137,7 @@ def publish_state(
     lock_connection.commit()
 
     if current_pid != backend_pid:
-        raise RuntimeError(
+        raise DatabaseUnavailable(
             "Database advisory-lock session lost"
         )
 
@@ -374,6 +415,11 @@ async def monitor(
         except asyncio.CancelledError:
             raise
 
+        except DatabaseUnavailable:
+            # The lock session is gone: no state can be published on it.
+            # main() reconnects and reacquires the lock.
+            raise
+
         except Exception as exc:
 
             log.warning(
@@ -403,6 +449,85 @@ async def monitor(
             backoff = min(backoff * 2, 30)
 
 
+def _close_quietly(connection):
+    if connection is None:
+        return
+    try:
+        connection.invalidate()
+    except Exception:
+        pass
+    try:
+        connection.close()
+    except Exception:
+        pass
+
+
+def acquire_lock(engine):
+    """Open a dedicated connection and take the advisory lock on it.
+
+    Returns (connection, backend_pid). Raises LockBusy when another worker
+    holds the lock, DatabaseUnavailable when PostgreSQL cannot be reached.
+    """
+    connection = None
+    try:
+        connection = engine.connect()
+        backend_pid = connection.execute(
+            text("SELECT pg_backend_pid()")
+        ).scalar_one()
+        acquired = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(:key)"),
+                {"key": LOCK_KEY},
+            ).scalar_one()
+        )
+        connection.commit()
+    except (DBAPIError, PendingRollbackError) as exc:
+        _close_quietly(connection)
+        raise DatabaseUnavailable(type(exc).__name__) from exc
+    if not acquired:
+        _close_quietly(connection)
+        raise LockBusy("Another market-data worker holds the lock")
+    return connection, backend_pid
+
+
+async def supervise(engine, stop, held):
+    """Hold the lock and run the feed; survive PostgreSQL disconnects.
+
+    On DatabaseUnavailable the broken connection is dropped, and the lock is
+    reacquired on a fresh connection after a bounded backoff. If another
+    worker took the lock meanwhile, this one stands down (LockBusy).
+    """
+    backoff = DB_RETRY_MIN_SECONDS
+    first = True
+    while not stop.is_set():
+        connection = None
+        try:
+            connection, backend_pid = acquire_lock(engine)
+            held["acquired"] = True
+            if not first:
+                log.info("Database session and advisory lock reacquired")
+            first = False
+            backoff = DB_RETRY_MIN_SECONDS
+            await monitor(engine, connection, backend_pid, stop)
+        except DatabaseUnavailable as exc:
+            if first and not held["acquired"]:
+                raise
+            log.warning(
+                "Database unavailable (%s); reconnecting in %ss",
+                exc,
+                backoff,
+            )
+        finally:
+            _close_quietly(connection)
+        if stop.is_set():
+            break
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=backoff)
+        except asyncio.TimeoutError:
+            pass
+        backoff = min(backoff * 2, DB_RETRY_MAX_SECONDS)
+
+
 def main():
     engine = create_database_engine()
     # Measure this container's offset to the PostgreSQL reference clock
@@ -413,32 +538,9 @@ def main():
     except Exception:
         log.exception("Reference clock calibration failed at startup")
 
-    lock_connection = None
-    acquired = False
+    held = {"acquired": False}
 
     try:
-        lock_connection = engine.connect()
-
-        backend_pid = lock_connection.execute(
-            text("SELECT pg_backend_pid()")
-        ).scalar_one()
-
-        acquired = bool(
-            lock_connection.execute(
-                text(
-                    "SELECT pg_try_advisory_lock(:key)"
-                ),
-                {"key": LOCK_KEY},
-            ).scalar_one()
-        )
-
-        lock_connection.commit()
-
-        if not acquired:
-            raise RuntimeError(
-                "Another market-data worker holds the lock"
-            )
-
         stop = asyncio.Event()
 
         async def serve():
@@ -453,18 +555,13 @@ def main():
                     stop.set,
                 )
 
-            await monitor(
-                engine,
-                lock_connection,
-                backend_pid,
-                stop,
-            )
+            await supervise(engine, stop, held)
 
         asyncio.run(serve())
 
     finally:
 
-        if acquired:
+        if held["acquired"]:
             try:
                 with engine.begin() as db:
 
@@ -498,9 +595,6 @@ def main():
                 log.exception(
                     "Shutdown state could not be saved"
                 )
-
-        if lock_connection is not None:
-            lock_connection.close()
 
         engine.dispose()
 

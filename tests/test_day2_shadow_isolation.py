@@ -54,16 +54,28 @@ def test_no_exchange_or_signing_imports_in_app() -> None:
                 assert called not in FORBIDDEN_CALLS, (path, called)
 
 
+# Prompt 4 batch 1: the only place an exchange route may be named is the
+# Testnet environment guard, and only as a Testnet route (no Mainnet one).
+TESTNET_ENVIRONMENT = APP / "execution" / "environment.py"
+
+
 def test_only_hyperliquid_info_url_in_app() -> None:
     url = re.compile(r"(?:https|wss)://api\.hyperliquid(?:-testnet)?\.xyz[^\s\"']*")
     for path in _python_files(APP):
         source = path.read_text()
-        assert "/exchange" not in source, path
+        if path != TESTNET_ENVIRONMENT:
+            assert "/exchange" not in source, path
         for found in url.findall(source):
             assert found in (
                 "https://api.hyperliquid.xyz/info",
                 "wss://api.hyperliquid.xyz/ws",
             ), (path, found)
+
+
+def test_exchange_route_is_testnet_only() -> None:
+    source = TESTNET_ENVIRONMENT.read_text()
+    assert 'TESTNET_HOST = "api.hyperliquid-testnet.xyz"' in source
+    assert "api.hyperliquid.xyz" not in source
 
 
 def test_no_exchange_client_in_runtime_lock() -> None:
