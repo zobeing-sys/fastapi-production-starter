@@ -29,7 +29,7 @@ def _head() -> str:
 def test_alembic_script_has_single_linear_head() -> None:
     script = ScriptDirectory.from_config(alembic_config())
     heads = script.get_heads()
-    assert heads == ["0029_shadow_alerts"]
+    assert heads == ["0030_testnet_foundations"]
     chain = [rev.revision for rev in script.walk_revisions("base", "heads")]
     assert chain[-1] == "0001_initial_schema"
     assert len(chain) == len(set(chain))

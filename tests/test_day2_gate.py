@@ -315,5 +315,10 @@ def test_full_lifecycle_opens_no_outbound_connection(world, monkeypatch):
             "WHERE table_schema = 'public' AND (table_name LIKE '%order%' "
             "OR table_name LIKE '%wallet_key%' OR table_name LIKE '%signature%')"
         )).scalars().all()
+        testnet_orders = connection.execute(text(
+            "SELECT count(*) FROM execution_orders")).scalar_one()
     assert labels == ["SIMULATED"]
-    assert tables == []  # no order, signing or key storage exists
+    # Prompt 4 batch 1: the Testnet order ledger exists but the Shadow
+    # lifecycle never writes it; no signing or key storage exists.
+    assert tables == ["execution_orders"]
+    assert testnet_orders == 0

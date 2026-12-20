@@ -69,6 +69,10 @@ APPEND_ONLY_TABLES = (
 READ_ONLY_TABLES = (
     "risk_reviewers",
     "alembic_version",
+    # Prompt 4: the runtime can never enable execution in any environment.
+    # TESTNET is enabled only by a migration or the operator; the MAINNET
+    # row is also locked by a CHECK constraint.
+    "execution_environments",
 )
 PROTECTED_TABLES = APPEND_ONLY_TABLES + READ_ONLY_TABLES
 RUNTIME_DML = ("SELECT", "INSERT", "UPDATE", "DELETE")
