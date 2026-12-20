@@ -314,6 +314,29 @@ def test_quiet_trader_with_healthy_source_feed_stays_verified(
 
 
 @pytest.mark.integration
+def test_continuous_reconciliation_refreshes_monitor_timestamp(
+    engine, factory, monitored, monkeypatch
+):
+    """Campaign defect D2: last_reconciliation_at follows every verified
+    continuous reconciliation, not only the backfill path."""
+    owner, wallet = monitored()
+    positions = [("BTC", "LONG", "1", "100")]
+    observe(factory, owner, wallet, monkeypatch,
+            snapshot(wallet, positions, at=datetime.now(UTC) - timedelta(seconds=20)))
+    observe(factory, owner, wallet, monkeypatch, snapshot(wallet, positions))
+    with engine.connect() as connection:
+        row = connection.execute(text("""
+            SELECT m.last_reconciliation_at, e.reconciliation_checked_at
+            FROM trader_position_monitor_states m
+            JOIN trader_candidates c ON c.id = m.trader_candidate_id
+            JOIN wallet_source_evidence e ON e.wallet_address = c.wallet_address
+            WHERE c.wallet_address = :w
+        """), {"w": wallet}).one()
+    assert row.last_reconciliation_at is not None
+    assert row.last_reconciliation_at == row.reconciliation_checked_at
+
+
+@pytest.mark.integration
 def test_fetch_failure_records_attempt_without_refreshing_freshness(
     engine, factory, monitored, monkeypatch
 ):
@@ -464,6 +487,10 @@ def test_venue_rounded_entry_price_is_not_a_reconciliation_mismatch(
     row = evidence_row(engine, wallet)
     assert row["reconciliation_status"] == "VERIFIED"
     assert row["reconciliation_detail"]["entry_price_matches"] is False
+    # D4: the gap is reported (|100.25 - 100.3| / 100.3).
+    assert row["reconciliation_detail"]["entry_price_max_relative_gap"] == (
+        "0.00049850"
+    )
 
 
 @pytest.mark.integration
