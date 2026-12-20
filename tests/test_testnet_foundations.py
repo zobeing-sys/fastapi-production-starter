@@ -95,17 +95,23 @@ def test_endpoints_are_testnet_only():
 
 
 def test_no_mainnet_route_and_no_order_path_in_execution_package():
-    """Static proof: no Mainnet host, no HTTP client, no signer in app/execution."""
+    """Static proof: no Mainnet host, no signer, and a single HTTP client in
+    app/execution: the read-only Testnet /info client (batch 2)."""
     package = Path(environment.__file__).parent
     forbidden = (
         "api.hyperliquid.xyz", "import httpx", "import requests",
-        "import aiohttp", "urllib.request", "eth_account", "sign_l1_action",
+        "import aiohttp", "eth_account", "sign_l1_action",
         "MAINNET_AGENT", "HL_MAINNET",
     )
     for source in package.glob("*.py"):
         body = source.read_text()
         for needle in forbidden:
             assert needle not in body, f"{needle!r} found in {source.name}"
+        if source.name != "testnet_info.py":
+            assert "urllib.request" not in body, source.name
+    info = (package / "testnet_info.py").read_text()
+    assert 'testnet_endpoint("info")' in info
+    assert "testnet_endpoint(\"exchange\")" not in info
 
 
 @pytest.mark.parametrize("statement", [

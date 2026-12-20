@@ -11,7 +11,7 @@ database or the logs.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import text
@@ -111,3 +111,67 @@ def set_agent_status(connection, *, agent_wallet_id: UUID, status: str,
     record_audit(connection, action="TESTNET_AGENT_WALLET_STATUS",
                  target=str(agent_wallet_id),
                  after={"environment": "TESTNET", "from": current, "to": status})
+
+
+# Verification result -> lifecycle move (Section 10). UNVERIFIED never moves
+# anything: a lost response is not evidence of approval or of removal.
+_VERIFICATION_MOVES = {
+    ("PENDING", "APPROVED"): "ACTIVE",
+    ("ACTIVE", "EXPIRED"): "EXPIRED",
+    ("ACTIVE", "NOT_LISTED"): "DEREGISTERED",
+    ("ACTIVE", "WRONG_MASTER"): "DEREGISTERED",
+    ("ACTIVE", "NOT_AN_AGENT"): "DEREGISTERED",
+    ("PENDING", "EXPIRED"): "EXPIRED",
+}
+
+
+def apply_agent_verification(connection, *, agent_wallet_id: UUID, approval,
+                             now: datetime) -> str:
+    """Record one read-only Testnet verification and apply its lifecycle move.
+
+    Returns the agent status after the call.
+    """
+    current = connection.execute(
+        text("SELECT status FROM testnet_agent_wallets "
+             "WHERE agent_wallet_id = :id FOR UPDATE"),
+        {"id": agent_wallet_id},
+    ).scalar_one_or_none()
+    if current is None:
+        raise AgentLifecycleError("Unknown agent wallet")
+    valid_until = (
+        datetime.fromtimestamp(approval.valid_until_ms / 1000, tz=UTC)
+        if approval.valid_until_ms is not None else None
+    )
+    connection.execute(
+        text("""
+            UPDATE testnet_agent_wallets
+            SET last_verified_at = :now, last_verification = :v,
+                exchange_valid_until = :until, updated_at = :now
+            WHERE agent_wallet_id = :id
+        """),
+        {"now": now, "v": approval.verification, "until": valid_until,
+         "id": agent_wallet_id},
+    )
+    record_audit(connection, action="TESTNET_AGENT_WALLET_VERIFIED",
+                 target=str(agent_wallet_id),
+                 after={"environment": "TESTNET", "status": current,
+                        "verification": approval.verification,
+                        "reason": approval.reason})
+    target = _VERIFICATION_MOVES.get((current, approval.verification))
+    if target is None:
+        return current
+    set_agent_status(connection, agent_wallet_id=agent_wallet_id,
+                     status=target, now=now)
+    return target
+
+
+def list_testnet_accounts(connection) -> list[dict]:
+    rows = connection.execute(text("""
+        SELECT a.account_id, a.owner_id, a.testnet_master_address,
+               w.agent_wallet_id, w.testnet_agent_address, w.status,
+               w.last_verified_at, w.last_verification, w.exchange_valid_until
+        FROM testnet_accounts a
+        LEFT JOIN testnet_agent_wallets w ON w.account_id = a.account_id
+        ORDER BY a.created_at, w.created_at
+    """)).mappings().all()
+    return [dict(r) for r in rows]

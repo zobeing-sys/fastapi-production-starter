@@ -43,9 +43,12 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # evidence), 0023 (signed asset risk certification) 0024 (Day-2 B1
     # foundations), 0025 (Shadow API foundations), 0026 (Shadow decision
     # pipeline), 0027 (Shadow pending entries) and 0028 (Shadow executor
-    # and ledger), 0029 (Shadow alerts) and 0030 (Testnet foundations);
-    # one head only.
-    assert script.get_heads() == ["0030_testnet_foundations"]
+    # and ledger), 0029 (Shadow alerts), 0030 (Testnet foundations) and
+    # 0031 (Testnet agent verification); one head only.
+    assert script.get_heads() == ["0031_testnet_agent_verification"]
+    assert script.get_revision("0031_testnet_agent_verification").down_revision == (
+        "0030_testnet_foundations"
+    )
     assert script.get_revision("0030_testnet_foundations").down_revision == (
         "0029_shadow_alerts"
     )
