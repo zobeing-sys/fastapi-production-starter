@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 3 / Day-2 report (Sections 77-81), `docs/reports/day2-report.md`. Documentation only.
+  - 53 critical controls: 51 PASS at level 4, 2 UNVERIFIED (Day-1 critical controls never established as PASS: Prompt 2 NO_GO; the stack is not yet confirmed by CI).
+  - DAY-2 COMPLIANCE 96.2 %. **PROMPT 4 READINESS = CONDITIONAL_GO**: Prompt 4 may be built in development, with no Testnet order, Agent Wallet, Mainnet action or funds until both blockers are cleared. The Prompt 2 NO_GO for production stands.
 - Prompt 3 / Day-2 gate controlled tests (Sections 64-76), **SHADOW ONLY, development and synthetic testing only**. No migration, no route, no application change.
   - `tests/test_day2_gate.py`: the $100, $500 and $1,000 configurations end to end; timer answers at 10 s and 59 s; PostgreSQL lost during a timer and during an open lifecycle; worker restart with durable state; an existing position turning RISK_HIGH; post-entry actions without a timer; Alpha/Beta/Gamma attribution; state recovery; a full lifecycle with every outbound connection guarded.
   - `docs/reports/day2-gate-test-map.md`: each Section 64-76 item mapped to its test (level 4 evidence).
