@@ -202,3 +202,91 @@ def test_capture_rejects_bad_arguments(bad):
     argv[bad[0]] = bad[1]
     with pytest.raises(SystemExit):
         capture_evidence.parse_args([item for pair in argv.items() for item in pair])
+
+
+# ---- collector (continuous evidence service) ----
+
+from scripts.campaign import collector  # noqa: E402
+
+
+def test_collector_digest_drops_audit_payloads_only():
+    database = {
+        "ok": True,
+        "tables": {
+            "audit_events": {
+                "rows": [
+                    {
+                        "id": 1,
+                        "action": "x",
+                        "before_state": {"a": 1},
+                        "after_state": {"b": 2},
+                        "occurred_at": "t",
+                    }
+                ],
+                "truncated": False,
+            },
+            "trader_watchlist": {
+                "rows": [{"status": "ACTIVE", "id": 3}],
+                "truncated": False,
+            },
+        },
+    }
+    digest = collector.digest_database(database)
+    assert "before_state" not in digest["tables"]["audit_events"]["rows"][0]
+    assert digest["tables"]["audit_events"]["rows"][0]["action"] == "x"
+    assert (
+        digest["tables"]["trader_watchlist"] == database["tables"]["trader_watchlist"]
+    )
+
+
+def test_collector_digest_passes_database_errors_through():
+    assert collector.digest_database({"ok": False, "error": "OperationalError"}) == {
+        "ok": False,
+        "error": "OperationalError",
+    }
+
+
+@pytest.mark.parametrize(
+    ("environ", "message"),
+    [
+        ({"CAMPAIGN_WALLET": "0x123"}, "CAMPAIGN_WALLET"),
+        ({"CAMPAIGN_WALLET": "0x" + "a" * 40}, "CAMPAIGN_SINCE is required"),
+        ({"CAMPAIGN_SINCE": "2026-12-20T09:00:00"}, "timezone"),
+        ({"CAMPAIGN_SINCE": "yesterday"}, "ISO"),
+    ],
+)
+def test_collector_rejects_bad_configuration(environ, message):
+    assert message in collector.validate(environ)
+
+
+def test_collector_accepts_health_only_and_wallet_modes():
+    assert collector.validate({}) is None
+    assert (
+        collector.validate(
+            {
+                "CAMPAIGN_WALLET": "0x" + "a" * 40,
+                "CAMPAIGN_SINCE": "2026-12-20T09:00:00Z",
+            }
+        )
+        is None
+    )
+
+
+def test_collector_interval_has_a_floor():
+    assert collector.interval({"CAMPAIGN_INTERVAL_SECONDS": "1"}) == 5
+    assert collector.interval({"CAMPAIGN_INTERVAL_SECONDS": "abc"}) == 30
+    assert collector.interval({}) == 30
+
+
+def test_collector_snapshot_without_wallet_is_health_only_and_leaks_nothing(capsys):
+    environ = {
+        "CAMPAIGN_API_URL": "http://127.0.0.1:9",
+        "BACKEND_SERVICE_TOKEN": "s3cret-token",
+    }
+    snapshot = collector.take_snapshot(1, environ)
+    assert "database" not in snapshot
+    assert snapshot["health_trading"]["ok"] is False
+    collector.emit("CAMPAIGN_SNAPSHOT", snapshot)
+    out = capsys.readouterr().out
+    assert out.startswith("CAMPAIGN_SNAPSHOT {")
+    assert "s3cret-token" not in out
