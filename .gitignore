@@ -56,3 +56,6 @@ htmlcov/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Prompt 2 runtime campaign snapshots (reviewed before any commit)
+evidence/
