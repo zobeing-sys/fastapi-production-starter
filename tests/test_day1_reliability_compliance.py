@@ -1331,16 +1331,30 @@ def test_no_trading_execution_paths_exist():
         r"sign_l1_action|place_order|\"type\":\s*\"order\"",
         re.IGNORECASE,
     )
-    # Prompt 4 batch 1: app/execution only names the Testnet key variable
-    # (HL_TESTNET_AGENT_PRIVATE_KEY); it still has no signer or order call.
+    # Prompt 4: app/execution names the Testnet key variable
+    # (HL_TESTNET_AGENT_PRIVATE_KEY). Batch 3 adds the Testnet signer
+    # (eth_account, only in testnet_signer.py) and the order action (only in
+    # order_wire.py). Nothing outside app/execution may sign or build orders,
+    # and no module may name the Mainnet exchange.
     execution = root / "execution"
+    allowed_in = {
+        "testnet_signer.py": re.compile(r"eth_account", re.IGNORECASE),
+        "order_wire.py": re.compile(r"\"type\":\s*\"order\"", re.IGNORECASE),
+    }
+
+    def scanned(path: pathlib.Path) -> str:
+        source = path.read_text()
+        if execution not in path.parents:
+            return source
+        source = source.replace("HL_TESTNET_AGENT_PRIVATE_KEY", "")
+        if path.name in allowed_in:
+            source = allowed_in[path.name].sub("", source)
+        return source
+
     offenders = [
         str(path.relative_to(root))
         for path in root.rglob("*.py")
-        if forbidden.search(
-            path.read_text().replace("HL_TESTNET_AGENT_PRIVATE_KEY", "")
-            if execution in path.parents else path.read_text()
-        )
+        if forbidden.search(scanned(path))
     ]
     assert offenders == []
 

@@ -94,24 +94,29 @@ def test_endpoints_are_testnet_only():
         environment.testnet_endpoint("mainnet")
 
 
-def test_no_mainnet_route_and_no_order_path_in_execution_package():
-    """Static proof: no Mainnet host, no signer, and a single HTTP client in
-    app/execution: the read-only Testnet /info client (batch 2)."""
+def test_no_mainnet_route_and_a_confined_order_path_in_execution_package():
+    """Static proof: no Mainnet host anywhere in app/execution. Batch 3 adds
+    the only signer (testnet_signer.py) and the only exchange client
+    (testnet_exchange.py); every other module stays without them."""
     package = Path(environment.__file__).parent
     forbidden = (
         "api.hyperliquid.xyz", "import httpx", "import requests",
-        "import aiohttp", "eth_account", "sign_l1_action",
-        "MAINNET_AGENT", "HL_MAINNET",
+        "import aiohttp", "sign_l1_action", "MAINNET_AGENT", "HL_MAINNET",
     )
     for source in package.glob("*.py"):
         body = source.read_text()
         for needle in forbidden:
             assert needle not in body, f"{needle!r} found in {source.name}"
-        if source.name != "testnet_info.py":
+        if source.name not in ("testnet_info.py", "testnet_exchange.py"):
             assert "urllib.request" not in body, source.name
+        if source.name != "testnet_signer.py":
+            assert "eth_account" not in body, source.name
+        if source.name != "testnet_exchange.py":
+            assert 'testnet_endpoint("exchange")' not in body, source.name
     info = (package / "testnet_info.py").read_text()
     assert 'testnet_endpoint("info")' in info
-    assert "testnet_endpoint(\"exchange\")" not in info
+    assert 'testnet_endpoint("exchange")' in (
+        package / "testnet_exchange.py").read_text()
 
 
 @pytest.mark.parametrize("statement", [

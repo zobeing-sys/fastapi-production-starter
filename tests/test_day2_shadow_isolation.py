@@ -30,9 +30,18 @@ def _python_files(base: Path):
     return sorted(p for p in base.rglob("*.py") if "__pycache__" not in p.parts)
 
 
+# Prompt 4 batch 3: the Testnet signer is the only module that may import a
+# signing library, and only eth_account (it signs with the Testnet key).
+TESTNET_SIGNER = APP / "execution" / "testnet_signer.py"
+
+
 def test_no_exchange_or_signing_imports_in_app() -> None:
     for path in _python_files(APP):
         tree = ast.parse(path.read_text())
+        forbidden_modules = (
+            tuple(m for m in FORBIDDEN_MODULES if m != "eth_account")
+            if path == TESTNET_SIGNER else FORBIDDEN_MODULES
+        )
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -42,7 +51,7 @@ def test_no_exchange_or_signing_imports_in_app() -> None:
                 names = []
             for name in names:
                 assert not any(
-                    name == m or name.startswith(m + ".") for m in FORBIDDEN_MODULES
+                    name == m or name.startswith(m + ".") for m in forbidden_modules
                 ), (path, name)
             if isinstance(node, ast.Call):
                 func = node.func
@@ -54,16 +63,18 @@ def test_no_exchange_or_signing_imports_in_app() -> None:
                 assert called not in FORBIDDEN_CALLS, (path, called)
 
 
-# Prompt 4 batch 1: the only place an exchange route may be named is the
-# Testnet environment guard, and only as a Testnet route (no Mainnet one).
+# Prompt 4: the only place an exchange URL is written is the Testnet
+# environment guard, and only as a Testnet route (no Mainnet one). Batch 3's
+# Testnet exchange client names the route but takes its URL from that guard.
 TESTNET_ENVIRONMENT = APP / "execution" / "environment.py"
+TESTNET_EXCHANGE_CLIENT = APP / "execution" / "testnet_exchange.py"
 
 
 def test_only_hyperliquid_info_url_in_app() -> None:
     url = re.compile(r"(?:https|wss)://api\.hyperliquid(?:-testnet)?\.xyz[^\s\"']*")
     for path in _python_files(APP):
         source = path.read_text()
-        if path != TESTNET_ENVIRONMENT:
+        if path not in (TESTNET_ENVIRONMENT, TESTNET_EXCHANGE_CLIENT):
             assert "/exchange" not in source, path
         for found in url.findall(source):
             assert found in (
@@ -79,8 +90,10 @@ def test_exchange_route_is_testnet_only() -> None:
 
 
 def test_no_exchange_client_in_runtime_lock() -> None:
+    # Prompt 4 batch 3 adds eth-account and msgpack for the Testnet signer;
+    # no exchange SDK and no web3 client.
     lock = (ROOT / "requirements.lock.txt").read_text().lower()
-    for package in ("hyperliquid-python-sdk", "eth-account", "web3"):
+    for package in ("hyperliquid-python-sdk", "hyperliquid", "web3"):
         assert package not in lock
 
 
