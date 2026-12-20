@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0030_testnet_foundations"
+HEAD = "0031_testnet_agent_verification"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:
