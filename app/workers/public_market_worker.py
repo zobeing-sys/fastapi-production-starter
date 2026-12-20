@@ -494,21 +494,33 @@ async def supervise(engine, stop, held):
     """Hold the lock and run the feed; survive PostgreSQL disconnects.
 
     On DatabaseUnavailable the broken connection is dropped, and the lock is
-    reacquired on a fresh connection after a bounded backoff. If another
-    worker took the lock meanwhile, this one stands down (LockBusy).
+    reacquired on a fresh connection after a bounded backoff. While another
+    worker holds the lock (LockBusy), this one waits as a standby and retries
+    with the same backoff: during a rolling deploy the previous container
+    still holds the lock for a few seconds, and the advisory lock alone keeps
+    a single active worker.
     """
     backoff = DB_RETRY_MIN_SECONDS
     first = True
+    standby = False
     while not stop.is_set():
         connection = None
         try:
             connection, backend_pid = acquire_lock(engine)
             held["acquired"] = True
-            if not first:
+            if standby:
+                log.info("Advisory lock acquired after standby")
+            elif not first:
                 log.info("Database session and advisory lock reacquired")
             first = False
+            standby = False
             backoff = DB_RETRY_MIN_SECONDS
             await monitor(engine, connection, backend_pid, stop)
+        except LockBusy:
+            if not standby:
+                log.info("Another market-data worker holds the lock; standing by")
+            standby = True
+            first = False
         except DatabaseUnavailable as exc:
             if first and not held["acquired"]:
                 raise
