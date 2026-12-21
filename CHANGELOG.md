@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Prompt 4 batch 4: manual single Testnet order, **locked by default**. No migration. No worker, pipeline or copy path sends orders; an operator asks for one order at a time.
+  - `app/execution/manual_orders.py`: the only caller of the batch 3 order path. Before writing anything it checks the submission flag, the configured key, the operator TESTNET switch, an ACTIVE + APPROVED Agent Wallet whose address is the key's address, the event (OPEN, REDUCE or FULL_CLOSE), a value cap of 100 USD (size times limit price) and the asset in the Testnet perpetuals universe. Each request is its own intent and client order id, sent once as IOC; the account's worker lease is held for the request and given back after it.
+  - `refresh_order`: reads public Testnet evidence (`orderStatus`, `userFillsByTime`) for an order whose result is unknown, or SUBMITTED for more than 2 minutes (then marked `WORKER_CRASH`), and applies the existing resolution rules. It never sends anything to the exchange.
+  - Routes (service token): `POST /service/testnet/orders`, `GET /service/testnet/orders`, `POST /service/testnet/orders/{cloid}/refresh`, `GET /service/testnet/markets/{asset}`. Every refusal names its gate (409), invalid orders are 422.
+  - Testnet info client: read types `meta`, `allMids`, `orderStatus`, `userFillsByTime` added (public reads only). `locks.release_worker_lease` added.
+  - Tests: `tests/test_testnet_manual_orders.py` (fake exchange and info). The batch 3 guard now allows exactly one caller of the order path, `execution/manual_orders.py`.
 - Prompt 4 batch 3: Testnet signer and order path, **simulated and OFF** (migration `0032_testnet_order_submission`). Nothing in the application calls it; no order is sent.
   - `app/execution/testnet_signer.py`: signs Hyperliquid L1 actions for Testnet only (phantom agent source "b", no vault, no expiry), with the key from `HL_TESTNET_AGENT_PRIVATE_KEY`; matches signature vectors from the official Hyperliquid SDK.
   - `app/execution/order_wire.py`: one IOC limit order per Execution Intent, exact Decimal wire values, tick and size rules, reduce-only for risk-reducing events; REVERSAL refused.

@@ -113,3 +113,18 @@ def lease_holder(connection, account_id: UUID, now: datetime,
         {"env": require_testnet(environment).value, "account": account_id,
          "now": now},
     ).scalar_one_or_none()
+
+
+def release_worker_lease(connection, *, account_id: UUID, holder: str,
+                         environment: str = "TESTNET") -> bool:
+    """Give the lease up at once; only its holder can."""
+    result = connection.execute(
+        text("""
+            DELETE FROM financial_worker_leases
+            WHERE environment = :env AND account_id = :account
+              AND holder = :holder
+        """),
+        {"env": require_testnet(environment).value, "account": account_id,
+         "holder": holder},
+    )
+    return result.rowcount == 1

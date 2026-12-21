@@ -21,7 +21,8 @@ network call, so a crash leaves a SUBMITTED order that is resolved, never
 resent blindly. A transport error or an answer that cannot be read makes the
 order ORDER_STATUS_UNKNOWN.
 
-Nothing in the application calls ``submit_testnet_order`` yet.
+Its only caller is ``manual_orders`` (one operator-requested order at a
+time, batch 4).
 """
 
 from __future__ import annotations

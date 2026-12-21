@@ -494,9 +494,11 @@ def test_order_path_is_confined_to_the_testnet_modules():
         assert "api.hyperliquid.xyz" not in source, path.name
 
 
-def test_no_route_or_worker_can_submit_testnet_orders():
+def test_only_the_manual_order_module_can_submit_testnet_orders():
+    # Batch 4: one deliberate caller, the manual single-order module. No
+    # worker, pipeline or other route may call the order path.
     app = EXECUTION.parent
-    callers = [str(p) for p in app.rglob("*.py")
+    callers = [p.relative_to(app).as_posix() for p in app.rglob("*.py")
                if "submit_testnet_order" in p.read_text()
                and p.name != "testnet_exchange.py"]
-    assert callers == []
+    assert callers == ["execution/manual_orders.py"]
