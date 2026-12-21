@@ -26,6 +26,7 @@ sends anything to the exchange.
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from collections.abc import Callable
@@ -43,6 +44,8 @@ from app.execution.environment import ExecutionDisabled, require_execution_enabl
 from app.execution.order_wire import AssetSpec, OrderWireError, build_order
 from app.execution.testnet_info import TestnetInfoError, post_testnet_info
 from app.execution.testnet_signer import TestnetSigner
+
+logger = logging.getLogger(__name__)
 
 MANUAL_EVENTS = frozenset({"OPEN", "REDUCE", "FULL_CLOSE"})
 MAX_NOTIONAL_USD = Decimal("100")
@@ -133,6 +136,8 @@ def _signer(environ) -> TestnetSigner:
     try:
         key = load_testnet_agent_key(environ)
     except CredentialError as exc:
+        # The message names only the shape problem, never the key itself.
+        logger.warning("testnet agent key rejected: %s", exc)
         raise ManualOrderRefused("agent_key_invalid") from exc
     if key is None:
         raise ManualOrderRefused("agent_key_missing")

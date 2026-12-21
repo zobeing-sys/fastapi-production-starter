@@ -14,6 +14,8 @@ import re
 
 TESTNET_AGENT_KEY_ENV = "HL_TESTNET_AGENT_PRIVATE_KEY"
 _KEY_PATTERN = re.compile(r"^0x[0-9a-fA-F]{64}$")
+_HEX = re.compile(r"^[0-9a-fA-F]*$")
+_QUOTES = ("\"", "'")
 MASK = "***TESTNET-AGENT-KEY***"
 
 
@@ -47,10 +49,39 @@ class TestnetAgentKey:
         return self._value
 
 
+def key_shape_problem(raw: str) -> str:
+    """Name what is wrong with a malformed key, never echoing any of it."""
+    body = raw[2:] if raw[:2].lower() == "0x" else raw
+    if not _HEX.fullmatch(body):
+        return "non_hex_characters"
+    if len(body) == 40:
+        return "looks_like_an_address"
+    return "wrong_length"
+
+
+def normalise_testnet_agent_key(raw: str) -> str:
+    """Accept the key as wallets display it: with or without ``0x``, quoted
+    or not, with stray whitespace. Returns ``0x`` + 64 hex or the input."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in _QUOTES:
+        value = value[1:-1].strip()
+    if value[:2] in ("0x", "0X"):
+        value = value[2:]
+    if len(value) == 64 and _HEX.fullmatch(value):
+        return "0x" + value
+    return raw.strip()
+
+
 def load_testnet_agent_key(environ=None) -> TestnetAgentKey | None:
     """Return the wrapped Testnet key, or None when it is not configured."""
     env = os.environ if environ is None else environ
     raw = (env.get(TESTNET_AGENT_KEY_ENV) or "").strip()
     if not raw:
         return None
-    return TestnetAgentKey(raw)
+    value = normalise_testnet_agent_key(raw)
+    if not _KEY_PATTERN.fullmatch(value):
+        raise CredentialError(
+            f"{TESTNET_AGENT_KEY_ENV} is not a 32-byte hex key "
+            f"({key_shape_problem(value)})"
+        )
+    return TestnetAgentKey(value)
