@@ -1,0 +1,321 @@
+"""Manual single Testnet order and order evidence (Prompt 4 batch 4).
+
+The only caller of the Testnet order path. An operator asks, through a
+service-token route, for ONE order on ONE account; nothing loops, retries or
+copies a trader. Every gate of ``testnet_exchange`` still applies, and this
+module adds its own before anything is written:
+
+- the submission flag is on and the Testnet key is configured;
+- TESTNET execution is enabled by the operator in the database;
+- the account's Agent Wallet is ACTIVE, last verified APPROVED, and its
+  address is the address of the configured key;
+- the event is OPEN, REDUCE or FULL_CLOSE, and the order value (size times
+  limit price) is at most ``MAX_NOTIONAL_USD``;
+- the asset exists in the Testnet perpetuals universe.
+
+Each request is its own Execution Intent with a fresh client order id, sent
+once as an IOC limit order. The worker lease of the account is taken for the
+request and given back after it, so two manual orders on one account never
+run at the same time.
+
+``refresh_order`` reads public Testnet evidence for an order whose result is
+not known (``ORDER_STATUS_UNKNOWN``, or SUBMITTED for longer than
+``STUCK_SUBMITTED_AFTER``) and applies ``orders.resolve_unknown``. It never
+sends anything to the exchange.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import text
+
+from app.execution import locks, orders, testnet_exchange
+from app.execution.credentials import CredentialError, load_testnet_agent_key
+from app.execution.environment import ExecutionDisabled, require_execution_enabled
+from app.execution.order_wire import AssetSpec, OrderWireError, build_order
+from app.execution.testnet_info import TestnetInfoError, post_testnet_info
+from app.execution.testnet_signer import TestnetSigner
+
+MANUAL_EVENTS = frozenset({"OPEN", "REDUCE", "FULL_CLOSE"})
+MAX_NOTIONAL_USD = Decimal("100")
+LEASE_TTL = timedelta(seconds=60)
+STUCK_SUBMITTED_AFTER = timedelta(minutes=2)
+FILLS_LOOKBACK = timedelta(minutes=1)
+KNOWN_ORDER_STATUSES = frozenset({"open", "filled", "canceled", "rejected"})
+
+CLOID = re.compile(r"^0x[0-9a-f]{32}$")
+
+InfoTransport = Callable[[str, dict], object]
+
+
+class ManualOrderRefused(RuntimeError):
+    """The request was refused before or at the gates; nothing was sent."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class ManualOrderRequest:
+    account_id: UUID
+    asset: str
+    is_buy: bool
+    size: Decimal
+    limit_price: Decimal
+    event_type: str = "OPEN"
+
+
+# --- public market data -----------------------------------------------------
+
+
+def load_asset(name: str, *, transport: InfoTransport | None = None) -> AssetSpec:
+    """The Testnet perpetual called ``name`` (its index is its universe slot)."""
+    try:
+        meta = post_testnet_info({"type": "meta"}, transport=transport)
+    except TestnetInfoError as exc:
+        raise ManualOrderRefused("market_data_unavailable") from exc
+    universe = meta.get("universe") if isinstance(meta, dict) else None
+    if not isinstance(universe, list):
+        raise ManualOrderRefused("market_data_unavailable")
+    wanted = name.strip().upper()
+    for index, entry in enumerate(universe):
+        if isinstance(entry, dict) and str(entry.get("name", "")).upper() == wanted:
+            if entry.get("isDelisted"):
+                raise ManualOrderRefused("asset_delisted")
+            decimals = entry.get("szDecimals")
+            if isinstance(decimals, bool) or not isinstance(decimals, int):
+                raise ManualOrderRefused("market_data_unavailable")
+            try:
+                return AssetSpec(index=index, name=wanted, sz_decimals=decimals)
+            except OrderWireError as exc:
+                raise ManualOrderRefused("market_data_unavailable") from exc
+    raise ManualOrderRefused("unknown_asset")
+
+
+def market_snapshot(name: str, *,
+                    transport: InfoTransport | None = None) -> dict[str, Any]:
+    """Index, size decimals and mid price of one Testnet perpetual."""
+    asset = load_asset(name, transport=transport)
+    try:
+        mids = post_testnet_info({"type": "allMids"}, transport=transport)
+    except TestnetInfoError:
+        mids = None
+    mid = mids.get(asset.name) if isinstance(mids, dict) else None
+    return {"asset": asset.name, "index": asset.index,
+            "sz_decimals": asset.sz_decimals,
+            "mid": str(mid) if isinstance(mid, str | int | float) else None}
+
+
+# --- manual order -----------------------------------------------------------
+
+
+def _agent_address(connection, account_id: UUID) -> str | None:
+    return connection.execute(
+        text("""
+            SELECT testnet_agent_address FROM testnet_agent_wallets
+            WHERE account_id = :account AND status = 'ACTIVE'
+              AND last_verification = 'APPROVED'
+        """),
+        {"account": account_id},
+    ).scalar_one_or_none()
+
+
+def _signer(environ) -> TestnetSigner:
+    try:
+        key = load_testnet_agent_key(environ)
+    except CredentialError as exc:
+        raise ManualOrderRefused("agent_key_invalid") from exc
+    if key is None:
+        raise ManualOrderRefused("agent_key_missing")
+    return TestnetSigner(key)
+
+
+def order_view(connection, cloid: str) -> dict[str, Any] | None:
+    row = connection.execute(
+        text("""
+            SELECT client_order_id, account_id, asset, event_type, status,
+                   submitted_at, exchange_oid, exchange_detail, unknown_reason,
+                   resolution, created_at, updated_at
+            FROM execution_orders WHERE client_order_id = :c
+        """),
+        {"c": cloid},
+    ).mappings().one_or_none()
+    return None if row is None else dict(row)
+
+
+def place_manual_order(engine, request: ManualOrderRequest, *,
+                       clock: Callable[[], datetime], environ=None,
+                       info_transport: InfoTransport | None = None,
+                       exchange_transport=None) -> dict[str, Any]:
+    """Send ONE IOC order for ``request``; return the stored order."""
+    if not testnet_exchange.submission_flag_enabled(environ):
+        raise ManualOrderRefused("submission_flag_off")
+    signer = _signer(environ)
+    if request.event_type not in MANUAL_EVENTS:
+        raise ManualOrderRefused("event_type_not_allowed")
+    with engine.connect() as connection:
+        try:
+            require_execution_enabled(connection, "TESTNET")
+        except ExecutionDisabled as exc:
+            raise ManualOrderRefused("testnet_execution_disabled") from exc
+        agent = _agent_address(connection, request.account_id)
+    if agent is None:
+        raise ManualOrderRefused("agent_not_approved")
+    if agent.lower() != signer.address:
+        raise ManualOrderRefused("agent_key_mismatch")
+
+    asset = load_asset(request.asset, transport=info_transport)
+    intent = uuid.uuid4()
+    cloid = orders.client_order_id("TESTNET", intent)
+    try:
+        order = build_order(request.event_type, asset=asset,
+                            is_buy=request.is_buy, size=request.size,
+                            limit_price=request.limit_price, cloid=cloid)
+    except OrderWireError as exc:
+        raise ManualOrderRefused(f"order_invalid: {exc}") from exc
+    if order.size * order.limit_price > MAX_NOTIONAL_USD:
+        raise ManualOrderRefused("notional_above_cap")
+
+    holder = f"manual:{intent}"
+    with engine.begin() as connection:
+        if not locks.acquire_worker_lease(connection,
+                                          account_id=request.account_id,
+                                          holder=holder, now=clock(),
+                                          ttl=LEASE_TTL):
+            raise ManualOrderRefused("worker_lease_busy")
+        orders.register_order(
+            connection, execution_intent_id=intent,
+            event_type=request.event_type, source_event_id=intent,
+            account_id=request.account_id, asset=asset.name,
+            copy_relationship_id=None)
+    try:
+        testnet_exchange.submit_testnet_order(
+            engine, order=order, signer=signer, holder=holder, clock=clock,
+            transport=exchange_transport, environ=environ)
+    except testnet_exchange.SubmissionBlocked as exc:
+        raise ManualOrderRefused(exc.reason) from exc
+    except orders.OrderNotSubmittable as exc:
+        raise ManualOrderRefused("order_not_submittable") from exc
+    finally:
+        with engine.begin() as connection:
+            locks.release_worker_lease(connection,
+                                       account_id=request.account_id,
+                                       holder=holder)
+    with engine.connect() as connection:
+        return order_view(connection, cloid)
+
+
+# --- order evidence ---------------------------------------------------------
+
+
+def _decimal(value: object) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def normalise_order_status(status: object) -> str | None:
+    """Fold Hyperliquid's detailed order statuses into the four we classify."""
+    if not isinstance(status, str):
+        return None
+    if status in KNOWN_ORDER_STATUSES or status == "unknownOid":
+        return status
+    if status.endswith("Canceled") or status == "scheduledCancel":
+        return "canceled"
+    if status.endswith("Rejected"):
+        return "rejected"
+    return status  # unrecognised: classify keeps the order UNKNOWN
+
+
+def gather_evidence(master: str, cloid: str, asset: str, since: datetime, *,
+                    transport: InfoTransport | None = None
+                    ) -> orders.ExchangeEvidence:
+    """Public Testnet evidence for one client order id; None when unreadable."""
+    order_status: str | None = None
+    filled: float | None = None
+    try:
+        answer = post_testnet_info(
+            {"type": "orderStatus", "user": master, "oid": cloid},
+            transport=transport)
+    except TestnetInfoError:
+        answer = None
+    if isinstance(answer, dict) and answer.get("status") == "unknownOid":
+        order_status = "unknownOid"
+    elif isinstance(answer, dict) and answer.get("status") == "order":
+        wrapper = answer.get("order")
+        if isinstance(wrapper, dict) and isinstance(wrapper.get("order"), dict):
+            order_status = normalise_order_status(wrapper.get("status"))
+            detail = wrapper["order"]
+            original, remaining = (_decimal(detail.get("origSz")),
+                                   _decimal(detail.get("sz")))
+            if original is not None and remaining is not None:
+                filled = float(original - remaining)
+
+    position_changed: bool | None = None
+    try:
+        fills = post_testnet_info(
+            {"type": "userFillsByTime", "user": master,
+             "startTime": int((since - FILLS_LOOKBACK).timestamp() * 1000)},
+            transport=transport)
+    except TestnetInfoError:
+        fills = None
+    if isinstance(fills, list) and all(isinstance(f, dict) for f in fills):
+        on_asset = [f for f in fills if str(f.get("coin", "")).upper() == asset]
+        position_changed = bool(on_asset)
+        if order_status == "unknownOid":
+            sizes = [_decimal(f.get("sz")) for f in on_asset
+                     if f.get("cloid") == cloid]
+            filled = (None if any(s is None for s in sizes)
+                      else float(sum(sizes, Decimal(0))))
+    return orders.ExchangeEvidence(order_status=order_status,
+                                   filled_size=filled,
+                                   position_changed=position_changed)
+
+
+def refresh_order(engine, cloid: str, *, clock: Callable[[], datetime],
+                  transport: InfoTransport | None = None) -> dict[str, Any]:
+    """Resolve an order whose result is not known; read-only on the exchange."""
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("""
+                SELECT o.status, o.asset, o.submitted_at, o.created_at,
+                       a.testnet_master_address
+                FROM execution_orders o
+                JOIN testnet_accounts a ON a.account_id = o.account_id
+                WHERE o.client_order_id = :c
+            """),
+            {"c": cloid},
+        ).mappings().one_or_none()
+    if row is None:
+        raise LookupError("Unknown client order id")
+    now = clock()
+    status = row["status"]
+    if status == "SUBMITTED" and now - row["submitted_at"] > STUCK_SUBMITTED_AFTER:
+        with engine.begin() as connection:
+            orders.mark_unknown(connection, cloid, "WORKER_CRASH", now)
+        status = orders.ORDER_STATUS_UNKNOWN
+    resolution = None
+    if status == orders.ORDER_STATUS_UNKNOWN:
+        evidence = gather_evidence(
+            row["testnet_master_address"], cloid, row["asset"],
+            row["submitted_at"] or row["created_at"], transport=transport)
+        with engine.begin() as connection:
+            resolution = orders.resolve_unknown(connection, cloid, evidence,
+                                                clock())
+    with engine.connect() as connection:
+        view = order_view(connection, cloid)
+    view["resolution_attempt"] = None if resolution is None else {
+        "status": resolution.status, "retry_allowed": resolution.retry_allowed,
+        "reason": resolution.reason}
+    return view

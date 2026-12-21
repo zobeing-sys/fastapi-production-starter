@@ -1,7 +1,7 @@
 """Read-only Hyperliquid Testnet ``/info`` client (Prompt 4 batch 2).
 
-Only three public request types are allowed, and only to the Testnet info
-route from ``environment.testnet_endpoint``. There is no exchange route, no
+Only a few public read request types are allowed, and only to the Testnet
+info route from ``environment.testnet_endpoint``. There is no exchange route, no
 signing and no key here. A transport error or an unexpected payload is never
 read as an approval: the result is UNVERIFIED.
 """
@@ -17,7 +17,11 @@ from urllib.request import Request, urlopen
 
 from app.execution.environment import assert_testnet_url, testnet_endpoint
 
-ALLOWED_TYPES = frozenset({"userRole", "extraAgents", "clearinghouseState"})
+ALLOWED_TYPES = frozenset({
+    "userRole", "extraAgents", "clearinghouseState",
+    # Prompt 4 batch 4: market metadata and order evidence, all public reads.
+    "meta", "allMids", "orderStatus", "userFillsByTime",
+})
 MAX_RESPONSE_BYTES = 1_000_000
 TIMEOUT_SECONDS = 10
 _ADDRESS = re.compile(r"^0x[0-9a-f]{40}$")
