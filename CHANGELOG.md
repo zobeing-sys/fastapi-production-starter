@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Testnet Agent Wallet key: `HL_TESTNET_AGENT_PRIVATE_KEY` is now accepted as wallets display it (with or without `0x`, quoted or not, stray whitespace) and normalised to `0x` + 64 hex. A malformed key is still refused (`agent_key_invalid`); the error and its log line name only the shape problem (`wrong_length`, `non_hex_characters`, `looks_like_an_address`), never the value.
+
 ### Added
 
 - Prompt 4 batch 4: manual single Testnet order, **locked by default**. No migration. No worker, pipeline or copy path sends orders; an operator asks for one order at a time.

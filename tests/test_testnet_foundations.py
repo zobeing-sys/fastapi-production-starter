@@ -453,3 +453,28 @@ def test_agent_wallet_is_never_reused_and_lifecycle_is_enforced(engine):
             "ORDER BY id DESC LIMIT 5")).scalars().all()
     blob = json.dumps(audit)
     assert _addr(21) not in blob and _addr(20) not in blob  # suffixes only
+
+
+@pytest.mark.parametrize("stored", [
+    "ab" * 32,                 # wallet display without the 0x prefix
+    "0X" + "ab" * 32,
+    '"0x' + "ab" * 32 + '"',   # pasted with quotes
+    "'" + "ab" * 32 + "'",
+    "  0x" + "ab" * 32 + "\n",
+])
+def test_testnet_key_accepts_common_display_formats(stored):
+    env = {credentials.TESTNET_AGENT_KEY_ENV: stored}
+    key = credentials.load_testnet_agent_key(env)
+    assert key.reveal_for_signing() == KEY
+
+
+@pytest.mark.parametrize("stored,problem", [
+    ("0x" + "ab" * 20, "looks_like_an_address"),
+    ("0x" + "ab" * 31, "wrong_length"),
+    ("0x" + "zz" * 32, "non_hex_characters"),
+])
+def test_malformed_key_error_names_the_problem_without_the_value(stored, problem):
+    with pytest.raises(credentials.CredentialError) as err:
+        credentials.load_testnet_agent_key({credentials.TESTNET_AGENT_KEY_ENV: stored})
+    assert problem in str(err.value)
+    assert stored not in str(err.value) and stored[2:12] not in str(err.value)
