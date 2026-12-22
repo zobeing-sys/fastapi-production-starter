@@ -478,3 +478,104 @@ def test_api_refuses_unsigned_or_unconfirmed_changes(api):
     assert client.post("/service/auto-selection", content=raw,
                        headers=tampered).status_code in (401, 403)
     assert json.loads(raw)["enabled"] is True
+
+
+# --- rate-limit fit (production finding: a 120-weight fills page never fit
+# under the P3 ceiling beside the monitoring baseline) ----------------------
+
+
+def test_fills_are_read_under_their_own_p2_class_and_portfolio_stays_p3():
+    from app.services.rate_limit_priority import (
+        P2,
+        P3,
+        WORK_CLASS_PRIORITY,
+        current_work_class,
+    )
+
+    seen = {}
+
+    def info(body):
+        seen["portfolio"] = current_work_class()
+        return portfolio()
+
+    def reader(wallet, cursor):
+        seen["fills"] = current_work_class()
+        return fills()
+
+    from app.services.rate_limit_priority import request_priority
+    with request_priority(ts.TRADER_SELECTION):
+        ts.evaluate_wallet("0x" + "1" * 40, now_ms=NOW_MS, info=info,
+                           fill_reader=reader, sleep=lambda s: None)
+    assert seen == {"portfolio": "TRADER_SELECTION",
+                    "fills": "TRADER_SELECTION_FILLS"}
+    assert WORK_CLASS_PRIORITY["TRADER_SELECTION"] == P3
+    assert WORK_CLASS_PRIORITY["TRADER_SELECTION_FILLS"] == P2
+
+
+def test_full_window_on_fills_waits_and_retries_instead_of_losing_the_portfolio():
+    pauses, attempts = [], []
+
+    def reader(wallet, cursor):
+        attempts.append(cursor)
+        if len(attempts) < 3:
+            raise RateLimitDenied("hyperliquid_info", "TRADER_SELECTION_FILLS",
+                                  "priority_ceiling_reached")
+        return fills()
+
+    portfolio_calls = []
+
+    def info(body):
+        portfolio_calls.append(body)
+        return portfolio()
+
+    evaluation = ts.evaluate_wallet("0x" + "2" * 40, now_ms=NOW_MS, info=info,
+                                    fill_reader=reader, sleep=pauses.append)
+    assert evaluation.verdict.passed
+    assert len(portfolio_calls) == 1
+    assert pauses == [ts.FILL_RETRY_PAUSE_SECONDS] * 2
+
+
+def test_other_refusals_and_exhausted_retries_still_stop():
+    def paused(wallet, cursor):
+        raise RateLimitDenied("hyperliquid_info", "TRADER_SELECTION_FILLS",
+                              "paused_for_recovery")
+
+    pauses = []
+    with pytest.raises(RateLimitDenied):
+        ts.evaluate_wallet("0x" + "3" * 40, now_ms=NOW_MS,
+                           info=lambda b: portfolio(), fill_reader=paused,
+                           sleep=pauses.append)
+    assert pauses == []
+
+    def full(wallet, cursor):
+        raise RateLimitDenied("hyperliquid_info", "TRADER_SELECTION_FILLS",
+                              "priority_ceiling_reached")
+
+    with pytest.raises(RateLimitDenied):
+        ts.evaluate_wallet("0x" + "4" * 40, now_ms=NOW_MS,
+                           info=lambda b: portfolio(), fill_reader=full,
+                           sleep=pauses.append)
+    assert len(pauses) == ts.FILL_RETRY_ATTEMPTS - 1
+
+
+def test_a_fills_page_fits_beside_the_monitoring_baseline():
+    """With the recommended 600 budget and about 50 of monitoring weight in
+    the window, portfolio (20, P3) and one fills page (120, P2) both fit;
+    the fills page would not fit under the P3 ceiling."""
+    import math
+
+    from app.services.rate_limit_priority import (
+        P2,
+        P3,
+        PRIORITY_CEILINGS,
+        RECOMMENDED_HYPERLIQUID_WEIGHT_BUDGET,
+        hyperliquid_request_weight,
+    )
+
+    budget = RECOMMENDED_HYPERLIQUID_WEIGHT_BUDGET
+    page = hyperliquid_request_weight(
+        {"type": "userFillsByTime", "user": "0x" + "5" * 40,
+         "startTime": 0}, environ={}).reserve_weight
+    used = 50 + 20
+    assert used + page > math.floor(budget * PRIORITY_CEILINGS[P3])
+    assert used + page <= math.floor(budget * PRIORITY_CEILINGS[P2])

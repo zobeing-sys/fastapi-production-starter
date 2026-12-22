@@ -10,8 +10,12 @@ every tick (60 s):
 1. evaluates up to 2 traders of the pool (recent Nansen Top 100 plus the
    owner's follows) against the validated rule
    (`docs/specs/TRADER_SELECTION_RULE.md`), at most once a day per trader,
-   from public Hyperliquid data (`portfolio`, `userFillsByTime`) at the lowest
-   request priority (P3, work class `TRADER_SELECTION`);
+   from public Hyperliquid data: `portfolio` first at the lowest request
+   priority (P3, work class `TRADER_SELECTION`, weight 20), then, only for a
+   trader whose portfolio passes, `userFillsByTime` at P2 (work class
+   `TRADER_SELECTION_FILLS`; a page reserves 120, more than the P3 ceiling
+   leaves beside monitoring). A fills page refused because the window is full
+   is retried after 15 s (up to 6 tries); any other refusal stops the tick;
 2. ranks the traders that pass (score = 90-day return − ½ × 90-day drawdown;
    +10 for the owner's follows; +5 for traders already selected, against churn);
 3. fills the monitoring slots the owner's own monitoring leaves free (10 at

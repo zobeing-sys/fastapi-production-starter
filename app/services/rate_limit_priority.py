@@ -71,6 +71,7 @@ MARKET_DATA = "MARKET_DATA"
 ASSET_RISK_REFRESH = "ASSET_RISK_REFRESH"
 NANSEN_DISCOVERY = "NANSEN_DISCOVERY"
 TRADER_SELECTION = "TRADER_SELECTION"
+TRADER_SELECTION_FILLS = "TRADER_SELECTION_FILLS"
 CHARTS_ANALYTICS = "CHARTS_ANALYTICS"
 UNCLASSIFIED = "UNCLASSIFIED"
 
@@ -83,6 +84,10 @@ WORK_CLASS_PRIORITY = {
     CLOCK_HEALTH: P1,
     MARKET_DATA: P2,
     ASSET_RISK_REFRESH: P2,
+    # One fills page reserves 120 of weight, more than the P3 ceiling leaves
+    # beside the monitoring baseline; only traders whose portfolio already
+    # passes reach this step, a few a day.
+    TRADER_SELECTION_FILLS: P2,
     NANSEN_DISCOVERY: P3,
     TRADER_SELECTION: P3,
     CHARTS_ANALYTICS: P3,

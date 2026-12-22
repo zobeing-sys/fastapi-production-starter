@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -41,6 +42,7 @@ from app.services.hyperliquid_account_state import post_info_request
 from app.services.hyperliquid_historical_fills import fetch_user_fills
 from app.services.rate_limit_priority import (
     TRADER_SELECTION,
+    TRADER_SELECTION_FILLS,
     RateLimitDenied,
     request_priority,
 )
@@ -76,6 +78,12 @@ EVALUATION_FRESHNESS = timedelta(hours=36)
 EVALUATIONS_PER_TICK = 2
 FILL_PAGE_SIZE = 2000
 MAX_FILL_PAGES = 5
+# A fills page refused because the window is full is retried after a pause
+# (the window frees itself within a minute) instead of losing the portfolio
+# already read; any other refusal stops the tick.
+FILL_RETRY_PAUSE_SECONDS = 15
+FILL_RETRY_ATTEMPTS = 6
+RETRYABLE_DENIAL = "priority_ceiling_reached"
 DATA_UNAVAILABLE = "data_unavailable"
 
 
@@ -155,11 +163,24 @@ def due_candidates(connection, *, now: datetime, limit: int) -> list:
            "unavailable": DATA_UNAVAILABLE, "limit": limit}).all()
 
 
-def _fetch_fills(wallet: str, start_ms: int, fill_reader) -> tuple[list, bool]:
+def _read_page(wallet: str, cursor: int, fill_reader, sleep) -> list:
+    for attempt in range(FILL_RETRY_ATTEMPTS):
+        try:
+            with request_priority(TRADER_SELECTION_FILLS):
+                return fill_reader(wallet, cursor)
+        except RateLimitDenied as exc:
+            if exc.reason != RETRYABLE_DENIAL or attempt == FILL_RETRY_ATTEMPTS - 1:
+                raise
+            sleep(FILL_RETRY_PAUSE_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def _fetch_fills(wallet: str, start_ms: int, fill_reader,
+                 sleep=time.sleep) -> tuple[list, bool]:
     fills: list = []
     cursor = start_ms
     for _page in range(MAX_FILL_PAGES):
-        page = fill_reader(wallet, cursor)
+        page = _read_page(wallet, cursor, fill_reader, sleep)
         fills.extend(page)
         if len(page) < FILL_PAGE_SIZE:
             return fills, False
@@ -179,7 +200,7 @@ class Evaluation:
 
 
 def evaluate_wallet(wallet: str, *, now_ms: int, info=None,
-                    fill_reader=None) -> Evaluation:
+                    fill_reader=None, sleep=time.sleep) -> Evaluation:
     """Measure one trader. RateLimitDenied propagates (try again later)."""
     info = info or post_info_request
     fill_reader = fill_reader or fetch_user_fills
@@ -195,7 +216,7 @@ def evaluate_wallet(wallet: str, *, now_ms: int, info=None,
         return Evaluation(rule.verdict(portfolio, None), portfolio, None)
     try:
         raw, truncated = _fetch_fills(
-            wallet, now_ms - rule.WINDOW_DAYS * rule.DAY_MS, fill_reader)
+            wallet, now_ms - rule.WINDOW_DAYS * rule.DAY_MS, fill_reader, sleep)
     except RateLimitDenied:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -244,7 +265,7 @@ class TickResult:
 
 
 def evaluation_tick(engine, *, now: datetime, limit: int = EVALUATIONS_PER_TICK,
-                    info=None, fill_reader=None) -> TickResult:
+                    info=None, fill_reader=None, sleep=time.sleep) -> TickResult:
     result = TickResult()
     with engine.connect() as connection:
         due = due_candidates(connection, now=now, limit=limit)
@@ -253,7 +274,8 @@ def evaluation_tick(engine, *, now: datetime, limit: int = EVALUATIONS_PER_TICK,
         try:
             with request_priority(TRADER_SELECTION):
                 evaluation = evaluate_wallet(row.wallet_address, now_ms=now_ms,
-                                             info=info, fill_reader=fill_reader)
+                                             info=info, fill_reader=fill_reader,
+                                             sleep=sleep)
         except RateLimitDenied as exc:
             result.stopped_reason = f"rate_limited:{exc.reason}"
             break

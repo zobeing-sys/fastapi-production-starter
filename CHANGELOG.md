@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Automatic selection: a trader's fills page (weight 120) never fit under the P3 ceiling (150 of 600) beside the monitoring baseline, so every tick read the portfolio and then stopped. Fills are now read under their own P2 work class `TRADER_SELECTION_FILLS` (the cheap portfolio stage stays P3), and a page refused because the window is full is retried after a pause instead of being restarted.
+
 ### Added
 - Lot 6, automatic trader selection (Shadow only): one owner authorization (`/service/auto-selection`) replaces the per-trader monitoring request. The `trader-discovery` worker evaluates the Top 100 pool and the owner's follows against the validated rule (90-day history, PnL positive over 30 and 90 days, drawdown ≤ 35 %, no order above 50 % of gains, ≤ 100 fills a day) from public Hyperliquid data, ranks the traders that pass, and fills the free monitoring slots. A trader that fails or is outranked is paused for new risk, kept until its Shadow positions close, then released. Migration `0034_auto_trader_selection`; runbook `docs/operations/auto-selection.md`; tests `tests/test_auto_trader_selection.py`.
 
