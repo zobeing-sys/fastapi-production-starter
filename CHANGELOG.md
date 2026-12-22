@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Prompt 4 lot 5a: **Testnet mirror of Shadow fills**, OFF by default (migration `0033_testnet_mirror`).
+  - `app/execution/testnet_mirror.py`: each new Shadow fill of the owner (OPEN, INCREASE, REDUCE, FULL_CLOSE) becomes one IOC Testnet order through every manual-order gate (`manual_orders.place_mirror_order`). The client order id comes from the fill's Execution Intent and `testnet_mirror_records` holds one row per fill, so a decision is never sent twice, even after a restart.
+  - Entries are sent only within 90 s of the Shadow fill (otherwise `SKIPPED stale_entry`) and are cut down to the 100 USD Testnet cap. Exits are never refused for their value, are cut down to the open Testnet position, and wait for the next pass when position or market data is missing; later fills never overtake a waiting exit.
+  - Turning the mirror on never replays the Shadow history: before its first record it looks only at fills of the last 90 s.
+  - The Shadow decision worker runs one mirror pass after each decision pass when `TESTNET_MIRROR_ENABLED=true` (on top of `TESTNET_ORDER_SUBMISSION_ENABLED`, the key, the TESTNET switch and an approved Agent Wallet). Leverage stays the account's setting on Hyperliquid.
+  - `SHADOW_PRODUCTION_APPROVED` (default false): the owner's explicit approval to run the Shadow API and the Shadow decision engine with `ENVIRONMENT=production`. Without it, production still refuses both flags.
+  - Tests: `tests/test_testnet_mirror.py` (real Shadow fills, fake exchange and info).
+
 ### Fixed
 
 - Manual Testnet orders: a REDUCE or FULL_CLOSE must now go **against** the account's open position on the asset and be no larger than it. The position is read from public Testnet data (`clearinghouseState`) before anything is written. New refusals (409): `side_does_not_reduce_position`, `no_open_position`, `size_above_position`, `position_unavailable` (the position cannot be read: fail closed). Found on 2026-12-21, when a close was sent as a BUY on a long; the exchange's reduce-only refused it. Reduce-only stays on as a second guard.

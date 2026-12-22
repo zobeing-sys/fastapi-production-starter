@@ -45,8 +45,11 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # pipeline), 0027 (Shadow pending entries) and 0028 (Shadow executor
     # and ledger), 0029 (Shadow alerts), 0030 (Testnet foundations) and
     # 0031 (Testnet agent verification) and 0032 (Testnet order
-    # submission); one head only.
-    assert script.get_heads() == ["0032_testnet_order_submission"]
+    # submission) and 0033 (Testnet mirror); one head only.
+    assert script.get_heads() == ["0033_testnet_mirror"]
+    assert script.get_revision("0033_testnet_mirror").down_revision == (
+        "0032_testnet_order_submission"
+    )
     assert script.get_revision("0032_testnet_order_submission").down_revision == (
         "0031_testnet_agent_verification"
     )

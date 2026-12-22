@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     # Shadow decision pipeline with the PROVISIONAL scoring policy: development
     # and synthetic testing only. Production refuses the flag.
     shadow_decision_engine_enabled: bool = False
+    # Prompt 4 lot 5: the owner's explicit approval to run the Shadow API and
+    # the Shadow decision engine in production. Shadow sends no orders; Testnet
+    # orders need their own flags on top (TESTNET_MIRROR_ENABLED and
+    # TESTNET_ORDER_SUBMISSION_ENABLED).
+    shadow_production_approved: bool = False
     # Base44 user id that owns the Day-1 Follow rows (owner "primary").
     # Empty means unmapped: /shadow/traders fails closed.
     shadow_primary_owner_id: str = Field(default="", max_length=50)
@@ -232,12 +237,13 @@ class Settings(BaseSettings):
                     "DEBUG must be false in production"
                 )
 
-            if self.shadow_api_enabled:
+            if self.shadow_api_enabled and not self.shadow_production_approved:
                 raise ValueError(
                     "SHADOW_API_ENABLED is not approved for production"
                 )
 
-            if self.shadow_decision_engine_enabled:
+            if (self.shadow_decision_engine_enabled
+                    and not self.shadow_production_approved):
                 raise ValueError(
                     "SHADOW_DECISION_ENGINE_ENABLED is not approved for production"
                 )

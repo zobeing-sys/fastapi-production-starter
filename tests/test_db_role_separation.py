@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0032_testnet_order_submission"
+HEAD = "0033_testnet_mirror"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:

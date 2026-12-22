@@ -181,6 +181,19 @@ def test_production_refuses_the_shadow_api():
         make_settings(**production, shadow_api_enabled=True)
 
 
+def test_owner_approval_allows_shadow_in_production():
+    production = {
+        "environment": "production",
+        "database_ssl_mode": "require",
+        "jwt_secret": "x" * 40,
+        "backend_service_token": "y" * 40,
+        "shadow_production_approved": True,
+    }
+    settings = make_settings(**production, shadow_api_enabled=True,
+                             shadow_decision_engine_enabled=True)
+    assert settings.shadow_api_enabled and settings.shadow_decision_engine_enabled
+
+
 def test_the_shadow_routes_are_exactly_the_contract_routes(api):
     routes = {
         (method, route.path)
