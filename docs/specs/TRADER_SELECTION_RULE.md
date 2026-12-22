@@ -34,7 +34,6 @@ a trader with missing data **fails** the filter.
 - at least 90 days of history;
 - PnL positive over **both** 30 and 90 days, not only cumulative;
 - maximum drawdown under a set ceiling (to fix with the owner, proposal ≤ 35 %);
-- average leverage reasonable (proposal ≤ 10x);
 - concentration: no single trade above 50 % of total gains;
 - copyable rhythm: no sub-minute strategies, sizes we can scale down to the
   exchange minimum (about $10 per order);
@@ -58,3 +57,22 @@ A trader who leaves the pool or fails a filter:
 - has open copied positions closed under the existing exit rules;
 - is replaced by the next best trader **already proven in Shadow**, never by a
   trader straight from the leaderboard.
+
+## Owner decision: copy the trader's settings faithfully (2026-12-22)
+
+FomoCopy **does not override a copied trader's own settings**. The owner's
+words: the traders choose these settings on purpose.
+
+- **Leverage**: each copied position uses the trader's leverage and margin
+  mode (cross or isolated). FomoCopy never forces 1x/2x and never applies the
+  account default in its place.
+- **No leverage filter** in selection. The earlier proposal "≤ 10x" is removed.
+- What still applies: the **size** of each copied position comes from our own
+  capital allocation and the Prompt 5 caps. Mirroring the leverage changes the
+  margin used and the liquidation distance, not the amount committed.
+- This **overrides** Prompt 5 §19 "prefer low leverage, 1x where technically
+  practical" for copied positions, by the owner's decision. Prompt 5's "do not
+  automatically increase leverage" is read as: FomoCopy never raises leverage
+  above what the trader uses.
+- Manual Testnet orders from the control plane use the account setting. The
+  first real fill ran at 20x cross, Hyperliquid's default.
