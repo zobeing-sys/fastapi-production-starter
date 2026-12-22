@@ -42,9 +42,48 @@ def now():
     return datetime.now(UTC)
 
 
-def filled(size="0.00099", px="100000"):
-    return FakeExchange(_ok({"filled": {"totalSz": size, "avgPx": px,
-                                        "oid": 7}}))
+LEVERAGE_OK = {"status": "ok", "response": {"type": "default"}}
+TRADER_SETTING = {"type": "isolated", "value": 7}
+
+
+class MirrorExchange(FakeExchange):
+    """Answers ``updateLeverage`` (kept apart in ``leverage_calls``) and
+    sends every order to the base fake."""
+
+    def __init__(self, answer=None, error=None, leverage_answer=LEVERAGE_OK,
+                 leverage_error=None):
+        super().__init__(answer, error)
+        self.leverage_answer, self.leverage_error = leverage_answer, leverage_error
+        self.leverage_calls = []
+
+    def __call__(self, url, body):
+        if body["action"]["type"] == "updateLeverage":
+            self.leverage_calls.append(body["action"])
+            self.leverage_signature = body["signature"]
+            if self.leverage_error:
+                raise testnet_exchange.ExchangeTransportError(self.leverage_error)
+            return self.leverage_answer
+        return super().__call__(url, body)
+
+
+class TraderInfo:
+    """The copied trader's public clearinghouse state (Mainnet stand-in)."""
+
+    def __init__(self, setting=TRADER_SETTING, coin=None, fail=False):
+        self.setting, self.coin, self.fail, self.calls = setting, coin, fail, []
+
+    def __call__(self, body):
+        self.calls.append(body)
+        if self.fail:
+            raise RuntimeError("unreachable")
+        positions = [] if self.setting is None else [{"type": "oneWay", "position": {
+            "coin": self.coin, "szi": "1.5", "leverage": self.setting}}]
+        return {"assetPositions": positions}
+
+
+def filled(size="0.00099", px="100000", **kwargs):
+    return MirrorExchange(_ok({"filled": {"totalSz": size, "avgPx": px,
+                                          "oid": 7}}), **kwargs)
 
 
 @pytest.fixture
@@ -82,18 +121,25 @@ def world(engine, make_asset):  # noqa: F811
     world.purge()
 
 
-def info(world, *, position=None, **kwargs):
-    meta = {"universe": [{"name": "BTC", "szDecimals": 5},
-                         {"name": world.coin, "szDecimals": 5}]}
+def info(world, *, position=None, position_setting=TRADER_SETTING,
+         max_leverage=50, **kwargs):
+    meta = {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 50},
+                         {"name": world.coin, "szDecimals": 5,
+                          "maxLeverage": max_leverage}]}
     positions = {world.coin: position} if position is not None else None
-    return FakeInfo(meta=meta, mids={world.coin: "100000"},
+    fake = FakeInfo(meta=meta, mids={world.coin: "100000"},
                     positions=positions, **kwargs)
+    for entry in fake.answers["clearinghouseState"]["assetPositions"]:
+        entry["position"]["leverage"] = position_setting
+    return fake
 
 
-def mirror(world, exchange, info_transport, *, environ=MIRROR_ENV, clock=now):
+def mirror(world, exchange, info_transport, *, environ=MIRROR_ENV, clock=now,
+           trader_info=None):
     return testnet_mirror.mirror_pass(
         world.engine, owner_id=world.owner, clock=clock, environ=environ,
-        info_transport=info_transport, exchange_transport=exchange)
+        info_transport=info_transport, exchange_transport=exchange,
+        trader_info=trader_info or TraderInfo(coin=world.coin))
 
 
 def records(world):
@@ -214,7 +260,7 @@ def test_turning_the_mirror_on_ignores_shadow_history(world):
 
 def test_unmatched_ioc_is_recorded_as_submitted(world):
     executed(world)
-    exchange = FakeExchange(_ok(NO_MATCH))
+    exchange = MirrorExchange(_ok(NO_MATCH))
     mirror(world, exchange, info(world))
     [record] = records(world)
     assert record.outcome == "SUBMITTED"
@@ -263,6 +309,158 @@ def test_exit_with_no_testnet_position_is_refused_and_recorded(world):
     assert records(world)[-1].reason == "no_open_position"
 
 
+# --- leverage and margin mode (lot 5b) --------------------------------------
+
+
+def _audits(world, prefix):
+    with world.engine.connect() as db:
+        return db.execute(text(
+            "SELECT action, after_state FROM audit_events WHERE action LIKE :p "
+            "ORDER BY id"), {"p": prefix + "%"}).all()
+
+
+def test_entry_sets_the_traders_leverage_and_margin_mode_first(world):
+    from app.execution.testnet_signer import recover_testnet_signer
+
+    executed(world)
+    exchange = filled()
+    trader = TraderInfo(setting={"type": "cross", "value": 12}, coin=world.coin)
+    result = mirror(world, exchange, info(world), trader_info=trader)
+    assert result.submitted == 1
+    assert trader.calls == [{"type": "clearinghouseState", "user": world.wallet}]
+    [action] = exchange.leverage_calls
+    assert action == {"type": "updateLeverage", "asset": 1, "isCross": True,
+                      "leverage": 12}
+    [record] = records(world)
+    assert record.detail["leverage"] == 12
+    assert record.detail["margin_mode"] == "cross"
+    submitted, outcome = _audits(world, "TESTNET_LEVERAGE")[-2:]
+    assert submitted.action == "TESTNET_LEVERAGE_SUBMITTED"
+    assert outcome.after_state["accepted"] is True
+    assert outcome.after_state["margin_mode"] == "cross"
+    # The leverage action is signed by the approved agent, like an order.
+    assert recover_testnet_signer(action, submitted.after_state["nonce"],
+                                  exchange_signature(world, exchange)) == TEST_SIGNER
+
+
+def exchange_signature(world, exchange):
+    return exchange.leverage_signature
+
+
+def test_isolated_mode_is_kept_isolated(world):
+    executed(world)
+    exchange = filled()
+    mirror(world, exchange, info(world),
+           trader_info=TraderInfo(setting={"type": "isolated", "value": 3,
+                                           "rawUsd": "-10"}, coin=world.coin))
+    [action] = exchange.leverage_calls
+    assert action["isCross"] is False and action["leverage"] == 3
+
+
+def test_unknown_trader_leverage_skips_the_entry_without_a_guess(world):
+    executed(world)
+    for trader in (TraderInfo(fail=True), TraderInfo(setting=None, coin="x"),
+                   TraderInfo(setting={"type": "weird", "value": 3})):
+        with world.engine.begin() as db:
+            db.execute(text("TRUNCATE testnet_mirror_records"))
+        exchange = filled()
+        result = mirror(world, exchange, info(world), trader_info=trader)
+        assert result.skipped == 1 and result.submitted == 0
+        assert exchange.calls == [] and exchange.leverage_calls == []
+        assert records(world)[-1].reason == "trader_leverage_unavailable"
+
+
+def test_setting_above_the_testnet_maximum_is_refused_never_lowered(world):
+    executed(world)
+    exchange = filled()
+    result = mirror(world, exchange, info(world, max_leverage=10),
+                    trader_info=TraderInfo(setting={"type": "cross", "value": 20},
+                                           coin=world.coin))
+    assert result.refused == 1
+    assert exchange.calls == [] and exchange.leverage_calls == []
+    assert records(world)[-1].reason == "leverage_above_testnet_max"
+    assert records(world)[-1].detail["leverage"] == 20
+
+
+def test_an_open_position_with_another_setting_is_never_overridden(world):
+    executed(world, choice="BASE_UNIT")
+    mirror(world, filled(), info(world))
+    world.event(world.wallet, world.coin, "INCREASE", after=D("1.5"))
+    world.run()
+    exchange = filled()
+    result = mirror(world, exchange,
+                    info(world, position="0.00099",
+                         position_setting={"type": "cross", "value": 25}))
+    assert result.refused == 1
+    assert exchange.calls == [] and exchange.leverage_calls == []
+    assert records(world)[-1].reason == "leverage_conflict_open_position"
+
+
+def test_an_open_position_with_the_same_setting_is_increased(world):
+    executed(world, choice="BASE_UNIT")
+    mirror(world, filled(), info(world))
+    world.event(world.wallet, world.coin, "INCREASE", after=D("1.5"))
+    world.run()
+    exchange = filled()
+    result = mirror(world, exchange, info(world, position="0.00099"))
+    assert result.submitted == 1 and len(exchange.calls) == 1
+
+
+def test_a_refused_or_lost_leverage_change_sends_no_order(world):
+    executed(world)
+    refused = filled(leverage_answer={"status": "err",
+                                      "response": "Leverage too high"})
+    result = mirror(world, refused, info(world))
+    assert result.refused == 1 and refused.calls == []
+    assert records(world)[-1].reason == "leverage_update_refused"
+    assert orders(world) == []
+    assert _audits(world, "TESTNET_LEVERAGE_RESULT")[-1].after_state[
+        "accepted"] is False
+
+    with world.engine.begin() as db:
+        db.execute(text("TRUNCATE testnet_mirror_records"))
+    lost = filled(leverage_error="TIMEOUT")
+    result = mirror(world, lost, info(world))
+    assert result.refused == 1 and lost.calls == []
+    assert records(world)[-1].reason == "leverage_update_unknown"
+
+    # The account lease was released both times: the next entry goes out.
+    with world.engine.begin() as db:
+        db.execute(text("TRUNCATE testnet_mirror_records"))
+    result = mirror(world, filled(), info(world))
+    assert result.submitted == 1
+
+
+def test_exits_never_change_the_setting(world):
+    _open_and_close(world)
+    exchange = filled()
+    trader = TraderInfo(coin=world.coin)
+    result = mirror(world, exchange, info(world, position="0.00099"),
+                    trader_info=trader)
+    assert result.submitted == 1
+    assert exchange.leverage_calls == [] and trader.calls == []
+
+
+def test_leverage_parsing_and_action_shape():
+    from app.execution.leverage import (
+        LeverageSetting,
+        parse_leverage,
+        update_leverage_action,
+    )
+
+    assert parse_leverage({"leverage": {"type": "cross", "value": 5}}) == \
+        LeverageSetting(5, True)
+    assert parse_leverage({"leverage": {"type": "isolated", "value": 2,
+                                        "rawUsd": "-3"}}) == LeverageSetting(2, False)
+    for bad in ({}, {"leverage": None}, {"leverage": {"type": "cross"}},
+                {"leverage": {"type": "cross", "value": 0}},
+                {"leverage": {"type": "cross", "value": True}},
+                {"leverage": {"type": "cross", "value": "5"}}):
+        assert parse_leverage(bad) is None
+    assert list(update_leverage_action(3, LeverageSetting(4, False))) == [
+        "type", "asset", "isCross", "leverage"]
+
+
 # --- worker wiring ----------------------------------------------------------
 
 
@@ -271,7 +469,8 @@ def test_worker_runs_the_mirror_when_its_flag_is_on(world):
     exchange = filled()
     result = shadow_decision_worker.mirror_testnet(
         world.engine, world.owner, environ=MIRROR_ENV, clock=now,
-        info_transport=info(world), exchange_transport=exchange)
+        info_transport=info(world), exchange_transport=exchange,
+        trader_info=TraderInfo(coin=world.coin))
     assert result.submitted == 1
 
 

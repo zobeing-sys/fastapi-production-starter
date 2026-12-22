@@ -41,6 +41,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.execution import leverage as leverage_rules
 from app.execution import locks, orders, testnet_exchange
 from app.execution.credentials import CredentialError, load_testnet_agent_key
 from app.execution.environment import ExecutionDisabled, require_execution_enabled
@@ -80,6 +81,9 @@ class ManualOrderRequest:
     size: Decimal
     limit_price: Decimal
     event_type: str = "OPEN"
+    # Mirror entries only (lot 5b): the copied trader's setting, applied on
+    # Testnet before the order; None keeps the account's current setting.
+    leverage: Any = None
 
 
 # --- public market data -----------------------------------------------------
@@ -184,6 +188,37 @@ def check_reduces_position(position: Decimal, *, is_buy: bool,
         raise ManualOrderRefused("size_above_position")
 
 
+def _check_leverage(setting, master: str, asset: str, *,
+                    transport: InfoTransport | None) -> None:
+    """Refuse a setting we could only apply by changing it or another's."""
+    try:
+        if setting.value > leverage_rules.testnet_max_leverage(
+                asset, transport=transport):
+            raise ManualOrderRefused("leverage_above_testnet_max")
+        current = leverage_rules.testnet_position_leverage(
+            master, asset, transport=transport)
+    except leverage_rules.LeverageUnavailable as exc:
+        raise ManualOrderRefused(exc.reason) from exc
+    if current is not None and current != setting:
+        raise ManualOrderRefused("leverage_conflict_open_position")
+
+
+def _apply_leverage(engine, request: ManualOrderRequest, asset: AssetSpec,
+                    setting, *, signer: TestnetSigner, holder: str,
+                    clock: Callable[[], datetime], environ,
+                    exchange_transport) -> None:
+    try:
+        testnet_exchange.set_testnet_leverage(
+            engine, account_id=request.account_id, asset_index=asset.index,
+            asset=asset.name, setting=setting, signer=signer, holder=holder,
+            clock=clock, transport=exchange_transport, environ=environ)
+    except testnet_exchange.ExchangeTransportError as exc:
+        # The setting is unknown now: the entry must not follow.
+        raise ManualOrderRefused("leverage_update_unknown") from exc
+    except ExecutionDisabled as exc:
+        raise ManualOrderRefused("testnet_execution_disabled") from exc
+
+
 def _signer(environ) -> TestnetSigner:
     try:
         key = load_testnet_agent_key(environ)
@@ -285,6 +320,9 @@ def _place(engine, request: ManualOrderRequest, *, intent: UUID,
     if (cap_exits or not is_exit) and \
             order.size * order.limit_price > MAX_NOTIONAL_USD:
         raise ManualOrderRefused("notional_above_cap")
+    leverage = None if is_exit else request.leverage
+    if leverage is not None:
+        _check_leverage(leverage, master, asset.name, transport=info_transport)
 
     holder = f"{holder_prefix}:{intent}"
     with engine.begin() as connection:
@@ -293,13 +331,18 @@ def _place(engine, request: ManualOrderRequest, *, intent: UUID,
                                           holder=holder, now=clock(),
                                           ttl=LEASE_TTL):
             raise ManualOrderRefused("worker_lease_busy")
-        orders.register_order(
-            connection, execution_intent_id=intent,
-            event_type=request.event_type,
-            source_event_id=source_event_id or intent,
-            account_id=request.account_id, asset=asset.name,
-            copy_relationship_id=None)
     try:
+        if leverage is not None:
+            _apply_leverage(engine, request, asset, leverage, signer=signer,
+                            holder=holder, clock=clock, environ=environ,
+                            exchange_transport=exchange_transport)
+        with engine.begin() as connection:
+            orders.register_order(
+                connection, execution_intent_id=intent,
+                event_type=request.event_type,
+                source_event_id=source_event_id or intent,
+                account_id=request.account_id, asset=asset.name,
+                copy_relationship_id=None)
         testnet_exchange.submit_testnet_order(
             engine, order=order, signer=signer, holder=holder, clock=clock,
             transport=exchange_transport, environ=environ)

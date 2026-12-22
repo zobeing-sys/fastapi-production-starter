@@ -305,3 +305,60 @@ def submit_testnet_order(engine, *, order: TestnetOrder, signer: TestnetSigner,
     with engine.begin() as connection:
         return record_testnet_outcome(connection, prepared, answer=answer,
                                       transport_error=failure, now=clock())
+
+
+# --- leverage (lot 5b) ------------------------------------------------------
+
+
+def set_testnet_leverage(engine, *, account_id, asset_index: int, asset: str,
+                         setting, signer: TestnetSigner, holder: str,
+                         clock: Callable[[], datetime],
+                         transport: Transport | None = None,
+                         environ=None) -> None:
+    """Sign and send one ``updateLeverage`` action, under the order gates.
+
+    Same gates as an order: the submission flag, TESTNET execution enabled,
+    an approved agent that is the signer, the caller's worker lease and the
+    clock gate for an entry. Raises SubmissionBlocked when a gate refuses or
+    the exchange refuses the change, ExchangeTransportError when the answer
+    is lost (the setting is then unknown and the entry must not follow).
+    """
+    from app.execution.leverage import update_leverage_action
+
+    now = clock()
+    with engine.begin() as connection:
+        if not submission_flag_enabled(environ):
+            raise SubmissionBlocked("submission_flag_off")
+        require_execution_enabled(connection, "TESTNET")
+        if not _agent_ready(connection, account_id, signer.address):
+            raise SubmissionBlocked("agent_not_approved")
+        if locks.lease_holder(connection, account_id, now) != holder:
+            raise SubmissionBlocked("worker_lease_not_held")
+        decision = clock_gate_now(connection, "OPEN", now)
+        if not decision.allowed:
+            raise SubmissionBlocked(f"clock_{decision.reason}")
+        nonce = next_nonce(connection, signer.address, int(now.timestamp() * 1000))
+        action = update_leverage_action(asset_index, setting)
+        signature, action_hash = signer.sign_testnet_action(action, nonce)
+        record_audit(connection, action="TESTNET_LEVERAGE_SUBMITTED",
+                     target=f"testnet_account:{account_id}",
+                     after={"environment": "TESTNET", "asset": asset.upper(),
+                            **setting.describe(), "nonce": nonce,
+                            "action_hash": action_hash})
+    url = testnet_endpoint("exchange")
+    assert_testnet_url(url)
+    answer = (transport or _urllib_transport)(
+        url, {"action": action, "nonce": nonce, "signature": signature,
+              "vaultAddress": None})
+    accepted = isinstance(answer, dict) and answer.get("status") == "ok"
+    with engine.begin() as connection:
+        record_audit(connection, action="TESTNET_LEVERAGE_RESULT",
+                     target=f"testnet_account:{account_id}",
+                     after={"environment": "TESTNET", "asset": asset.upper(),
+                            **setting.describe(), "accepted": accepted,
+                            "error": None if accepted else str(
+                                answer.get("response", "") if isinstance(
+                                    answer, dict) else "answer_not_an_object"
+                            )[:MAX_ERROR_TEXT]})
+    if not accepted:
+        raise SubmissionBlocked("leverage_update_refused")
