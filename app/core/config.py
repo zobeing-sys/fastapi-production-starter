@@ -97,6 +97,10 @@ class Settings(BaseSettings):
     # orders need their own flags on top (TESTNET_MIRROR_ENABLED and
     # TESTNET_ORDER_SUBMISSION_ENABLED).
     shadow_production_approved: bool = False
+    # Owner-chosen Authorized Trading Capital ("100.00", "500.00" or
+    # "1000.00") that the Shadow worker records once at start when the owner
+    # has no capital configuration yet. Empty: record nothing.
+    shadow_bootstrap_capital: str = Field(default="", max_length=10)
     # Base44 user id that owns the Day-1 Follow rows (owner "primary").
     # Empty means unmapped: /shadow/traders fails closed.
     shadow_primary_owner_id: str = Field(default="", max_length=50)

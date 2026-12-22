@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The Shadow decision worker runs one mirror pass after each decision pass when `TESTNET_MIRROR_ENABLED=true` (on top of `TESTNET_ORDER_SUBMISSION_ENABLED`, the key, the TESTNET switch and an approved Agent Wallet). Leverage stays the account's setting on Hyperliquid.
   - `SHADOW_PRODUCTION_APPROVED` (default false): the owner's explicit approval to run the Shadow API and the Shadow decision engine with `ENVIRONMENT=production`. Without it, production still refuses both flags.
   - Tests: `tests/test_testnet_mirror.py` (real Shadow fills, fake exchange and info).
+- Shadow worker start-up: `SHADOW_BOOTSTRAP_CAPITAL` (`100.00`, `500.00` or `1000.00`) records the owner's capital configuration once, through the capital policy and with an audit record, when the owner has none. Without any capital configuration the engine now waits (one warning) instead of failing on the first event. The worker logs one line at start, with the mirror state.
 
 ### Fixed
 

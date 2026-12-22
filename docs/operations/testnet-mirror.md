@@ -10,6 +10,7 @@ never touches Mainnet. Everything is off until all the switches below are on.
 | `SHADOW_DECISION_ENGINE_ENABLED` | Shadow worker service | `true` |
 | `SHADOW_PRODUCTION_APPROVED` | Shadow worker service (and API if `SHADOW_API_ENABLED`) | `true` (owner approval) |
 | `SHADOW_PRIMARY_OWNER_ID` | Shadow worker service | the Base44 owner id (same as the API) |
+| `SHADOW_BOOTSTRAP_CAPITAL` | Shadow worker service | `500.00` (recorded once if the owner has no capital) |
 | `TESTNET_MIRROR_ENABLED` | Shadow worker service | `true` |
 | `TESTNET_ORDER_SUBMISSION_ENABLED` | Shadow worker service | `true` |
 | `HL_TESTNET_AGENT_PRIVATE_KEY` | Shadow worker service | the **Testnet** API Wallet key, typed by the owner in Railway |
