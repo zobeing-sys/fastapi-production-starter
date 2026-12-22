@@ -3,7 +3,8 @@
 Runs as its own process, separate from the authoritative position worker,
 so Nansen latency or failure can never delay heartbeat, monitoring,
 reconciliation or recovery work (Prompt 2E section 23: Nansen refresh is
-the lowest priority). It never touches watchlist, consent or position data.
+the lowest priority). Discovery itself never touches watchlist, consent or
+position data.
 
 Each tick only calls run_discovery_once(trigger="SCHEDULED"). Whether a
 Nansen request is actually sent is decided there, from configuration and
@@ -11,6 +12,11 @@ durable PostgreSQL refresh records: enablement, manual budget confirmation,
 declared per-request cost, the 30-60 minute refresh interval, the rolling
 24-hour credit budget and the single-refresh advisory lock. A tick that is
 not due costs one database read and no Nansen credits.
+
+Each tick then runs one automatic trader selection tick (Lot 6) for the
+configured owner (``SHADOW_PRIMARY_OWNER_ID``): nothing is evaluated or
+selected unless that owner granted the automatic selection authorization.
+See app/services/trader_selection.py.
 
 Start with: python -m app.workers.trader_discovery_worker
 
@@ -27,7 +33,9 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
+from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
+from app.services.trader_selection import selection_tick
 
 LOG = logging.getLogger("fomocopy.trader_discovery_worker")
 
@@ -64,6 +72,23 @@ def run_scheduler_tick(engine, session_factory, **kwargs) -> dict:
     return result
 
 
+def run_selection_tick(engine, session_factory, owner_id: str, **kwargs) -> dict:
+    """Run one automatic selection tick. Never raises."""
+    if not owner_id:
+        return {"result": "NO_OWNER"}
+    try:
+        result = selection_tick(engine, session_factory, owner_id, **kwargs)
+    except Exception as exc:  # noqa: BLE001 - the scheduler must keep running
+        LOG.exception("Automatic selection tick failed")
+        return {"result": "TICK_FAILED", "error": type(exc).__name__}
+    if result.evaluated or result.actions or result.stopped_reason:
+        LOG.info("Automatic selection evaluated=%s passed=%s actions=%s stopped=%s",
+                 result.evaluated, result.passed, ",".join(result.actions) or "-",
+                 result.stopped_reason or "-")
+    return {"result": "OK", "evaluated": result.evaluated,
+            "actions": result.actions, "stopped_reason": result.stopped_reason}
+
+
 def run() -> None:
     global STOP
     logging.basicConfig(
@@ -71,11 +96,15 @@ def run() -> None:
     )
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    engine = create_engine_from_settings(get_settings())
+    settings = get_settings()
+    engine = create_engine_from_settings(settings)
+    configure_rate_limit_store(engine, producer="trader-discovery")
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     try:
         while not STOP:
             run_scheduler_tick(engine, session_factory)
+            run_selection_tick(engine, session_factory,
+                               settings.shadow_primary_owner_id)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

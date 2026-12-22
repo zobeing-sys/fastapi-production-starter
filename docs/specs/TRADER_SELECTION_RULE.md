@@ -1,6 +1,8 @@
 # Trader selection rule (validated by the owner)
 
-Status: **validated as a rule, not yet implemented.** Nothing here enables trading.
+Status: **validated; implemented in Shadow by Lot 6** (`app/selection/rule.py`,
+`app/services/trader_selection.py`, runbook `docs/operations/auto-selection.md`).
+Nothing here enables trading.
 Live copying stays governed by Prompt 5 (strict Prompt-4 GO, separate funding and
 live-authorization states, BTC/ETH/SOL only at first, $100 non-scaling capital).
 
@@ -33,10 +35,11 @@ a trader with missing data **fails** the filter.
 
 - at least 90 days of history;
 - PnL positive over **both** 30 and 90 days, not only cumulative;
-- maximum drawdown under a set ceiling (to fix with the owner, proposal ≤ 35 %);
-- concentration: no single trade above 50 % of total gains;
-- copyable rhythm: no sub-minute strategies, sizes we can scale down to the
-  exchange minimum (about $10 per order);
+- maximum drawdown over 90 days at most 35 % (measured on PnL, so deposits and
+  withdrawals never count);
+- concentration: no single order above 50 % of the realized gains over 90 days;
+- copyable rhythm: at most 100 fills a day on average over 90 days (sizes are
+  ours: our own allocation, never the trader's size);
 - copyable assets: in live mode, only assets Prompt 5 authorizes.
 
 ## 3. Shadow

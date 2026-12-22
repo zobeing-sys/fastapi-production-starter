@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Lot 6, automatic trader selection (Shadow only): one owner authorization (`/service/auto-selection`) replaces the per-trader monitoring request. The `trader-discovery` worker evaluates the Top 100 pool and the owner's follows against the validated rule (90-day history, PnL positive over 30 and 90 days, drawdown ≤ 35 %, no order above 50 % of gains, ≤ 100 fills a day) from public Hyperliquid data, ranks the traders that pass, and fills the free monitoring slots. A trader that fails or is outranked is paused for new risk, kept until its Shadow positions close, then released. Migration `0034_auto_trader_selection`; runbook `docs/operations/auto-selection.md`; tests `tests/test_auto_trader_selection.py`.
 
 - Prompt 4 lot 5a: **Testnet mirror of Shadow fills**, OFF by default (migration `0033_testnet_mirror`).
   - `app/execution/testnet_mirror.py`: each new Shadow fill of the owner (OPEN, INCREASE, REDUCE, FULL_CLOSE) becomes one IOC Testnet order through every manual-order gate (`manual_orders.place_mirror_order`). The client order id comes from the fill's Execution Intent and `testnet_mirror_records` holds one row per fill, so a decision is never sent twice, even after a restart.
