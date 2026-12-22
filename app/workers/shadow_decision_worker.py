@@ -22,6 +22,7 @@ import signal
 import sys
 import threading
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -29,9 +30,15 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import Settings, get_settings
 from app.core.reference_clock import calibrate
 from app.db.session import create_engine_from_settings
+from app.decision.capital import CapitalConfigInput
+from app.decision.capital_store import (
+    current_capital_configuration,
+    insert_capital_configuration,
+)
 from app.decision.pending import process_pending
 from app.decision.pipeline import PassResult, run_pass
 from app.execution import testnet_mirror
+from app.services.audit_journal import record_audit
 from app.services.market_snapshot import fetch_market_snapshot
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.shadow_traders import follow_owner_for
@@ -45,11 +52,44 @@ class ConsumerRefused(RuntimeError):
     """The consumer is disabled, or another one is running."""
 
 
+SHADOW_CAPITAL_BOOTSTRAPPED = "SHADOW_CAPITAL_BOOTSTRAPPED"
+
+
+def bootstrap_capital(engine, settings: Settings) -> bool:
+    """Record SHADOW_BOOTSTRAP_CAPITAL once, if the owner has no capital yet.
+
+    Uses the capital policy (an unapproved amount is refused) and writes an
+    audit record. Never changes an existing configuration.
+    """
+    amount = settings.shadow_bootstrap_capital.strip()
+    owner = settings.shadow_primary_owner_id
+    if not amount or not owner:
+        return False
+    with engine.begin() as connection:
+        if current_capital_configuration(connection, owner) is not None:
+            return False
+        config_id, snapshot = insert_capital_configuration(
+            connection, owner,
+            CapitalConfigInput(authorized_trading_capital=Decimal(amount)),
+            actor="operator:SHADOW_BOOTSTRAP_CAPITAL")
+        record_audit(
+            connection, action=SHADOW_CAPITAL_BOOTSTRAPPED,
+            target=f"capital_configuration:{config_id}",
+            after={"authorized_trading_capital": str(amount),
+                   "base_unit": str(snapshot.base_unit),
+                   "execution_mode": "SHADOW"})
+    LOG.info("Shadow capital recorded from SHADOW_BOOTSTRAP_CAPITAL: %s", amount)
+    return True
+
+
 def run_once(
     engine, settings: Settings, *, market_provider=fetch_market_snapshot
-) -> PassResult:
+) -> PassResult | None:
     owner = settings.shadow_primary_owner_id
     follow_owner = follow_owner_for(owner, owner)
+    with engine.connect() as connection:
+        if current_capital_configuration(connection, owner) is None:
+            return None  # nothing can be sized; the caller logs it once
     result = run_pass(
         engine,
         owner_id=owner,
@@ -104,13 +144,21 @@ def consume(engine, settings: Settings, stop: threading.Event, *, once=False) ->
         ).scalar_one():
             raise ConsumerRefused("Another Shadow decision consumer is running")
         lock.commit()
+        LOG.info("Shadow decision engine started (Testnet mirror %s)",
+                 "ON" if testnet_mirror.mirror_flag_enabled() else "off")
+        warned = False
         try:
             while not stop.is_set():
                 # Raises when the connection, and with it the lock, is gone.
                 lock.execute(text("SELECT 1"))
                 lock.commit()
                 result = run_once(engine, settings)
-                if result.decided or result.failed:
+                if result is None:
+                    if not warned:
+                        LOG.warning("No Shadow capital configuration for the "
+                                    "owner: the engine waits")
+                        warned = True
+                elif result.decided or result.failed:
                     LOG.info(
                         "Shadow pass decided=%d accepted=%d rejected=%d failed=%d",
                         result.decided,
@@ -142,6 +190,7 @@ def main() -> None:
     try:
         configure_rate_limit_store(engine, producer="shadow-decision")
         calibrate(engine)
+        bootstrap_capital(engine, settings)
         consume(engine, settings, stop, once="--once" in sys.argv[1:])
     finally:
         engine.dispose()

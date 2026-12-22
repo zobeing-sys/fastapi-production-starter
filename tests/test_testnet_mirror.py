@@ -283,3 +283,67 @@ def test_only_the_manual_and_mirror_paths_place_testnet_orders():
                      if "place_mirror_order(" in p.read_text()
                      and p.name != "manual_orders.py")
     assert callers == ["execution/testnet_mirror.py"]
+
+
+# --- Shadow worker start-up: capital bootstrap and missing capital ----------
+
+
+def _settings(owner, capital=""):
+    from tests.helpers import make_settings
+
+    return make_settings(shadow_decision_engine_enabled=True,
+                         shadow_primary_owner_id=owner,
+                         shadow_bootstrap_capital=capital)
+
+
+def _capitals(engine, owner):  # noqa: F811
+    with engine.connect() as db:
+        return db.execute(text(
+            "SELECT authorized_trading_capital, created_by_actor "
+            "FROM capital_configurations WHERE owner_id = :o"),
+            {"o": owner}).all()
+
+
+def _drop_owner(engine, owner):  # noqa: F811
+    with engine.begin() as db:
+        db.execute(text("SET LOCAL session_replication_role = replica"))
+        db.execute(text("DELETE FROM capital_configurations WHERE owner_id = :o"),
+                   {"o": owner})
+
+
+def test_bootstrap_records_the_owner_capital_once(engine):  # noqa: F811
+    from uuid import uuid4
+
+    owner = f"boot-{uuid4().hex[:12]}"
+    settings = _settings(owner, "500.00")
+    try:
+        assert shadow_decision_worker.bootstrap_capital(engine, settings)
+        assert not shadow_decision_worker.bootstrap_capital(engine, settings)
+        [row] = _capitals(engine, owner)
+        assert row.authorized_trading_capital == D("500.00")
+        assert row.created_by_actor == "operator:SHADOW_BOOTSTRAP_CAPITAL"
+    finally:
+        _drop_owner(engine, owner)
+
+
+def test_bootstrap_refuses_an_unapproved_amount(engine):  # noqa: F811
+    from uuid import uuid4
+
+    from app.decision.capital import UnapprovedCapitalConfiguration
+
+    owner = f"boot-{uuid4().hex[:12]}"
+    with pytest.raises(UnapprovedCapitalConfiguration):
+        shadow_decision_worker.bootstrap_capital(engine, _settings(owner, "750.00"))
+    assert _capitals(engine, owner) == []
+
+
+def test_bootstrap_does_nothing_without_an_amount(engine):  # noqa: F811
+    assert not shadow_decision_worker.bootstrap_capital(
+        engine, _settings("boot-none"))
+
+
+def test_engine_waits_instead_of_failing_without_capital(engine):  # noqa: F811
+    from uuid import uuid4
+
+    settings = _settings(f"boot-{uuid4().hex[:12]}")
+    assert shadow_decision_worker.run_once(engine, settings) is None
