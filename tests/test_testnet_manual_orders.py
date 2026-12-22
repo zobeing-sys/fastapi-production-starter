@@ -43,8 +43,12 @@ def _ok(entry):
 
 class FakeInfo:
     def __init__(self, *, meta=META, mids=None, order_status=None, fills=None,
-                 fail=()):
+                 positions=None, fail=()):
         self.answers = {"meta": meta, "allMids": mids or {"ETH": "3000.5"},
+                        "clearinghouseState": {"assetPositions": [
+                            {"type": "oneWay",
+                             "position": {"coin": coin, "szi": szi}}
+                            for coin, szi in (positions or {}).items()]},
                         "orderStatus": order_status or {"status": "unknownOid"},
                         "userFillsByTime": [] if fills is None else fills}
         self.fail = set(fail)
@@ -198,10 +202,59 @@ def test_filled_order_and_reduce_only_close(world):
     assert world.place(filled)["status"] == "FILLED"
     close = FakeExchange(_ok({"filled": {"totalSz": "0.01", "avgPx": "3000",
                                          "oid": 10}}))
-    row = world.place(close, is_buy=False, limit_price=D("2900"),
+    long_eth = FakeInfo(positions={"ETH": "0.01"})
+    row = world.place(close, long_eth, is_buy=False, limit_price=D("2900"),
                       event_type="FULL_CLOSE")
     assert row["status"] == "FILLED" and row["event_type"] == "FULL_CLOSE"
     assert close.calls[0][1]["action"]["orders"][0]["r"] is True
+    reads = [body for _, body in long_eth.calls
+             if body["type"] == "clearinghouseState"]
+    assert reads == [{"type": "clearinghouseState", "user": MASTER}]
+
+
+@pytest.mark.parametrize("positions,is_buy,size,reason", [
+    # The 2026-12-21 Testnet case: a close sent as a BUY on a long.
+    ({"ETH": "0.01"}, True, D("0.01"), "side_does_not_reduce_position"),
+    ({"ETH": "-0.02"}, False, D("0.01"), "side_does_not_reduce_position"),
+    ({}, False, D("0.01"), "no_open_position"),
+    ({"BTC": "0.5"}, False, D("0.01"), "no_open_position"),
+    ({"ETH": "0.01"}, False, D("0.02"), "size_above_position"),
+    ({"ETH": "not-a-number"}, False, D("0.01"), "position_unavailable"),
+])
+@pytest.mark.parametrize("event", ["FULL_CLOSE", "REDUCE"])
+def test_reducing_orders_must_go_against_the_open_position(
+        world, positions, is_buy, size, reason, event):
+    exchange = FakeExchange(_ok(NO_MATCH))
+    with pytest.raises(manual_orders.ManualOrderRefused, match=reason):
+        world.place(exchange, FakeInfo(positions=positions), is_buy=is_buy,
+                    size=size, limit_price=D("2900"), event_type=event)
+    assert exchange.calls == []
+    assert world.count("execution_orders") == 0
+    assert world.count("financial_worker_leases") == 0
+
+
+def test_reducing_order_refused_when_the_position_cannot_be_read(world):
+    exchange = FakeExchange(_ok(NO_MATCH))
+    with pytest.raises(manual_orders.ManualOrderRefused,
+                       match="position_unavailable"):
+        world.place(exchange, FakeInfo(fail={"clearinghouseState"}),
+                    is_buy=False, limit_price=D("2900"),
+                    event_type="FULL_CLOSE")
+    assert exchange.calls == []
+
+
+def test_short_is_closed_by_a_buy_and_partly_reduced(world):
+    short = FakeInfo(positions={"ETH": "-0.03"})
+    exchange = FakeExchange(_ok(NO_MATCH))
+    world.place(exchange, short, is_buy=True, size=D("0.01"),
+                limit_price=D("3100"), event_type="REDUCE")
+    assert len(exchange.calls) == 1
+
+
+def test_open_orders_do_not_read_the_position(world):
+    info = FakeInfo()
+    world.place(FakeExchange(_ok(NO_MATCH)), info)
+    assert all(body["type"] != "clearinghouseState" for _, body in info.calls)
 
 
 def test_each_request_is_its_own_intent_and_client_order_id(world):

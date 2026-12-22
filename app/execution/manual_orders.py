@@ -11,7 +11,10 @@ module adds its own before anything is written:
   address is the address of the configured key;
 - the event is OPEN, REDUCE or FULL_CLOSE, and the order value (size times
   limit price) is at most ``MAX_NOTIONAL_USD``;
-- the asset exists in the Testnet perpetuals universe.
+- the asset exists in the Testnet perpetuals universe;
+- a REDUCE or FULL_CLOSE goes against the account's open position on that
+  asset and is no larger than it (read from public Testnet data, refused when
+  the position cannot be read). Reduce-only on the exchange stays on as well.
 
 Each request is its own Execution Intent with a fresh client order id, sent
 once as an IOC limit order. The worker lease of the account is taken for the
@@ -132,6 +135,53 @@ def _agent_address(connection, account_id: UUID) -> str | None:
     ).scalar_one_or_none()
 
 
+def _master_address(connection, account_id: UUID) -> str | None:
+    return connection.execute(
+        text("SELECT testnet_master_address FROM testnet_accounts "
+             "WHERE account_id = :account"),
+        {"account": account_id},
+    ).scalar_one_or_none()
+
+
+def open_position_size(master: str, asset: str, *,
+                       transport: InfoTransport | None = None) -> Decimal:
+    """Signed size of ``master``'s position on ``asset`` (0 when flat).
+
+    Positive is long, negative is short. Refuses when the public state
+    cannot be read or does not have the expected shape.
+    """
+    try:
+        state = post_testnet_info({"type": "clearinghouseState", "user": master},
+                                  transport=transport)
+    except TestnetInfoError as exc:
+        raise ManualOrderRefused("position_unavailable") from exc
+    positions = state.get("assetPositions") if isinstance(state, dict) else None
+    if not isinstance(positions, list):
+        raise ManualOrderRefused("position_unavailable")
+    for entry in positions:
+        position = entry.get("position") if isinstance(entry, dict) else None
+        if not isinstance(position, dict):
+            raise ManualOrderRefused("position_unavailable")
+        if str(position.get("coin", "")).upper() != asset:
+            continue
+        size = _decimal(position.get("szi"))
+        if size is None:
+            raise ManualOrderRefused("position_unavailable")
+        return size
+    return Decimal(0)
+
+
+def check_reduces_position(position: Decimal, *, is_buy: bool,
+                           size: Decimal) -> None:
+    """A reducing order must go against ``position`` and not exceed it."""
+    if position == 0:
+        raise ManualOrderRefused("no_open_position")
+    if (position > 0) == is_buy:
+        raise ManualOrderRefused("side_does_not_reduce_position")
+    if size > abs(position):
+        raise ManualOrderRefused("size_above_position")
+
+
 def _signer(environ) -> TestnetSigner:
     try:
         key = load_testnet_agent_key(environ)
@@ -173,7 +223,8 @@ def place_manual_order(engine, request: ManualOrderRequest, *,
         except ExecutionDisabled as exc:
             raise ManualOrderRefused("testnet_execution_disabled") from exc
         agent = _agent_address(connection, request.account_id)
-    if agent is None:
+        master = _master_address(connection, request.account_id)
+    if agent is None or master is None:
         raise ManualOrderRefused("agent_not_approved")
     if agent.lower() != signer.address:
         raise ManualOrderRefused("agent_key_mismatch")
@@ -189,6 +240,11 @@ def place_manual_order(engine, request: ManualOrderRequest, *,
         raise ManualOrderRefused(f"order_invalid: {exc}") from exc
     if order.size * order.limit_price > MAX_NOTIONAL_USD:
         raise ManualOrderRefused("notional_above_cap")
+    if request.event_type in ("REDUCE", "FULL_CLOSE"):
+        position = open_position_size(master, asset.name,
+                                      transport=info_transport)
+        check_reduces_position(position, is_buy=request.is_buy,
+                               size=order.size)
 
     holder = f"manual:{intent}"
     with engine.begin() as connection:
