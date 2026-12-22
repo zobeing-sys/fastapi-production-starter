@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Manual Testnet orders: a REDUCE or FULL_CLOSE must now go **against** the account's open position on the asset and be no larger than it. The position is read from public Testnet data (`clearinghouseState`) before anything is written. New refusals (409): `side_does_not_reduce_position`, `no_open_position`, `size_above_position`, `position_unavailable` (the position cannot be read: fail closed). Found on 2026-12-21, when a close was sent as a BUY on a long; the exchange's reduce-only refused it. Reduce-only stays on as a second guard.
+- Test `test_register_verify_and_list` used an Agent Wallet expiry one day after a fixed date while the route reads the real clock, so it failed from 2026-12-22. That test now uses an expiry ten years ahead.
 - Testnet Agent Wallet key: `HL_TESTNET_AGENT_PRIVATE_KEY` is now accepted as wallets display it (with or without `0x`, quoted or not, stray whitespace) and normalised to `0x` + 64 hex. A malformed key is still refused (`agent_key_invalid`); the error and its log line name only the shape problem (`wrong_length`, `non_hex_characters`, `looks_like_an_address`), never the value.
 
 ### Added

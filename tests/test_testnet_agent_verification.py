@@ -25,6 +25,8 @@ AGENT = "0x" + "b2" * 20
 NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
 NOW_MS = int(NOW.timestamp() * 1000)
 FUTURE_MS = NOW_MS + 86_400_000
+# The verify route reads the real clock, so its fake expiry must stay ahead.
+FAR_FUTURE_MS = NOW_MS + 10 * 365 * 86_400_000
 
 
 class FakeTestnet:
@@ -212,7 +214,8 @@ def test_register_verify_and_list(api):
     body = created.json()
     assert body["status"] == "PENDING" and body["environment"] == "TESTNET"
 
-    app.state.testnet_info_transport = FakeTestnet()
+    app.state.testnet_info_transport = FakeTestnet(agents=[
+        {"name": "fomocopy", "address": AGENT, "validUntil": FAR_FUTURE_MS}])
     verified = client.post(
         f"/service/testnet/agents/{body['agent_wallet_id']}/verify").json()
     assert verified["verification"] == "APPROVED"
