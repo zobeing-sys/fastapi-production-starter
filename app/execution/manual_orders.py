@@ -51,6 +51,8 @@ from app.execution.testnet_signer import TestnetSigner
 logger = logging.getLogger(__name__)
 
 MANUAL_EVENTS = frozenset({"OPEN", "REDUCE", "FULL_CLOSE"})
+MIRROR_EVENTS = frozenset({"OPEN", "INCREASE", "REDUCE", "FULL_CLOSE"})
+REDUCING_EVENTS = frozenset({"REDUCE", "FULL_CLOSE"})
 MAX_NOTIONAL_USD = Decimal("100")
 LEASE_TTL = timedelta(seconds=60)
 STUCK_SUBMITTED_AFTER = timedelta(minutes=2)
@@ -212,10 +214,45 @@ def place_manual_order(engine, request: ManualOrderRequest, *,
                        info_transport: InfoTransport | None = None,
                        exchange_transport=None) -> dict[str, Any]:
     """Send ONE IOC order for ``request``; return the stored order."""
+    return _place(engine, request, intent=uuid.uuid4(), source_event_id=None,
+                  allowed_events=MANUAL_EVENTS, clamp_exit_to_position=False,
+                  cap_exits=True, holder_prefix="manual", clock=clock, environ=environ,
+                  info_transport=info_transport,
+                  exchange_transport=exchange_transport)
+
+
+def place_mirror_order(engine, request: ManualOrderRequest, *,
+                       intent: UUID, source_event_id: UUID | None,
+                       clock: Callable[[], datetime], environ=None,
+                       info_transport: InfoTransport | None = None,
+                       exchange_transport=None) -> dict[str, Any]:
+    """Send the Testnet order that mirrors one Shadow Execution Intent.
+
+    Same gates as a manual order. The client order id comes from ``intent``,
+    so one decision can never become two orders. An exit larger than the
+    open Testnet position is cut down to it (the position can be shared by
+    several copied traders on one asset), and exits are never refused for
+    their value: only entries are capped at ``MAX_NOTIONAL_USD``.
+    """
+    return _place(engine, request, intent=intent,
+                  source_event_id=source_event_id,
+                  allowed_events=MIRROR_EVENTS, clamp_exit_to_position=True,
+                  cap_exits=False, holder_prefix="mirror", clock=clock, environ=environ,
+                  info_transport=info_transport,
+                  exchange_transport=exchange_transport)
+
+
+def _place(engine, request: ManualOrderRequest, *, intent: UUID,
+           source_event_id: UUID | None, allowed_events: frozenset[str],
+           clamp_exit_to_position: bool, cap_exits: bool,
+           holder_prefix: str,
+           clock: Callable[[], datetime], environ,
+           info_transport: InfoTransport | None,
+           exchange_transport) -> dict[str, Any]:
     if not testnet_exchange.submission_flag_enabled(environ):
         raise ManualOrderRefused("submission_flag_off")
     signer = _signer(environ)
-    if request.event_type not in MANUAL_EVENTS:
+    if request.event_type not in allowed_events:
         raise ManualOrderRefused("event_type_not_allowed")
     with engine.connect() as connection:
         try:
@@ -230,23 +267,26 @@ def place_manual_order(engine, request: ManualOrderRequest, *,
         raise ManualOrderRefused("agent_key_mismatch")
 
     asset = load_asset(request.asset, transport=info_transport)
-    intent = uuid.uuid4()
+    size = request.size
+    if request.event_type in REDUCING_EVENTS:
+        position = open_position_size(master, asset.name,
+                                      transport=info_transport)
+        if clamp_exit_to_position and position != 0:
+            size = min(size, abs(position))
+        check_reduces_position(position, is_buy=request.is_buy, size=size)
     cloid = orders.client_order_id("TESTNET", intent)
     try:
         order = build_order(request.event_type, asset=asset,
-                            is_buy=request.is_buy, size=request.size,
+                            is_buy=request.is_buy, size=size,
                             limit_price=request.limit_price, cloid=cloid)
     except OrderWireError as exc:
         raise ManualOrderRefused(f"order_invalid: {exc}") from exc
-    if order.size * order.limit_price > MAX_NOTIONAL_USD:
+    is_exit = request.event_type in REDUCING_EVENTS
+    if (cap_exits or not is_exit) and \
+            order.size * order.limit_price > MAX_NOTIONAL_USD:
         raise ManualOrderRefused("notional_above_cap")
-    if request.event_type in ("REDUCE", "FULL_CLOSE"):
-        position = open_position_size(master, asset.name,
-                                      transport=info_transport)
-        check_reduces_position(position, is_buy=request.is_buy,
-                               size=order.size)
 
-    holder = f"manual:{intent}"
+    holder = f"{holder_prefix}:{intent}"
     with engine.begin() as connection:
         if not locks.acquire_worker_lease(connection,
                                           account_id=request.account_id,
@@ -255,7 +295,8 @@ def place_manual_order(engine, request: ManualOrderRequest, *,
             raise ManualOrderRefused("worker_lease_busy")
         orders.register_order(
             connection, execution_intent_id=intent,
-            event_type=request.event_type, source_event_id=intent,
+            event_type=request.event_type,
+            source_event_id=source_event_id or intent,
             account_id=request.account_id, asset=asset.name,
             copy_relationship_id=None)
     try:

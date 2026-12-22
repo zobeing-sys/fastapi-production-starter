@@ -1,0 +1,47 @@
+# Testnet mirror: activation runbook (Prompt 4 lot 5a)
+
+The mirror turns each new Shadow fill into one real **Testnet** order. It
+never touches Mainnet. Everything is off until all the switches below are on.
+
+## What must be true
+
+| Switch | Where | Value |
+| --- | --- | --- |
+| `SHADOW_DECISION_ENGINE_ENABLED` | Shadow worker service | `true` |
+| `SHADOW_PRODUCTION_APPROVED` | Shadow worker service (and API if `SHADOW_API_ENABLED`) | `true` (owner approval) |
+| `SHADOW_PRIMARY_OWNER_ID` | Shadow worker service | the Base44 owner id (same as the API) |
+| `TESTNET_MIRROR_ENABLED` | Shadow worker service | `true` |
+| `TESTNET_ORDER_SUBMISSION_ENABLED` | Shadow worker service | `true` |
+| `HL_TESTNET_AGENT_PRIVATE_KEY` | Shadow worker service | the **Testnet** API Wallet key, typed by the owner in Railway |
+| TESTNET execution switch | database | enabled |
+| Agent Wallet | database | ACTIVE + APPROVED, address = key address |
+
+The Shadow worker is `python -m app.workers.shadow_decision_worker`. It is a
+separate Railway service; only one may run (advisory lock).
+
+## Stop
+
+Any one of these stops new Testnet orders at the next pass (2 s):
+
+- set `TESTNET_MIRROR_ENABLED` to anything but `true` (stops the mirror only);
+- set `TESTNET_ORDER_SUBMISSION_ENABLED` off (stops manual orders too);
+- disable the TESTNET execution switch in the database.
+
+Open Testnet positions stay open: close them from Base44 (manual FULL_CLOSE).
+
+## Evidence
+
+- `testnet_mirror_records`: one row per Shadow fill looked at, with the
+  outcome (`SUBMITTED`, `SKIPPED`, `REFUSED`) and the reason.
+- `execution_orders`: the Testnet order, its status and exchange evidence.
+- Worker logs: `Testnet mirror submitted=… skipped=… refused=…` and
+  `Testnet mirror paused: <gate>`.
+
+## Rules
+
+- Entries older than 90 s are skipped, never sent late.
+- Entries are cut down to 100 USD (Testnet cap). Exits are never refused for
+  their value and are cut down to the open Testnet position.
+- An exit that cannot be sent (no market or position data, a closed gate)
+  waits; later fills wait behind it.
+- Leverage and margin mode are the account's Hyperliquid settings.

@@ -1,8 +1,8 @@
 """Shadow decision consumer. DEVELOPMENT AND SYNTHETIC TESTING ONLY.
 
-Not part of any deployment. It refuses to start unless
-SHADOW_DECISION_ENGINE_ENABLED is true, and settings refuse that flag in
-production. One process at a time owns the advisory lock.
+It refuses to start unless SHADOW_DECISION_ENGINE_ENABLED is true. In
+production it also needs SHADOW_PRODUCTION_APPROVED=true, the owner's
+explicit approval (Prompt 4 lot 5). One process at a time owns the advisory lock.
 
     python -m app.workers.shadow_decision_worker --once
     python -m app.workers.shadow_decision_worker
@@ -10,7 +10,9 @@ production. One process at a time owns the advisory lock.
 Each pass decides new source events, then checks, revalidates or expires the
 active Pending Entries (60-second timer, batch B3).
 
-It writes Shadow decisions only. NO TRADING. NO SIGNING. NO ORDERS.
+It writes Shadow decisions. When TESTNET_MIRROR_ENABLED is true (and every
+Testnet order gate is open), each pass then mirrors the new Shadow fills as
+Testnet orders (lot 5a, ``app.execution.testnet_mirror``). Never Mainnet.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import logging
 import signal
 import sys
 import threading
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -28,6 +31,7 @@ from app.core.reference_clock import calibrate
 from app.db.session import create_engine_from_settings
 from app.decision.pending import process_pending
 from app.decision.pipeline import PassResult, run_pass
+from app.execution import testnet_mirror
 from app.services.market_snapshot import fetch_market_snapshot
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.shadow_traders import follow_owner_for
@@ -67,13 +71,32 @@ def run_once(
             pending.expired,
             len(pending.failed),
         )
+    mirror_testnet(engine, owner)
     return result
+
+
+def mirror_testnet(engine, owner: str, *, environ=None, clock=None,
+                   info_transport=None, exchange_transport=None):
+    """Mirror new Shadow fills on Testnet; off unless its flag is true."""
+    if not testnet_mirror.mirror_flag_enabled(environ):
+        return None
+    now = clock or (lambda: datetime.now(UTC))
+    mirrored = testnet_mirror.mirror_pass(
+        engine, owner_id=owner, clock=now, environ=environ,
+        info_transport=info_transport, exchange_transport=exchange_transport)
+    if mirrored.submitted or mirrored.skipped or mirrored.refused:
+        LOG.info("Testnet mirror submitted=%d skipped=%d refused=%d",
+                 mirrored.submitted, mirrored.skipped, mirrored.refused)
+    if mirrored.stopped_reason:
+        LOG.warning("Testnet mirror paused: %s", mirrored.stopped_reason)
+    return mirrored
 
 
 def consume(engine, settings: Settings, stop: threading.Event, *, once=False) -> None:
     if not settings.shadow_decision_engine_enabled:
         raise ConsumerRefused("SHADOW_DECISION_ENGINE_ENABLED is not true")
-    if settings.environment == "production":  # settings refuse this already
+    if settings.environment == "production" and not \
+            settings.shadow_production_approved:  # settings refuse this already
         raise ConsumerRefused("The Shadow decision engine is not approved")
     with engine.connect() as lock:
         if not lock.execute(
