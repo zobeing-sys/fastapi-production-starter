@@ -45,4 +45,19 @@ Open Testnet positions stay open: close them from Base44 (manual FULL_CLOSE).
   their value and are cut down to the open Testnet position.
 - An exit that cannot be sent (no market or position data, a closed gate)
   waits; later fills wait behind it.
-- Leverage and margin mode are the account's Hyperliquid settings.
+- Leverage and margin mode follow the copied trader (lot 5b, owner decision):
+  before each entry the trader's current setting on the asset is read from
+  the public Mainnet `clearinghouseState` (P1, shared budget: the service
+  needs `HYPERLIQUID_INFO_MAX_WEIGHT_PER_MINUTE`), then an `updateLeverage`
+  action is signed by the Testnet agent under the order gates (audit
+  `TESTNET_LEVERAGE_SUBMITTED` / `TESTNET_LEVERAGE_RESULT`). The entry is
+  never sent with another setting:
+  - setting unreadable (no trader position, bad answer, budget): SKIPPED
+    `trader_leverage_unavailable`;
+  - above the Testnet asset's `maxLeverage`: REFUSED
+    `leverage_above_testnet_max` (never lowered);
+  - a Testnet position on the asset is open with another setting (another
+    copied trader): REFUSED `leverage_conflict_open_position`;
+  - the exchange refuses the change, or its answer is lost: REFUSED
+    `leverage_update_refused` / `leverage_update_unknown`, no order.
+  Exits never change the setting.

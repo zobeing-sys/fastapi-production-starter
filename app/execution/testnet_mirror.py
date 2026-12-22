@@ -20,7 +20,13 @@ real Testnet order, through the same gates as a manual order
   to it (Testnet safety cap).
 
 Everything is off unless ``TESTNET_MIRROR_ENABLED`` is exactly ``true`` (on
-top of every manual-order gate). Leverage is the account's setting for now.
+top of every manual-order gate).
+
+Leverage (lot 5b): an entry uses the copied trader's own leverage and margin
+mode, read just before the order (``app.execution.leverage``). When it cannot
+be read, exceeds the Testnet maximum, or would change the setting of a
+position another trader opened, the entry is skipped or refused, never sent
+with another setting. Exits never change it.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ from uuid import UUID
 
 from sqlalchemy import text
 
+from app.execution import leverage as leverage_rules
 from app.execution import manual_orders, orders
 from app.execution.manual_orders import (
     InfoTransport,
@@ -60,7 +67,8 @@ GATE_REASONS = frozenset({
     "worker_lease_busy", "worker_lease_not_held", "execution_lock_busy",
 })
 # Passing data problems: an exit waits for the next pass, an entry is skipped.
-PASSING_REASONS = frozenset({"market_data_unavailable", "position_unavailable"})
+PASSING_REASONS = frozenset({"market_data_unavailable", "position_unavailable",
+                             "trader_leverage_unavailable"})
 
 
 def mirror_flag_enabled(environ=None) -> bool:
@@ -87,6 +95,7 @@ class ShadowFill:
     size: Decimal
     asset: str
     simulated_at: datetime
+    trader_wallet: str | None = None
 
 
 def testnet_account(connection, owner_id: str) -> UUID | None:
@@ -121,11 +130,12 @@ def next_fills(connection, owner_id: str, *, now: datetime,
             )
             SELECT f.sequence, f.execution_intent_id, i.source_event_id,
                    f.action, f.side, f.size, p.asset,
-                   f.simulated_execution_at
+                   f.simulated_execution_at, e.wallet_address
             FROM shadow_fills f
             JOIN shadow_positions p ON p.position_id = f.position_id
             LEFT JOIN execution_intents i
                    ON i.execution_intent_id = f.execution_intent_id
+            LEFT JOIN trader_position_events e ON e.id = i.source_event_id
             CROSS JOIN mark
             WHERE f.owner_id = :owner
               AND CASE WHEN mark.seq IS NULL
@@ -178,9 +188,19 @@ def _limit_price(fill: ShadowFill, is_buy: bool, *,
         raise ManualOrderRefused(f"order_invalid: {exc}") from exc
 
 
+def _trader_setting(fill: ShadowFill, trader_info):
+    if not fill.trader_wallet:
+        raise ManualOrderRefused("trader_leverage_unavailable")
+    try:
+        return leverage_rules.trader_leverage(fill.trader_wallet, fill.asset,
+                                              info=trader_info)
+    except leverage_rules.LeverageUnavailable as exc:
+        raise ManualOrderRefused(exc.reason) from exc
+
+
 def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
                 environ=None, info_transport: InfoTransport | None = None,
-                exchange_transport=None) -> MirrorResult:
+                exchange_transport=None, trader_info=None) -> MirrorResult:
     """Mirror the owner's new Shadow fills on Testnet, oldest first."""
     result = MirrorResult()
     if not mirror_flag_enabled(environ):
@@ -202,8 +222,10 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
                     connection, fill, account, "SKIPPED", "stale_entry", None))
             result.skipped += 1
             continue
-        size, capped = fill.size, False
+        size, capped, setting = fill.size, False, None
         try:
+            if is_entry:
+                setting = _trader_setting(fill, trader_info)
             limit = _limit_price(fill, is_buy, transport=info_transport)
             if is_entry and size * limit > manual_orders.MAX_NOTIONAL_USD:
                 # Testnet safety cap: the entry is cut down, never refused.
@@ -212,7 +234,8 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
                 engine,
                 ManualOrderRequest(account_id=account, asset=fill.asset,
                                    is_buy=is_buy, size=size,
-                                   limit_price=limit, event_type=fill.action),
+                                   limit_price=limit, event_type=fill.action,
+                                   leverage=setting),
                 intent=fill.execution_intent_id,
                 source_event_id=fill.source_event_id, clock=clock,
                 environ=environ, info_transport=info_transport,
@@ -242,7 +265,8 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
             outcome = "SKIPPED" if reason in PASSING_REASONS else "REFUSED"
             with engine.begin() as connection:
                 result.records.append(_record(
-                    connection, fill, account, outcome, reason, None))
+                    connection, fill, account, outcome, reason, None,
+                    setting.describe() if setting else None))
             if outcome == "SKIPPED":
                 result.skipped += 1
             else:
@@ -251,6 +275,7 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
         with engine.begin() as connection:
             result.records.append(_record(
                 connection, fill, account, "SUBMITTED", None, order,
-                {"limit_price": str(limit), "capped_to_max_notional": capped}))
+                {"limit_price": str(limit), "capped_to_max_notional": capped,
+                 **(setting.describe() if setting else {})}))
         result.submitted += 1
     return result
