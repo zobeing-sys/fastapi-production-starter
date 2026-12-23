@@ -24,7 +24,12 @@ from sqlalchemy.exc import DBAPIError
 
 from app.core.dependencies import verify_backend_service_token
 from app.core.reference_clock import reference_now
-from app.execution import accounts, manual_orders, testnet_safety
+from app.execution import (
+    accounts,
+    manual_orders,
+    testnet_evidence,
+    testnet_safety,
+)
 from app.execution.environment import execution_enabled
 from app.execution.testnet_info import check_agent_approval
 
@@ -227,6 +232,21 @@ def _known_account(connection, account_id: UUID) -> None:
         "SELECT 1 FROM testnet_accounts WHERE account_id = :a"),
         {"a": account_id}).first() is None:
         raise HTTPException(404, "Unknown Testnet account")
+
+
+@router.get("/accounts/{account_id}/evidence")
+def account_evidence(
+    account_id: UUID,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+    hours: int = 24,
+) -> dict:
+    """What happened on the Testnet account over the last ``hours`` (B6)."""
+    with request.app.state.engine.connect() as connection:
+        _known_account(connection, account_id)
+        now = connection.execute(text("SELECT now()")).scalar_one()
+        return {**BANNER, **testnet_evidence.evidence(
+            connection, account_id, now=now, hours=max(1, min(hours, 24 * 30)))}
 
 
 @router.get("/accounts/{account_id}/safety")
