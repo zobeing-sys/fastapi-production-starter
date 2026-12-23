@@ -220,6 +220,9 @@ jobs:
           python -m ruff check app/memecoin app/api/routes/memecoin.py
           python -m ruff check alembic/versions/0038_memecoin_shadow.py
           python -m ruff check tests/test_memecoin_shadow.py
+          python -m ruff check app/withdrawal app/api/routes/withdrawal_wallet.py
+          python -m ruff check alembic/versions/0039_owner_wallet_registration.py
+          python -m ruff check tests/test_withdrawal_wallet.py
 
       - name: Apply migrations
         run: |

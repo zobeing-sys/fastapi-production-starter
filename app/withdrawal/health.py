@@ -22,6 +22,12 @@ def withdrawal_health(connection) -> dict:
         LEFT JOIN offramp_providers p ON p.provider = r.provider
         ORDER BY r.destination_type, r.provider NULLS FIRST
     """)).mappings().all()
+    wallets = connection.execute(text("""
+        SELECT state, count(*) AS n FROM beneficiaries
+        WHERE destination_type = 'OWNER_WALLET' AND state <> 'DISABLED'
+        GROUP BY state
+    """)).all()
+    wallet_states = {w.state: w.n for w in wallets}
     review = connection.execute(text(
         "SELECT count(*) FROM withdrawals WHERE status IN "
         "('REQUIRES_REVIEW','STATUS_UNKNOWN')")).scalar_one()
@@ -33,6 +39,8 @@ def withdrawal_health(connection) -> dict:
         reasons.append("no_route_registered")
     elif not usable:
         reasons.append("no_production_validated_route")
+    if not wallet_states.get("VERIFIED"):
+        reasons.append("no_verified_owner_wallet")
     if not any(p["state"] == "APPROVED" for p in providers):
         reasons.append("no_approved_offramp_provider")
     reasons.append("withdrawal_execution_not_built")
@@ -42,6 +50,7 @@ def withdrawal_health(connection) -> dict:
         "reasons": reasons,
         "withdrawals_requiring_review": review,
         "owner_wallet_withdrawal": "UNAVAILABLE",
+        "owner_wallets": wallet_states,
         "fiat_payout": "UNAVAILABLE",
         "providers": [dict(p) for p in providers],
         "routes": [dict(r) for r in routes],

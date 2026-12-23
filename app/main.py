@@ -22,6 +22,7 @@ from app.api.routes.testnet import router as testnet_router
 from app.api.routes.traders import router as traders_router
 from app.api.routes.watchlist import router as watchlist_router
 from app.api.routes.withdrawal import router as withdrawal_router
+from app.api.routes.withdrawal_wallet import router as withdrawal_wallet_router
 from app.core.config import Settings, get_settings
 from app.db.session import create_engine_from_settings, create_session_factory
 
@@ -50,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(watchlist_router)
     application.include_router(auto_selection_router)
     application.include_router(withdrawal_router)
+    application.include_router(withdrawal_wallet_router)
     application.include_router(mainnet_router)
     application.include_router(memecoin_router)
     if current_settings.shadow_api_enabled:

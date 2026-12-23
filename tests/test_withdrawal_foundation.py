@@ -238,6 +238,9 @@ def test_confirm_refuses_unvalidated_route_and_unverified_destination(db):
                             revalidate=lambda: SafeWithdrawable(READY, D("100")),
                             actor="owner")
         assert refused.value.reason == "route_not_validated"
+        # one live wallet per owner and network (0039): retire the first
+        c.execute(text("UPDATE beneficiaries SET state = 'DISABLED', "
+                       "verified_at = NULL"))
         row = _prepare(c, _beneficiary(c, verified=False), _route(c))
         with pytest.raises(intents.WithdrawalRefused) as refused:
             intents.confirm(c, row["fomocopy_withdrawal_id"],
