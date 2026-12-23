@@ -94,6 +94,18 @@ WORK_CLASS_PRIORITY = {
     UNCLASSIFIED: P3,
 }
 
+# Work classes held under a lower ceiling than their priority allows. The
+# selection's fills pages (120 each) run at P2 but stop at 40 % of the window,
+# so the asset-risk refresh (P2, 20 a request) always keeps room above them.
+WORK_CLASS_CEILINGS = {TRADER_SELECTION_FILLS: 0.4}
+
+
+def admission_ceiling(budget: int, work_class: str, priority: int) -> int:
+    share = min(PRIORITY_CEILINGS[priority],
+                WORK_CLASS_CEILINGS.get(work_class, 1.0))
+    return max(1, math.floor(budget * share))
+
+
 HYPERLIQUID_INFO = "hyperliquid_info"
 NANSEN = "nansen"
 PROVIDERS = (HYPERLIQUID_INFO, NANSEN)
@@ -205,7 +217,7 @@ class ProviderRateLimiter:
             )
             if priority >= P2 and (self._recovery_active or p0_recent):
                 return deny("paused_for_recovery")
-            ceiling = max(1, math.floor(self.limit * PRIORITY_CEILINGS[priority]))
+            ceiling = admission_ceiling(self.limit, work_class, priority)
             used = sum(c for _, c, _ in self._events)
             if used + cost > ceiling:
                 return deny("priority_ceiling_reached")
@@ -557,7 +569,7 @@ class DurableRateLimiter:
                       AND consumed_at > :start
                 """), {"provider": self.provider,
                        "start": now - timedelta(seconds=self.window)}).scalar_one()
-                ceiling = max(1, math.floor(self.budget * PRIORITY_CEILINGS[priority]))
+                ceiling = admission_ceiling(self.budget, work_class, priority)
                 if used + weight > ceiling:
                     self._record_denial(connection, priority)
                     return result(False, "priority_ceiling_reached")

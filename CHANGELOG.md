@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Automatic selection: its fills pages (P2) could fill the P2 ceiling and starve the asset-risk refresh (seen in production on the night of 2026-12-22). Work class `TRADER_SELECTION_FILLS` now stops at 40 % of the window, so asset risk always keeps room up to the P2 ceiling.
 - Automatic selection: a trader's fills page (weight 120) never fit under the P3 ceiling (150 of 600) beside the monitoring baseline, so every tick read the portfolio and then stopped. Fills are now read under their own P2 work class `TRADER_SELECTION_FILLS` (the cheap portfolio stage stays P3), and a page refused because the window is full is retried after a pause instead of being restarted.
 
 ### Added

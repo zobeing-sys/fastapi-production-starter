@@ -579,3 +579,23 @@ def test_a_fills_page_fits_beside_the_monitoring_baseline():
     used = 50 + 20
     assert used + page > math.floor(budget * PRIORITY_CEILINGS[P3])
     assert used + page <= math.floor(budget * PRIORITY_CEILINGS[P2])
+
+
+def test_selection_fills_leave_room_for_the_asset_risk_refresh():
+    """Production finding (night of 2026-12-22): selection fills at P2 filled
+    the P2 ceiling and the asset-risk refresh was refused. Fills now stop at
+    40 % of the window; asset risk keeps the room up to the P2 ceiling."""
+    from app.services.rate_limit_priority import (
+        ASSET_RISK_REFRESH,
+        P2,
+        TRADER_SELECTION_FILLS,
+        ProviderRateLimiter,
+    )
+
+    limiter = ProviderRateLimiter("hyperliquid_info", 600, clock=lambda: 0.0)
+    assert limiter.try_acquire(TRADER_SELECTION_FILLS, 120).allowed
+    assert limiter.try_acquire(TRADER_SELECTION_FILLS, 120).allowed
+    denied = limiter.try_acquire(TRADER_SELECTION_FILLS, 120)
+    assert not denied.allowed and denied.reason == "priority_ceiling_reached"
+    assert limiter.try_acquire(ASSET_RISK_REFRESH, 20).allowed
+    assert P2 == 2
