@@ -38,6 +38,44 @@ Rules in `app/withdrawal/`:
   until a route is validated; `GET /service/withdrawal/history` lists intents
   with masked destinations.
 
+## Owner withdrawal wallet (migration 0039)
+
+The owner records the single address that withdrawals may go to. It is a
+public Arbitrum One address: a self-custody wallet, or the USDC deposit
+address of an exchange account in the owner's own name (Binance, network
+"Arbitrum One"). Recording it moves no money.
+
+Routes (service bearer token plus the owner's Base44 signature, v2 over the
+exact body for POST, as for the automatic-selection consent):
+
+| Route | Effect |
+| --- | --- |
+| `GET /service/withdrawal/wallet?owner_id=` | the owner's wallets, masked (`0x1234…abcd`) |
+| `POST /service/withdrawal/wallet` | `{owner_id, address, network: "arbitrum", custody: "EXCHANGE_ACCOUNT" or "SELF_CUSTODY", label, confirm_last4, replace_existing, explicitly_authorized}` → 201 UNVERIFIED (200 if the same address is already recorded) |
+| `POST /service/withdrawal/wallet/{id}/verify` | `{owner_id, tx_hash, received_in_destination_account, explicitly_authorized}` → VERIFIED |
+| `POST /service/withdrawal/wallet/{id}/disable` | `{owner_id, explicitly_authorized}` |
+
+Rules:
+
+- The address must be a public `0x` address. A mixed-case address must
+  have a valid checksum, and the owner retypes its last 4 characters, so a
+  typo is refused instead of stored.
+- One live wallet per owner and network, also enforced by the database. A
+  different address is refused (409) unless `replace_existing` is true; the
+  old one is then DISABLED, never silently replaced. A wallet with an open
+  withdrawal cannot be replaced or disabled.
+- VERIFIED needs both: the owner sends a small USDC test deposit to the
+  address themself, and FomoCopy reads its receipt on Arbitrum One
+  (`ARBITRUM_RPC_URL`, default the public RPC; only `eth_chainId` and
+  `eth_getTransactionReceipt` can be called) and finds a successful transfer
+  of native USDC (`0xaf88…5831`) to exactly this address; and the owner
+  confirms it was credited to their account. A receipt can verify only one
+  wallet.
+- Every change is in `audit_events` (`OWNER_WALLET_REGISTERED`,
+  `OWNER_WALLET_VERIFIED`, `OWNER_WALLET_DISABLED`).
+- The route USDC Hyperliquid → Arbitrum is registered UNVERIFIED. It turns
+  PRODUCTION_VALIDATED only after the 6A test, which is not built.
+
 ## What is left, each with the owner's explicit approval
 
 1. 6A: owner wallet withdrawal from Hyperliquid (USDC, Arbitrum) to a
