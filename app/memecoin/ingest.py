@@ -106,13 +106,15 @@ def ingest_pass(engine, owner_id: str, *, now: datetime, rpc=None,
         """), {"o": owner_id}).all()
     if not wallets:
         return result
-    rpc = rpc or solana_rpc.http_transport(environ)
+    rpc = rpc or solana_rpc.http_transport(environ, pause=pause)
     try:
         price = sol_price() if sol_price else None
     except Exception:  # noqa: BLE001 - a missing price only leaves USD empty
         LOG.warning("SOL price unavailable; swaps recorded without USD price")
         price = None
-    for wallet, last in wallets:
+    for index, (wallet, last) in enumerate(wallets):
+        if index:
+            pause(RPC_PACING_SECONDS)
         result.wallets += 1
         try:
             ingest_wallet(engine, owner_id, wallet, last, rpc=rpc,

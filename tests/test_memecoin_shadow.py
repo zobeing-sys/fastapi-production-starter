@@ -346,3 +346,51 @@ def test_memecoin_interval_override_is_bounded_by_the_tick():
     assert read({"MEMECOIN_INTERVAL_SECONDS": "600"}) == 600
     assert read({"MEMECOIN_INTERVAL_SECONDS": "5"}) == 60
     assert read({"MEMECOIN_INTERVAL_SECONDS": "soon"}) == 300
+
+
+def _http_error(code):
+    from urllib.error import HTTPError
+    return HTTPError("https://rpc.invalid", code, "x", {}, None)
+
+
+def test_rate_limited_rpc_call_is_tried_again(monkeypatch):
+    import io
+    answers = [_http_error(429), _http_error(503),
+               io.BytesIO(b'{"jsonrpc":"2.0","id":1,"result":[]}')]
+    pauses = []
+
+    def fake_urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(solana_rpc, "urlopen", fake_urlopen)
+    call = solana_rpc.http_transport({"SOLANA_RPC_URL": "https://rpc.invalid"},
+                                     pause=pauses.append)
+    assert call("getSignaturesForAddress", ["w", {}]) == []
+    assert pauses == [1.0, 2.0]
+
+
+def test_rpc_gives_up_after_the_last_retry_and_never_retries_a_refusal(
+        monkeypatch):
+    from urllib.error import HTTPError
+    calls = []
+
+    def always(code):
+        def fake_urlopen(request, timeout):
+            calls.append(code)
+            raise _http_error(code)
+        return fake_urlopen
+
+    monkeypatch.setattr(solana_rpc, "urlopen", always(429))
+    call = solana_rpc.http_transport({"SOLANA_RPC_URL": "https://rpc.invalid"},
+                                     pause=lambda s: None)
+    with pytest.raises(HTTPError):
+        call("getSignaturesForAddress", ["w", {}])
+    assert len(calls) == 4
+    calls.clear()
+    monkeypatch.setattr(solana_rpc, "urlopen", always(401))
+    with pytest.raises(HTTPError):
+        call("getSignaturesForAddress", ["w", {}])
+    assert len(calls) == 1

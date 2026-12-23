@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Memecoin Shadow: a Solana RPC call refused with HTTP 429 or 5xx is tried again up to 3 times (1 s, 2 s, 4 s), and followed wallets are read 0.5 s apart, so a free RPC plan no longer fails wallets with `HTTPError`.
 - Followed memecoin wallets are read every 5 minutes instead of every minute (`MEMECOIN_INTERVAL_SECONDS`, minimum 60), to keep Solana RPC usage within a free plan.
 
 ### Fixed
