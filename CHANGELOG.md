@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Followed memecoin wallets are read every 5 minutes instead of every minute (`MEMECOIN_INTERVAL_SECONDS`, minimum 60), to keep Solana RPC usage within a free plan.
+
 ### Fixed
 - Owner wallet verification always answered 503 `arbitrum_unreachable`: the public Arbitrum RPC refuses the default Python user agent (HTTP 403). Requests now send a named user agent, and a refused or failed RPC call is logged with its HTTP status or error type.
 - Automatic trader selection failed on every tick from 2026-12-23 06:00Z: a trader whose account held a few cents 90 days ago got a 10^14 % return, which overflowed the evaluation table, so the tick stopped before rotation. A starting account under $100 now gives no percentage (the trader fails `return_90d_unmeasurable`), and a row that cannot be stored no longer blocks the other traders.

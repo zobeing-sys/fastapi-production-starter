@@ -30,6 +30,7 @@ OBSERVATION ONLY. NO TRADING. NO SIGNING. NO ORDERS.
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import time
 from datetime import UTC, datetime
@@ -49,6 +50,11 @@ LOG = logging.getLogger("fomocopy.trader_discovery_worker")
 # How often the scheduler checks whether a refresh is due. The refresh
 # interval itself is NANSEN_DISCOVERY_REFRESH_MINUTES (default 60).
 TICK_SECONDS = 60
+# Followed memecoin wallets are read less often than the discovery tick: each
+# pass costs one Solana RPC call per wallet, and a few minutes of delay does
+# not change what a Shadow report measures.
+MEMECOIN_INTERVAL_ENV = "MEMECOIN_INTERVAL_SECONDS"
+DEFAULT_MEMECOIN_INTERVAL_SECONDS = 300
 
 STOP = False
 
@@ -126,6 +132,20 @@ def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
     return {"result": "OK", "swaps": result.swaps}
 
 
+def memecoin_interval_seconds(environ=None) -> int:
+    raw = (environ if environ is not None else os.environ).get(
+        MEMECOIN_INTERVAL_ENV)
+    try:
+        value = int(raw) if raw else DEFAULT_MEMECOIN_INTERVAL_SECONDS
+    except ValueError:
+        return DEFAULT_MEMECOIN_INTERVAL_SECONDS
+    return max(TICK_SECONDS, value)
+
+
+def memecoin_due(last_run: float | None, now: float, interval: int) -> bool:
+    return last_run is None or now - last_run >= interval
+
+
 def run() -> None:
     global STOP
     logging.basicConfig(
@@ -137,12 +157,16 @@ def run() -> None:
     engine = create_engine_from_settings(settings)
     configure_rate_limit_store(engine, producer="trader-discovery")
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    memecoin_interval = memecoin_interval_seconds()
+    memecoin_last: float | None = None
     try:
         while not STOP:
             run_scheduler_tick(engine, session_factory)
             run_selection_tick(engine, session_factory,
                                settings.shadow_primary_owner_id)
-            run_memecoin_tick(engine, settings.shadow_primary_owner_id)
+            if memecoin_due(memecoin_last, time.monotonic(), memecoin_interval):
+                memecoin_last = time.monotonic()
+                run_memecoin_tick(engine, settings.shadow_primary_owner_id)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

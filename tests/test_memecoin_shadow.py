@@ -331,3 +331,18 @@ def test_routes(migrated_postgres, db):
                             headers=token).json()
     assert report["notice"].startswith("SOLANA MEMECOINS - OBSERVATION ONLY")
     assert len(report["wallets"]) == 2
+
+
+def test_memecoin_wallets_are_read_every_five_minutes_by_default():
+    interval = trader_discovery_worker.memecoin_interval_seconds({})
+    assert interval == 300
+    assert trader_discovery_worker.memecoin_due(None, 0.0, interval)
+    assert not trader_discovery_worker.memecoin_due(100.0, 399.0, interval)
+    assert trader_discovery_worker.memecoin_due(100.0, 400.0, interval)
+
+
+def test_memecoin_interval_override_is_bounded_by_the_tick():
+    read = trader_discovery_worker.memecoin_interval_seconds
+    assert read({"MEMECOIN_INTERVAL_SECONDS": "600"}) == 600
+    assert read({"MEMECOIN_INTERVAL_SECONDS": "5"}) == 60
+    assert read({"MEMECOIN_INTERVAL_SECONDS": "soon"}) == 300
