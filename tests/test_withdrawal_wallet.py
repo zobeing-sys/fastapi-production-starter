@@ -108,6 +108,29 @@ def test_receipt_must_be_native_usdc_to_this_exact_wallet():
         assert exc.value.reason == reason
 
 
+def test_arbitrum_client_sends_a_named_agent(monkeypatch):
+    seen = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"jsonrpc":"2.0","id":1,"result":"0xa4b1"}'
+
+    def fake_urlopen(request, timeout):
+        seen["agent"] = request.get_header("User-agent")
+        return Response()
+
+    monkeypatch.setattr(arbitrum_rpc, "urlopen", fake_urlopen)
+    rpc = arbitrum_rpc.http_transport({})
+    assert arbitrum_rpc.chain_id(rpc) == arbitrum_rpc.CHAIN_ID
+    assert seen["agent"] and "urllib" not in seen["agent"].lower()
+
+
 def test_arbitrum_client_only_reads():
     rpc = arbitrum_rpc.http_transport({"ARBITRUM_RPC_URL": "http://127.0.0.1:9"})
     with pytest.raises(arbitrum_rpc.ArbitrumRpcError, match="not allowed"):
