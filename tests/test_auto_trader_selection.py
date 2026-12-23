@@ -89,6 +89,22 @@ def test_a_deep_dip_fails_the_drawdown_filter():
     assert "drawdown_over_35_pct" in rule.portfolio_failures(m)
 
 
+def test_a_tiny_starting_account_gives_no_percentage():
+    """Seen on 2026-12-23: a few cents 90 days ago, then $1.7M of PnL, read
+    as a 10^14 % return and overflowed the evaluation table."""
+    payload = portfolio()
+    start = NOW_MS - 100 * DAY
+    payload[1][1]["accountValueHistory"] = [[start, "0.01"],
+                                            [NOW_MS, "1700000.01"]]
+    payload[1][1]["pnlHistory"] = [[start, "0"], [NOW_MS - DAY, "-300"],
+                                   [NOW_MS, "1700000"]]
+    m = rule.portfolio_metrics(payload, now_ms=NOW_MS)
+    assert m.pnl_90d > 0
+    assert m.return_90d_pct is None and m.max_drawdown_pct is None
+    assert {"return_90d_unmeasurable", "drawdown_over_35_pct"} <= set(
+        rule.portfolio_failures(m))
+
+
 def test_missing_data_fails_every_filter_it_feeds():
     m = rule.portfolio_metrics([], now_ms=NOW_MS)
     assert set(rule.portfolio_failures(m)) == {
@@ -288,6 +304,26 @@ def test_rate_limit_stops_the_tick_without_a_record(db):
     with engine.connect() as c:
         assert c.execute(text(
             "SELECT count(*) FROM trader_selection_evaluations")).scalar_one() == 0
+
+
+def test_a_row_that_cannot_be_stored_never_blocks_the_others(db, monkeypatch):
+    engine, factory = db
+    bad, good = add_candidates(engine, 2)
+    grant(engine)
+    real = ts.record_evaluation
+
+    def record(connection, candidate_id, wallet, evaluation, *, now):
+        if wallet == bad:
+            raise ValueError("numeric field overflow")
+        return real(connection, candidate_id, wallet, evaluation, now=now)
+
+    monkeypatch.setattr(ts, "record_evaluation", record)
+    result = tick(engine, factory, Fake(good=[good]))
+    assert result.evaluated == 1
+    with engine.connect() as c:
+        stored = c.execute(text(
+            "SELECT wallet_address FROM trader_selection_evaluations")).scalars()
+        assert list(stored) == [good]
 
 
 def test_unreadable_data_fails_and_is_retried_sooner(db):

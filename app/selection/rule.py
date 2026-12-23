@@ -40,6 +40,12 @@ OWNER_FOLLOW_BONUS = Decimal("10")
 MEMBER_STICKINESS = Decimal("5")
 
 HUNDRED = Decimal("100")
+# Below this account value at the start of the window, a percentage return
+# or drawdown means nothing (a few cents turned into millions reads as
+# 10^14 %, seen on 2026-12-23): both stay unmeasured and the trader fails.
+MIN_BASE_EQUITY_USD = Decimal("100")
+# Largest percentage the evaluation table can hold (NUMERIC(20, 6)).
+MAX_STORED_PCT = Decimal("1e13")
 
 
 @dataclass(frozen=True)
@@ -148,7 +154,7 @@ def portfolio_metrics(payload, *, now_ms: int) -> PortfolioMetrics:
         if start_pnl is not None and start_value is not None:
             pnl_90d = pnls[-1][1] - start_pnl[1]
             base = start_value[1]
-            if base > 0:
+            if base >= MIN_BASE_EQUITY_USD:
                 return_90d = pnl_90d / base * HUNDRED
                 peak = base
                 worst = Decimal(0)
@@ -161,6 +167,10 @@ def portfolio_metrics(payload, *, now_ms: int) -> PortfolioMetrics:
                     if peak > 0:
                         worst = max(worst, (peak - equity) / peak * HUNDRED)
                 drawdown = worst
+            if return_90d is not None and abs(return_90d) >= MAX_STORED_PCT:
+                return_90d = drawdown = None
+            if drawdown is not None and drawdown >= MAX_STORED_PCT:
+                return_90d = drawdown = None
     return PortfolioMetrics(history_days, pnl_30d, pnl_90d, return_90d, drawdown)
 
 
