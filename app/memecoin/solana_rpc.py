@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 RPC_URL_ENV = "SOLANA_RPC_URL"
@@ -16,6 +18,10 @@ READ_METHODS = frozenset({"getSignaturesForAddress", "getTransaction"})
 MAX_RESPONSE_BYTES = 4_000_000
 # Newest transaction format the reader accepts (legacy, v0 and v1 are read).
 TX_VERSION = 1
+# A provider answers 429 when requests come too fast (free RPC plans), and
+# 5xx when briefly unavailable: such a call is tried again after a pause.
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_DELAYS_SECONDS = (1.0, 2.0, 4.0)
 
 Transport = Callable[[str, list], object]
 
@@ -24,7 +30,7 @@ class SolanaRpcError(RuntimeError):
     pass
 
 
-def http_transport(environ=None) -> Transport:
+def http_transport(environ=None, *, pause=time.sleep) -> Transport:
     url = (environ if environ is not None else os.environ).get(
         RPC_URL_ENV) or DEFAULT_RPC_URL
 
@@ -35,8 +41,15 @@ def http_transport(environ=None) -> Transport:
                            "params": params}).encode()
         request = Request(url, data=body, method="POST", headers={
             "Content-Type": "application/json", "Accept": "application/json"})
-        with urlopen(request, timeout=20) as response:
-            payload = json.loads(response.read(MAX_RESPONSE_BYTES))
+        for delay in (*RETRY_DELAYS_SECONDS, None):
+            try:
+                with urlopen(request, timeout=20) as response:
+                    payload = json.loads(response.read(MAX_RESPONSE_BYTES))
+                break
+            except HTTPError as exc:
+                if delay is None or exc.code not in RETRY_STATUSES:
+                    raise
+                pause(delay)
         if "error" in payload:
             raise SolanaRpcError(str(payload["error"].get("message"))[:200])
         return payload.get("result")

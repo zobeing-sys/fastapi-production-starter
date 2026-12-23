@@ -13,6 +13,7 @@ the wallet was followed, and USDC-quoted trades without a SOL price.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from datetime import UTC, datetime
 from decimal import Decimal
 from statistics import median
 
@@ -94,7 +95,9 @@ def wallet_report(rows: list) -> dict:
     }
 
 
-def ranking(connection, owner_id: str) -> dict:
+def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
+    from app.memecoin.ingest import DORMANT_AFTER, is_dormant
+    now = now or datetime.now(UTC)
     wallets = connection.execute(text("""
         SELECT wallet_address, label, source, active, last_read_at, last_error
         FROM memecoin_wallets WHERE owner_id = :o ORDER BY added_at
@@ -109,8 +112,9 @@ def ranking(connection, owner_id: str) -> dict:
         """), {"w": w["wallet_address"]}).mappings().all()
         last = rows[-1]["block_time"] if rows else None
         reports.append({**dict(w), "last_trade_at": last,
+                        "dormant": is_dormant(w["last_read_at"], last, now),
                         **wallet_report(list(rows))})
-    reports.sort(key=lambda r: (not r["enough_evidence"],
+    reports.sort(key=lambda r: (r["dormant"], not r["enough_evidence"],
                                 bool(r["too_fast_to_copy"]),
                                 -Decimal(r["avg_copy_return"] or "-1")))
     return {
@@ -119,5 +123,6 @@ def ranking(connection, owner_id: str) -> dict:
         "copy_friction_per_side_assumed": str(COPY_FRICTION),
         "min_closed_entries": MIN_CLOSED_ENTRIES,
         "min_copyable_hold_minutes": MIN_COPYABLE_HOLD_MINUTES,
+        "dormant_after_days": DORMANT_AFTER.days,
         "wallets": reports,
     }

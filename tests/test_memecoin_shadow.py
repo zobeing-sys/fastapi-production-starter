@@ -346,3 +346,98 @@ def test_memecoin_interval_override_is_bounded_by_the_tick():
     assert read({"MEMECOIN_INTERVAL_SECONDS": "600"}) == 600
     assert read({"MEMECOIN_INTERVAL_SECONDS": "5"}) == 60
     assert read({"MEMECOIN_INTERVAL_SECONDS": "soon"}) == 300
+
+
+def _http_error(code):
+    from urllib.error import HTTPError
+    return HTTPError("https://rpc.invalid", code, "x", {}, None)
+
+
+def test_rate_limited_rpc_call_is_tried_again(monkeypatch):
+    import io
+    answers = [_http_error(429), _http_error(503),
+               io.BytesIO(b'{"jsonrpc":"2.0","id":1,"result":[]}')]
+    pauses = []
+
+    def fake_urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(solana_rpc, "urlopen", fake_urlopen)
+    call = solana_rpc.http_transport({"SOLANA_RPC_URL": "https://rpc.invalid"},
+                                     pause=pauses.append)
+    assert call("getSignaturesForAddress", ["w", {}]) == []
+    assert pauses == [1.0, 2.0]
+
+
+def test_rpc_gives_up_after_the_last_retry_and_never_retries_a_refusal(
+        monkeypatch):
+    from urllib.error import HTTPError
+    calls = []
+
+    def always(code):
+        def fake_urlopen(request, timeout):
+            calls.append(code)
+            raise _http_error(code)
+        return fake_urlopen
+
+    monkeypatch.setattr(solana_rpc, "urlopen", always(429))
+    call = solana_rpc.http_transport({"SOLANA_RPC_URL": "https://rpc.invalid"},
+                                     pause=lambda s: None)
+    with pytest.raises(HTTPError):
+        call("getSignaturesForAddress", ["w", {}])
+    assert len(calls) == 4
+    calls.clear()
+    monkeypatch.setattr(solana_rpc, "urlopen", always(401))
+    with pytest.raises(HTTPError):
+        call("getSignaturesForAddress", ["w", {}])
+    assert len(calls) == 1
+
+
+def test_dormant_means_read_and_no_trade_within_seven_days():
+    day = timedelta(days=1)
+    assert not ingest.is_dormant(None, None, T0)  # never read: read it
+    assert ingest.is_dormant(T0, None, T0)  # read, no trade at all
+    assert not ingest.is_dormant(T0, T0 - 6 * day, T0)
+    assert ingest.is_dormant(T0, T0 - 8 * day, T0)
+
+
+def _trade(connection, wallet, when, sig):
+    connection.execute(text("""
+        INSERT INTO memecoin_trades (signature, wallet_address, mint, side,
+            token_amount, sol_amount, usdc_amount, fee_sol, slot, block_time)
+        VALUES (:s, :w, :m, 'BUY', 1, 1, 0, 0, 1, :t)
+    """), {"s": sig, "w": wallet, "m": MINT, "t": when})
+
+
+def test_dormant_wallet_is_read_every_six_hours_and_ranked_last(db):
+    old = T0 - timedelta(days=10)
+    with db.begin() as c:
+        c.execute(text("INSERT INTO memecoin_wallets (owner_id, wallet_address,"
+                       " source, actor) VALUES (:o, :w, 'MANUAL', 'test')"),
+                  {"o": OWNER, "w": OTHER})
+        c.execute(text("UPDATE memecoin_wallets SET last_read_at = :t"),
+                  {"t": T0 - timedelta(hours=1)})
+        _trade(c, WALLET, old, "old-trade")
+        _trade(c, OTHER, T0 - timedelta(days=1), "recent-trade")
+    read = []
+
+    def rpc(method, params):
+        read.append(params[0])
+        return []
+
+    result = ingest.ingest_pass(db, OWNER, now=T0, rpc=rpc, environ=ON,
+                                pause=lambda s: None)
+    assert result.wallets == 1 and read == [OTHER]
+    read.clear()
+    later = T0 + timedelta(hours=6)
+    ingest.ingest_pass(db, OWNER, now=later, rpc=rpc, environ=ON,
+                       pause=lambda s: None)
+    assert read == [WALLET, OTHER]
+    with db.connect() as c:
+        report = ranking.ranking(c, OWNER, now=T0)
+    assert report["dormant_after_days"] == 7
+    assert [(w["wallet_address"], w["dormant"]) for w in report["wallets"]] \
+        == [(OTHER, False), (WALLET, True)]

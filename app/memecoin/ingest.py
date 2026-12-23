@@ -34,6 +34,11 @@ PRICE_SOURCE = "hyperliquid_mid_at_capture"
 # the next pass resumes from the same cursor, and swaps already stored are
 # never stored twice.
 RPC_PACING_SECONDS = 0.5
+# A wallet with no memecoin trade in the last ``DORMANT_AFTER`` is dormant:
+# it is read once every ``DORMANT_READ_INTERVAL`` instead of every pass, and
+# is active again as soon as a new trade of it is read.
+DORMANT_AFTER = timedelta(days=7)
+DORMANT_READ_INTERVAL = timedelta(hours=6)
 
 
 def enabled(environ=None) -> bool:
@@ -64,6 +69,15 @@ def _record(connection, swap, sol_usd: Decimal | None, now: datetime) -> int:
            "fee": swap.fee_sol, "slot": swap.slot, "bt": swap.block_time,
            "px": sol_usd if priced else None,
            "src": PRICE_SOURCE if priced else None}).rowcount
+
+
+def is_dormant(last_read_at: datetime | None,
+               last_trade_at: datetime | None, now: datetime) -> bool:
+    """True for a wallet already read whose last trade is older than
+    ``DORMANT_AFTER``, or that has no trade at all."""
+    if last_read_at is None:
+        return False
+    return last_trade_at is None or now - last_trade_at > DORMANT_AFTER
 
 
 def ingest_wallet(engine, owner_id: str, wallet: str, last: str | None, *,
@@ -101,18 +115,26 @@ def ingest_pass(engine, owner_id: str, *, now: datetime, rpc=None,
     result = IngestResult()
     with engine.connect() as connection:
         wallets = connection.execute(text("""
-            SELECT wallet_address, last_signature FROM memecoin_wallets
-            WHERE owner_id = :o AND active ORDER BY added_at
+            SELECT w.wallet_address, w.last_signature, w.last_read_at,
+                   (SELECT max(t.block_time) FROM memecoin_trades t
+                    WHERE t.wallet_address = w.wallet_address) AS last_trade_at
+            FROM memecoin_wallets w
+            WHERE w.owner_id = :o AND w.active ORDER BY w.added_at
         """), {"o": owner_id}).all()
+    wallets = [(w, last) for w, last, read_at, traded_at in wallets
+               if not (is_dormant(read_at, traded_at, now)
+                       and now - read_at < DORMANT_READ_INTERVAL)]
     if not wallets:
         return result
-    rpc = rpc or solana_rpc.http_transport(environ)
+    rpc = rpc or solana_rpc.http_transport(environ, pause=pause)
     try:
         price = sol_price() if sol_price else None
     except Exception:  # noqa: BLE001 - a missing price only leaves USD empty
         LOG.warning("SOL price unavailable; swaps recorded without USD price")
         price = None
-    for wallet, last in wallets:
+    for index, (wallet, last) in enumerate(wallets):
+        if index:
+            pause(RPC_PACING_SECONDS)
         result.wallets += 1
         try:
             ingest_wallet(engine, owner_id, wallet, last, rpc=rpc,
