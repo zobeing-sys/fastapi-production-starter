@@ -211,6 +211,9 @@ jobs:
           python -m ruff check tests/test_testnet_manual_orders.py
           python -m ruff check alembic/versions/0035_testnet_safety.py
           python -m ruff check tests/test_testnet_safety.py
+          python -m ruff check app/withdrawal app/api/routes/withdrawal.py
+          python -m ruff check alembic/versions/0036_withdrawal_foundation.py
+          python -m ruff check tests/test_withdrawal_foundation.py
 
       - name: Apply migrations
         run: |
