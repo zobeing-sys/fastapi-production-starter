@@ -279,9 +279,15 @@ def evaluation_tick(engine, *, now: datetime, limit: int = EVALUATIONS_PER_TICK,
         except RateLimitDenied as exc:
             result.stopped_reason = f"rate_limited:{exc.reason}"
             break
-        with engine.begin() as connection:
-            record_evaluation(connection, row.id, row.wallet_address, evaluation,
-                              now=now)
+        try:
+            with engine.begin() as connection:
+                record_evaluation(connection, row.id, row.wallet_address,
+                                  evaluation, now=now)
+        except Exception:  # noqa: BLE001 - one trader never blocks the others
+            # Without this, a row that cannot be stored stays due and stops
+            # every later tick before reconciliation (seen on 2026-12-23).
+            LOG.exception("Trader evaluation not stored; others go on")
+            continue
         result.evaluated += 1
         result.passed += int(evaluation.verdict.passed)
     return result
