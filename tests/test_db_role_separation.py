@@ -47,7 +47,7 @@ from tests.helpers import alembic_config, require_isolated_test_database_url
 
 pytestmark = pytest.mark.integration
 
-HEAD = "0037_mainnet_foundation"
+HEAD = "0038_memecoin_shadow"
 
 
 def _url(base, *, user=None, password=None, database=None) -> str:

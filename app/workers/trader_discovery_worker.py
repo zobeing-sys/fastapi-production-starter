@@ -18,6 +18,10 @@ configured owner (``SHADOW_PRIMARY_OWNER_ID``): nothing is evaluated or
 selected unless that owner granted the automatic selection authorization.
 See app/services/trader_selection.py.
 
+Each tick then reads new Solana swaps of the owner's followed memecoin
+wallets (``app.memecoin``), only while ``MEMECOIN_SHADOW_ENABLED=true``.
+That is observation only: no Solana key, no transaction.
+
 Start with: python -m app.workers.trader_discovery_worker
 
 OBSERVATION ONLY. NO TRADING. NO SIGNING. NO ORDERS.
@@ -28,11 +32,14 @@ from __future__ import annotations
 import logging
 import signal
 import time
+from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
+from app.memecoin.ingest import ingest_pass
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
 from app.services.trader_selection import selection_tick
@@ -89,6 +96,36 @@ def run_selection_tick(engine, session_factory, owner_id: str, **kwargs) -> dict
             "actions": result.actions, "stopped_reason": result.stopped_reason}
 
 
+def hyperliquid_sol_price() -> Decimal | None:
+    """SOL mid from Hyperliquid's public allMids (read-only)."""
+    from app.services.hyperliquid_account_state import post_info_request
+    from app.services.rate_limit_priority import MARKET_DATA, request_priority
+
+    with request_priority(MARKET_DATA):
+        mids = post_info_request({"type": "allMids"})
+    value = (mids or {}).get("SOL")
+    return Decimal(str(value)) if value else None
+
+
+def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
+    """Read new memecoin swaps of followed Solana wallets. Never raises."""
+    try:
+        result = ingest_pass(engine, owner_id, now=datetime.now(UTC),
+                             sol_price=kwargs.pop("sol_price",
+                                                  hyperliquid_sol_price),
+                             **kwargs)
+    except Exception as exc:  # noqa: BLE001 - the scheduler must keep running
+        LOG.exception("Memecoin Shadow tick failed")
+        return {"result": "TICK_FAILED", "error": type(exc).__name__}
+    if result is None:
+        return {"result": "DISABLED"}
+    if result.swaps or result.failed_wallets:
+        LOG.info("Memecoin Shadow wallets=%s transactions=%s swaps=%s failed=%s",
+                 result.wallets, result.transactions, result.swaps,
+                 len(result.failed_wallets))
+    return {"result": "OK", "swaps": result.swaps}
+
+
 def run() -> None:
     global STOP
     logging.basicConfig(
@@ -105,6 +142,7 @@ def run() -> None:
             run_scheduler_tick(engine, session_factory)
             run_selection_tick(engine, session_factory,
                                settings.shadow_primary_owner_id)
+            run_memecoin_tick(engine, settings.shadow_primary_owner_id)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
