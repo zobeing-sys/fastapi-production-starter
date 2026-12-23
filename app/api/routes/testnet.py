@@ -24,7 +24,7 @@ from sqlalchemy.exc import DBAPIError
 
 from app.core.dependencies import verify_backend_service_token
 from app.core.reference_clock import reference_now
-from app.execution import accounts, manual_orders
+from app.execution import accounts, manual_orders, testnet_safety
 from app.execution.environment import execution_enabled
 from app.execution.testnet_info import check_agent_approval
 
@@ -208,3 +208,117 @@ def refresh_order(
     except LookupError as exc:
         raise HTTPException(404, "Unknown order") from exc
     return {**BANNER, "order": _order_json(row)}
+
+
+# --- reconciliation and emergency controls (Prompt 4 blockers B3, B5) -------
+
+
+class StopNewRisk(BaseModel):
+    stopped: bool
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class TraderControl(BaseModel):
+    wallet_address: str = Field(pattern=r"^0[xX][0-9a-fA-F]{40}$")
+
+
+def _known_account(connection, account_id: UUID) -> None:
+    if connection.execute(text(
+        "SELECT 1 FROM testnet_accounts WHERE account_id = :a"),
+        {"a": account_id}).first() is None:
+        raise HTTPException(404, "Unknown Testnet account")
+
+
+@router.get("/accounts/{account_id}/safety")
+def account_safety(
+    account_id: UUID,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+) -> dict:
+    """Latest reconciliation, STOP NEW RISK and the stopped traders."""
+    with request.app.state.engine.connect() as connection:
+        _known_account(connection, account_id)
+        latest = testnet_safety.latest_reconciliation(connection, account_id)
+        stopped = connection.execute(text(
+            "SELECT stop_new_risk, reason, updated_at FROM testnet_risk_controls "
+            "WHERE account_id = :a"), {"a": account_id}).mappings().first()
+        traders = connection.execute(text(
+            "SELECT wallet_address, stopped_at FROM testnet_stopped_traders "
+            "WHERE account_id = :a ORDER BY stopped_at"),
+            {"a": account_id}).mappings().all()
+    return {
+        **BANNER,
+        "reconciliation": None if latest is None else {
+            "status": latest["status"], "reason": latest["reason"],
+            "detail": latest["detail"],
+            "checked_at": latest["checked_at"].isoformat()},
+        "stop_new_risk": bool(stopped and stopped["stop_new_risk"]),
+        "stop_reason": stopped["reason"] if stopped else None,
+        "stopped_traders": [{"wallet_address": t["wallet_address"],
+                             "stopped_at": t["stopped_at"].isoformat()}
+                            for t in traders],
+    }
+
+
+@router.post("/accounts/{account_id}/stop-new-risk")
+def stop_new_risk(
+    account_id: UUID,
+    body: StopNewRisk,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+) -> dict:
+    with request.app.state.engine.begin() as connection:
+        _known_account(connection, account_id)
+        testnet_safety.set_stop_new_risk(connection, account_id,
+                                         stopped=body.stopped,
+                                         actor="service:operator",
+                                         reason=body.reason)
+    return {**BANNER, "stop_new_risk": body.stopped}
+
+
+@router.post("/accounts/{account_id}/close-all")
+def close_all(
+    account_id: UUID,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+) -> dict:
+    with request.app.state.engine.connect() as connection:
+        _known_account(connection, account_id)
+    result = testnet_safety.close_all(
+        request.app.state.engine, account_id, actor="service:operator",
+        clock=reference_now,
+        info_transport=getattr(request.app.state, "testnet_info_transport", None),
+        exchange_transport=getattr(request.app.state, "order_transport", None))
+    return {**BANNER, **result}
+
+
+@router.post("/accounts/{account_id}/traders/close-and-stop")
+def close_and_stop_trader(
+    account_id: UUID,
+    body: TraderControl,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+) -> dict:
+    with request.app.state.engine.connect() as connection:
+        _known_account(connection, account_id)
+    result = testnet_safety.close_and_stop_trader(
+        request.app.state.engine, account_id, body.wallet_address,
+        actor="service:operator", clock=reference_now,
+        info_transport=getattr(request.app.state, "testnet_info_transport", None),
+        exchange_transport=getattr(request.app.state, "order_transport", None))
+    return {**BANNER, **result}
+
+
+@router.post("/accounts/{account_id}/traders/resume")
+def resume_trader(
+    account_id: UUID,
+    body: TraderControl,
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+) -> dict:
+    with request.app.state.engine.begin() as connection:
+        _known_account(connection, account_id)
+        resumed = testnet_safety.resume_trader(
+            connection, account_id, body.wallet_address,
+            actor="service:operator")
+    return {**BANNER, "resumed": resumed}

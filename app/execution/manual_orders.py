@@ -277,6 +277,24 @@ def place_mirror_order(engine, request: ManualOrderRequest, *,
                   exchange_transport=exchange_transport)
 
 
+def place_emergency_close(engine, request: ManualOrderRequest, *,
+                          intent: UUID, clock: Callable[[], datetime],
+                          environ=None,
+                          info_transport: InfoTransport | None = None,
+                          exchange_transport=None) -> dict[str, Any]:
+    """One reduce-only close for CLOSE ALL or CLOSE & STOP TRADER.
+
+    Only FULL_CLOSE, cut down to the open position, never refused for its
+    value. Every Testnet order gate still applies.
+    """
+    return _place(engine, request, intent=intent, source_event_id=None,
+                  allowed_events=frozenset({"FULL_CLOSE"}),
+                  clamp_exit_to_position=True, cap_exits=False,
+                  holder_prefix="emergency", clock=clock, environ=environ,
+                  info_transport=info_transport,
+                  exchange_transport=exchange_transport)
+
+
 def _place(engine, request: ManualOrderRequest, *, intent: UUID,
            source_event_id: UUID | None, allowed_events: frozenset[str],
            clamp_exit_to_position: bool, cap_exits: bool,

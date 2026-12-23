@@ -12,7 +12,9 @@ active Pending Entries (60-second timer, batch B3).
 
 It writes Shadow decisions. When TESTNET_MIRROR_ENABLED is true (and every
 Testnet order gate is open), each pass then mirrors the new Shadow fills as
-Testnet orders (lot 5a, ``app.execution.testnet_mirror``). Never Mainnet.
+Testnet orders (lot 5a, ``app.execution.testnet_mirror``), after checking the
+Testnet account against its ledger once a minute (``testnet_safety``).
+Never Mainnet.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ from app.decision.capital_store import (
 )
 from app.decision.pending import process_pending
 from app.decision.pipeline import PassResult, run_pass
-from app.execution import testnet_mirror
+from app.execution import testnet_mirror, testnet_safety
 from app.services.audit_journal import record_audit
 from app.services.market_snapshot import fetch_market_snapshot
 from app.services.rate_limit_priority import configure_rate_limit_store
@@ -122,6 +124,7 @@ def mirror_testnet(engine, owner: str, *, environ=None, clock=None,
     if not testnet_mirror.mirror_flag_enabled(environ):
         return None
     now = clock or (lambda: datetime.now(UTC))
+    reconcile_testnet(engine, owner, now(), transport=info_transport)
     mirrored = testnet_mirror.mirror_pass(
         engine, owner_id=owner, clock=now, environ=environ,
         info_transport=info_transport, exchange_transport=exchange_transport,
@@ -132,6 +135,21 @@ def mirror_testnet(engine, owner: str, *, environ=None, clock=None,
     if mirrored.stopped_reason:
         LOG.warning("Testnet mirror paused: %s", mirrored.stopped_reason)
     return mirrored
+
+
+def reconcile_testnet(engine, owner: str, now: datetime, *, transport=None):
+    """Check the Testnet account against the ledger, at most once a minute."""
+    with engine.connect() as connection:
+        account = testnet_mirror.testnet_account(connection, owner)
+        if account is None or not testnet_safety.reconcile_due(
+                connection, account, now):
+            return None
+    result = testnet_safety.reconcile(engine, account, now=now,
+                                      transport=transport)
+    if result.status != "MATCH":
+        LOG.warning("Testnet reconciliation %s: %s", result.status,
+                    result.reason)
+    return result
 
 
 def consume(engine, settings: Settings, stop: threading.Event, *, once=False) -> None:

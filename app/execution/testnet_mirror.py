@@ -27,6 +27,11 @@ mode, read just before the order (``app.execution.leverage``). When it cannot
 be read, exceeds the Testnet maximum, or would change the setting of a
 position another trader opened, the entry is skipped or refused, never sent
 with another setting. Exits never change it.
+
+New risk (blockers B3, B5): an entry is skipped while STOP NEW RISK is on,
+while its trader is stopped (CLOSE & STOP TRADER), or while the latest
+Testnet reconciliation is not a current MATCH (``testnet_safety``). Exits
+are never blocked by these.
 """
 
 from __future__ import annotations
@@ -44,7 +49,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from app.execution import leverage as leverage_rules
-from app.execution import manual_orders, orders
+from app.execution import manual_orders, orders, testnet_safety
 from app.execution.manual_orders import (
     InfoTransport,
     ManualOrderRefused,
@@ -222,6 +227,18 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
                     connection, fill, account, "SKIPPED", "stale_entry", None))
             result.skipped += 1
             continue
+        if is_entry:
+            with engine.connect() as connection:
+                blocked = testnet_safety.entry_block_reason(
+                    connection, account, fill.trader_wallet, clock())
+            if blocked is not None:
+                # New risk is closed (emergency control, reconciliation):
+                # the entry is skipped, later exits still go through.
+                with engine.begin() as connection:
+                    result.records.append(_record(
+                        connection, fill, account, "SKIPPED", blocked, None))
+                result.skipped += 1
+                continue
         size, capped, setting = fill.size, False, None
         try:
             if is_entry:

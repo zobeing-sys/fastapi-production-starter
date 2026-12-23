@@ -112,6 +112,11 @@ def world(engine, make_asset):  # noqa: F811
         _clock_evidence(db, now())
         db.execute(text("UPDATE execution_environments SET execution_enabled "
                         "= true WHERE environment = 'TESTNET'"))
+        # A current MATCH: new Testnet risk is allowed (blocker B3).
+        db.execute(text("""
+            INSERT INTO testnet_reconciliations (account_id, status, checked_at)
+            VALUES (:a, 'MATCH', :t)
+        """), {"a": world.account, "t": now()})
     yield world
     with engine.begin() as db:
         db.execute(text("UPDATE execution_environments SET execution_enabled "
