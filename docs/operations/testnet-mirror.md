@@ -28,7 +28,42 @@ Any one of these stops new Testnet orders at the next pass (2 s):
 - set `TESTNET_ORDER_SUBMISSION_ENABLED` off (stops manual orders too);
 - disable the TESTNET execution switch in the database.
 
-Open Testnet positions stay open: close them from Base44 (manual FULL_CLOSE).
+Open Testnet positions stay open: close them from Base44 (manual FULL_CLOSE),
+or with the emergency controls below.
+
+## Reconciliation (blocker B3)
+
+Once a minute, before mirroring, the Shadow worker compares the Testnet
+account (`clearinghouseState`) with FomoCopy's ledger of it: the signed sum,
+per asset, of the fills of the account's own `execution_orders` (matched by
+client order id). Results go to `testnet_reconciliations`:
+
+- `MATCH`: every asset agrees;
+- `MISMATCH`: a position FomoCopy did not open, or a missed or extra fill. A
+  HIGH incident `backend:TESTNET_LEDGER_MISMATCH` opens (global health goes to
+  WATCH, Shadow keeps running) and closes at the next MATCH;
+- `UNVERIFIED`: the account could not be read, or an order is in flight.
+
+New Testnet entries are sent only while the latest result is a MATCH less than
+5 minutes old; otherwise they are SKIPPED (`reconciliation_not_current`,
+`reconciliation_mismatch`, `reconciliation_unverified`). Exits always go.
+
+## Emergency controls (blocker B5)
+
+Service-token routes under `/service/testnet/accounts/{account_id}`:
+
+| Route | Effect |
+| --- | --- |
+| `GET /safety` | latest reconciliation, STOP NEW RISK, stopped traders |
+| `POST /stop-new-risk` `{"stopped": true}` | no new entry is mirrored (`new_risk_stopped`); `false` lifts it |
+| `POST /traders/close-and-stop` `{"wallet_address": ...}` | the trader's entries are skipped (`trader_stopped`) and the Testnet size its copies opened is closed |
+| `POST /traders/resume` | the trader is copied again |
+| `POST /close-all` | STOP NEW RISK, then every open Testnet position is closed |
+
+Closes are reduce-only IOC orders 5 % through the mid, never capped by the
+entry notional, through the ordinary order gates (flag, key, agent, lease,
+clock). A gate that refuses is reported per asset; call the route again.
+Nothing here waits for a risk gate, and nothing reaches Mainnet.
 
 ## Evidence
 

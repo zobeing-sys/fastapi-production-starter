@@ -46,8 +46,12 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # and ledger), 0029 (Shadow alerts), 0030 (Testnet foundations) and
     # 0031 (Testnet agent verification) and 0032 (Testnet order
     # submission), 0033 (Testnet mirror) and 0034 (automatic trader
-    # selection); one head only.
-    assert script.get_heads() == ["0034_auto_trader_selection"]
+    # selection), 0035 (Testnet reconciliation and emergency controls);
+    # one head only.
+    assert script.get_heads() == ["0035_testnet_safety"]
+    assert script.get_revision("0035_testnet_safety").down_revision == (
+        "0034_auto_trader_selection"
+    )
     assert script.get_revision("0034_auto_trader_selection").down_revision == (
         "0033_testnet_mirror"
     )
