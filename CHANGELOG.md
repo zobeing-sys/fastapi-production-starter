@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Owner wallet verification always answered 503 `arbitrum_unreachable`: the public Arbitrum RPC refuses the default Python user agent (HTTP 403). Requests now send a named user agent, and a refused or failed RPC call is logged with its HTTP status or error type.
 - Automatic trader selection failed on every tick from 2026-12-23 06:00Z: a trader whose account held a few cents 90 days ago got a 10^14 % return, which overflowed the evaluation table, so the tick stopped before rotation. A starting account under $100 now gives no percentage (the trader fails `return_90d_unmeasurable`), and a row that cannot be stored no longer blocks the other traders.
 - Automatic selection: its fills pages (P2) could fill the P2 ceiling and starve the asset-risk refresh (seen in production on the night of 2026-12-22). Work class `TRADER_SELECTION_FILLS` now stops at 40 % of the window, so asset risk always keeps room up to the P2 ceiling.
 - Automatic selection: a trader's fills page (weight 120) never fit under the P3 ceiling (150 of 600) beside the monitoring baseline, so every tick read the portfolio and then stopped. Fills are now read under their own P2 work class `TRADER_SELECTION_FILLS` (the cheap portfolio stage stays P3), and a page refused because the window is full is retried after a pause instead of being restarted.
