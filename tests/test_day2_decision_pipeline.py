@@ -657,3 +657,18 @@ def test_invalid_mark_price_is_no_price(world, change):
     doubled = world.market()
     doubled.entries["SYN"] *= 2
     assert doubled.price("SYN") is None
+
+
+def test_testnet_mirror_failure_never_stops_shadow(ready, monkeypatch):
+    """05:27Z on 2026-12-23: a missing Testnet table crashed the whole worker."""
+    settings = make_settings(
+        shadow_decision_engine_enabled=True, shadow_primary_owner_id=ready.owner)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("relation testnet_reconciliations does not exist")
+
+    monkeypatch.setattr(worker, "mirror_testnet", broken)
+    event = ready.event(ready.wallet, ready.coin, "OPEN")
+    assert worker.run_once(
+        ready.engine, settings, market_provider=ready.market).decided == 1
+    assert ready.decision(event)

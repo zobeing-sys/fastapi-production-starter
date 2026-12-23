@@ -113,7 +113,12 @@ def run_once(
             pending.expired,
             len(pending.failed),
         )
-    mirror_testnet(engine, owner)
+    try:
+        mirror_testnet(engine, owner)
+    except Exception:  # noqa: BLE001
+        # Testnet is a mirror: its failure must never stop Shadow capture.
+        # The next pass retries; entries stay gated on a current MATCH.
+        LOG.exception("Testnet mirror pass failed; Shadow continues")
     return result
 
 
