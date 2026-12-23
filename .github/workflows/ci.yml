@@ -217,6 +217,9 @@ jobs:
           python -m ruff check app/mainnet app/api/routes/mainnet.py
           python -m ruff check alembic/versions/0037_mainnet_foundation.py
           python -m ruff check tests/test_mainnet_foundation.py
+          python -m ruff check app/memecoin app/api/routes/memecoin.py
+          python -m ruff check alembic/versions/0038_memecoin_shadow.py
+          python -m ruff check tests/test_memecoin_shadow.py
 
       - name: Apply migrations
         run: |

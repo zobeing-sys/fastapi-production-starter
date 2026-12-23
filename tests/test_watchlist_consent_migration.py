@@ -47,8 +47,12 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # 0031 (Testnet agent verification) and 0032 (Testnet order
     # submission), 0033 (Testnet mirror) and 0034 (automatic trader
     # selection), 0035 (Testnet reconciliation and emergency controls),
-    # 0036 (withdrawal foundation), 0037 (Mainnet foundation); one head only.
-    assert script.get_heads() == ["0037_mainnet_foundation"]
+    # 0036 (withdrawal foundation), 0037 (Mainnet foundation), 0038
+    # (memecoin Shadow); one head only.
+    assert script.get_heads() == ["0038_memecoin_shadow"]
+    assert script.get_revision("0038_memecoin_shadow").down_revision == (
+        "0037_mainnet_foundation"
+    )
     assert script.get_revision("0037_mainnet_foundation").down_revision == (
         "0036_withdrawal_foundation"
     )

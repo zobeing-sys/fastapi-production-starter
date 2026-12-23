@@ -1,0 +1,123 @@
+"""What copying each followed Solana wallet would have returned. Read-only.
+
+Per wallet and token, buys open lots and sells close them first in, first
+out. A copied entry is one BUY; it counts once all of it is sold. Its copy
+return is the trader's own return on that lot minus ``COPY_FRICTION`` on
+each side: an ASSUMPTION for slippage and fees of a follower who buys and
+sells after the trader, shown as such, never measured.
+
+Excluded, and counted so the report says so: sells of tokens bought before
+the wallet was followed, and USDC-quoted trades without a SOL price.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from decimal import Decimal
+from statistics import median
+
+from sqlalchemy import text
+
+COPY_FRICTION = Decimal("0.02")
+KEEP = 1 - COPY_FRICTION  # what is left after one side's friction
+MIN_CLOSED_ENTRIES = 10
+# A follower reads a swap after it is final and then trades: a trader who
+# usually sells within a minute (a sniper bot) cannot be followed in time.
+MIN_COPYABLE_HOLD_MINUTES = 1.0
+EPS = Decimal("1e-12")
+
+
+def _value_sol(row) -> Decimal | None:
+    if row["usdc_amount"] == 0:
+        return row["sol_amount"]
+    if not row["sol_usd"]:
+        return None
+    return row["sol_amount"] + row["usdc_amount"] / row["sol_usd"]
+
+
+def wallet_report(rows: list) -> dict:
+    lots: dict[str, deque] = defaultdict(deque)
+    closed: list[dict] = []
+    unmatched = unpriced = 0
+    realized = Decimal(0)
+    for row in rows:
+        value = _value_sol(row)
+        if value is None:
+            unpriced += 1
+            continue
+        if row["side"] == "BUY":
+            lots[row["mint"]].append({
+                "left": row["token_amount"], "size": row["token_amount"],
+                "cost": value, "proceeds": Decimal(0), "opened": row["block_time"]})
+            continue
+        to_sell, price = row["token_amount"], value / row["token_amount"]
+        queue = lots[row["mint"]]
+        while to_sell > EPS and queue:
+            lot = queue[0]
+            take = min(lot["left"], to_sell)
+            lot["left"] -= take
+            lot["proceeds"] += take * price
+            to_sell -= take
+            if lot["left"] <= lot["size"] * EPS:
+                queue.popleft()
+                trader_return = lot["proceeds"] / lot["cost"] - 1
+                realized += lot["proceeds"] - lot["cost"]
+                closed.append({
+                    "trader_return": trader_return,
+                    "copy_return": KEEP * KEEP * lot["proceeds"]
+                    / lot["cost"] - 1,
+                    "hold_seconds": (row["block_time"]
+                                     - lot["opened"]).total_seconds()})
+        if to_sell > EPS:
+            unmatched += 1
+    copy = [c["copy_return"] for c in closed]
+    hold = (round(median(c["hold_seconds"] for c in closed) / 60, 1)
+            if closed else None)
+    open_lots = sum(len(q) for q in lots.values())
+    return {
+        "trades": len(rows),
+        "closed_entries": len(closed),
+        "open_entries": open_lots,
+        "win_rate": (round(sum(1 for c in copy if c > 0) / len(copy), 4)
+                     if copy else None),
+        "avg_copy_return": (str(round(sum(copy) / len(copy), 4))
+                            if copy else None),
+        "avg_trader_return": (str(round(sum(c["trader_return"] for c in closed)
+                                        / len(closed), 4)) if closed else None),
+        "trader_realized_pnl_sol": str(round(realized, 6)),
+        "median_hold_minutes": hold,
+        "too_fast_to_copy": (hold < MIN_COPYABLE_HOLD_MINUTES
+                             if hold is not None else None),
+        "unmatched_sells": unmatched,
+        "unpriced_trades": unpriced,
+        "enough_evidence": len(closed) >= MIN_CLOSED_ENTRIES,
+    }
+
+
+def ranking(connection, owner_id: str) -> dict:
+    wallets = connection.execute(text("""
+        SELECT wallet_address, label, source, active, last_read_at, last_error
+        FROM memecoin_wallets WHERE owner_id = :o ORDER BY added_at
+    """), {"o": owner_id}).mappings().all()
+    reports = []
+    for w in wallets:
+        rows = connection.execute(text("""
+            SELECT mint, side, token_amount, sol_amount, usdc_amount, sol_usd,
+                   block_time
+            FROM memecoin_trades WHERE wallet_address = :w
+            ORDER BY block_time, slot, signature
+        """), {"w": w["wallet_address"]}).mappings().all()
+        last = rows[-1]["block_time"] if rows else None
+        reports.append({**dict(w), "last_trade_at": last,
+                        **wallet_report(list(rows))})
+    reports.sort(key=lambda r: (not r["enough_evidence"],
+                                bool(r["too_fast_to_copy"]),
+                                -Decimal(r["avg_copy_return"] or "-1")))
+    return {
+        "mode": "SHADOW_ONLY",
+        "notice": "SOLANA MEMECOINS - OBSERVATION ONLY - NO COPY POSSIBLE",
+        "copy_friction_per_side_assumed": str(COPY_FRICTION),
+        "min_closed_entries": MIN_CLOSED_ENTRIES,
+        "min_copyable_hold_minutes": MIN_COPYABLE_HOLD_MINUTES,
+        "wallets": reports,
+    }

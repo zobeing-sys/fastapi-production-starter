@@ -15,6 +15,7 @@ from app.api.routes.assets import router as assets_router
 from app.api.routes.auto_selection import router as auto_selection_router
 from app.api.routes.health import router as health_router
 from app.api.routes.mainnet import router as mainnet_router
+from app.api.routes.memecoin import router as memecoin_router
 from app.api.routes.service import router as service_router
 from app.api.routes.shadow import router as shadow_router
 from app.api.routes.testnet import router as testnet_router
@@ -50,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auto_selection_router)
     application.include_router(withdrawal_router)
     application.include_router(mainnet_router)
+    application.include_router(memecoin_router)
     if current_settings.shadow_api_enabled:
         application.include_router(shadow_router)
     return application
