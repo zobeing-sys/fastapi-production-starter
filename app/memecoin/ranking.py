@@ -6,8 +6,11 @@ return is the trader's own return on that lot minus ``COPY_FRICTION`` on
 each side: an ASSUMPTION for slippage and fees of a follower who buys and
 sells after the trader, shown as such, never measured.
 
-Excluded, and counted so the report says so: sells of tokens bought before
-the wallet was followed, and USDC-quoted trades without a SOL price.
+A lot is valued in the asset its buy was paid in: SOL, or USD for USDC (as
+traders on Fomo pay). A sell paid in the other asset is converted with the
+SOL price stored with it. Excluded, and counted so the report says so: sells
+of tokens bought before the wallet was followed, trades paid in both SOL and
+USDC without a SOL price, and sells in the other asset without one.
 """
 
 from __future__ import annotations
@@ -28,41 +31,65 @@ MIN_COPYABLE_HOLD_MINUTES = 1.0
 EPS = Decimal("1e-12")
 
 
-def _value_sol(row) -> Decimal | None:
+def _value(row) -> tuple[Decimal, str] | None:
+    """What the trade was worth, in the asset it was quoted in.
+
+    A trade paid only in SOL is valued in SOL and one paid only in USDC in
+    USD, so neither needs a price. A trade paid in both is valued in USD
+    with the SOL price stored with it, or not at all.
+    """
     if row["usdc_amount"] == 0:
-        return row["sol_amount"]
+        return row["sol_amount"], "SOL"
+    if row["sol_amount"] == 0:
+        return row["usdc_amount"], "USD"
     if not row["sol_usd"]:
         return None
-    return row["sol_amount"] + row["usdc_amount"] / row["sol_usd"]
+    return row["usdc_amount"] + row["sol_amount"] * row["sol_usd"], "USD"
+
+
+def _convert(amount: Decimal, unit: str, to: str,
+             sol_usd: Decimal | None) -> Decimal | None:
+    if unit == to:
+        return amount
+    if not sol_usd:
+        return None
+    return amount * sol_usd if to == "USD" else amount / sol_usd
 
 
 def wallet_report(rows: list) -> dict:
     lots: dict[str, deque] = defaultdict(deque)
     closed: list[dict] = []
     unmatched = unpriced = 0
-    realized = Decimal(0)
+    realized = {"SOL": Decimal(0), "USD": Decimal(0)}
     for row in rows:
-        value = _value_sol(row)
-        if value is None:
+        valued = _value(row)
+        if valued is None:
             unpriced += 1
             continue
+        value, unit = valued
         if row["side"] == "BUY":
             lots[row["mint"]].append({
                 "left": row["token_amount"], "size": row["token_amount"],
-                "cost": value, "proceeds": Decimal(0), "opened": row["block_time"]})
+                "cost": value, "unit": unit, "proceeds": Decimal(0),
+                "opened": row["block_time"]})
             continue
         to_sell, price = row["token_amount"], value / row["token_amount"]
         queue = lots[row["mint"]]
         while to_sell > EPS and queue:
             lot = queue[0]
+            lot_price = _convert(price, unit, lot["unit"], row["sol_usd"])
+            if lot_price is None:  # quoted in another asset, no price stored
+                unpriced += 1
+                to_sell = Decimal(0)
+                break
             take = min(lot["left"], to_sell)
             lot["left"] -= take
-            lot["proceeds"] += take * price
+            lot["proceeds"] += take * lot_price
             to_sell -= take
             if lot["left"] <= lot["size"] * EPS:
                 queue.popleft()
                 trader_return = lot["proceeds"] / lot["cost"] - 1
-                realized += lot["proceeds"] - lot["cost"]
+                realized[lot["unit"]] += lot["proceeds"] - lot["cost"]
                 closed.append({
                     "trader_return": trader_return,
                     "copy_return": KEEP * KEEP * lot["proceeds"]
@@ -85,7 +112,8 @@ def wallet_report(rows: list) -> dict:
                             if copy else None),
         "avg_trader_return": (str(round(sum(c["trader_return"] for c in closed)
                                         / len(closed), 4)) if closed else None),
-        "trader_realized_pnl_sol": str(round(realized, 6)),
+        "trader_realized_pnl_sol": str(round(realized["SOL"], 6)),
+        "trader_realized_pnl_usd": str(round(realized["USD"], 2)),
         "median_hold_minutes": hold,
         "too_fast_to_copy": (hold < MIN_COPYABLE_HOLD_MINUTES
                              if hold is not None else None),
