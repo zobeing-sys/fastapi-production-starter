@@ -163,11 +163,34 @@ def test_sell_of_tokens_bought_before_following_is_excluded():
     assert report["unmatched_sells"] == 1 and report["closed_entries"] == 0
 
 
-def test_usdc_trade_without_price_is_excluded_not_guessed():
+def test_usdc_round_trip_is_measured_in_usd_without_a_sol_price():
+    # Fomo traders pay in USDC: no SOL price is needed for such a lot
     report = ranking.wallet_report([
         row("BUY", "10", "0", 0, usdc="100"),
-        row("BUY", "10", "0", 1, usdc="100", px="200")])
+        row("SELL", "10", "0", 30, usdc="150")])
+    assert report["unpriced_trades"] == 0 and report["closed_entries"] == 1
+    assert report["avg_trader_return"] == "0.5000"
+    assert report["trader_realized_pnl_usd"] == "50.00"
+    assert report["trader_realized_pnl_sol"] == "0.000000"
+
+
+def test_trade_paid_in_both_assets_without_price_is_excluded_not_guessed():
+    report = ranking.wallet_report([
+        row("BUY", "10", "1", 0, usdc="100"),
+        row("BUY", "10", "1", 1, usdc="100", px="200")])
     assert report["unpriced_trades"] == 1 and report["open_entries"] == 1
+
+
+def test_sell_in_the_other_asset_needs_the_stored_sol_price():
+    bought_in_sol = row("BUY", "10", "1", 0)
+    report = ranking.wallet_report([
+        bought_in_sol, row("SELL", "10", "0", 5, usdc="300")])
+    assert report["unpriced_trades"] == 1 and report["closed_entries"] == 0
+    report = ranking.wallet_report([
+        bought_in_sol, row("SELL", "10", "0", 5, usdc="300", px="200")])
+    # 300 USD at 200 USD/SOL = 1.5 SOL for 1 SOL
+    assert report["closed_entries"] == 1
+    assert report["avg_trader_return"] == "0.5000"
 
 
 def test_no_trades_reports_no_invented_metric():
