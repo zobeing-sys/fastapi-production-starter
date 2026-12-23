@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Memecoin Shadow: a followed wallet with no memecoin trade in the last 7 days is dormant. It is read every 6 hours instead of every pass, the ranking marks it `dormant` and ranks it last, and it is active again once a new trade of it is read.
 - Memecoin Shadow: a Solana RPC call refused with HTTP 429 or 5xx is tried again up to 3 times (1 s, 2 s, 4 s), and followed wallets are read 0.5 s apart, so a free RPC plan no longer fails wallets with `HTTPError`.
 - Followed memecoin wallets are read every 5 minutes instead of every minute (`MEMECOIN_INTERVAL_SECONDS`, minimum 60), to keep Solana RPC usage within a free plan.
 
