@@ -144,7 +144,8 @@ def mirror(world, exchange, info_transport, *, environ=MIRROR_ENV, clock=now,
     return testnet_mirror.mirror_pass(
         world.engine, owner_id=world.owner, clock=clock, environ=environ,
         info_transport=info_transport, exchange_transport=exchange,
-        trader_info=trader_info or TraderInfo(coin=world.coin))
+        trader_info=trader_info or TraderInfo(coin=world.coin),
+        health_provider=lambda connection, at: world.health)
 
 
 def records(world):
@@ -475,7 +476,8 @@ def test_worker_runs_the_mirror_when_its_flag_is_on(world):
     result = shadow_decision_worker.mirror_testnet(
         world.engine, world.owner, environ=MIRROR_ENV, clock=now,
         info_transport=info(world), exchange_transport=exchange,
-        trader_info=TraderInfo(coin=world.coin))
+        trader_info=TraderInfo(coin=world.coin),
+        health_provider=lambda connection, at: world.health)
     assert result.submitted == 1
 
 

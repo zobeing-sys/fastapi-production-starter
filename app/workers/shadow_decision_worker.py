@@ -124,7 +124,7 @@ def run_once(
 
 def mirror_testnet(engine, owner: str, *, environ=None, clock=None,
                    info_transport=None, exchange_transport=None,
-                   trader_info=None):
+                   trader_info=None, health_provider=None):
     """Mirror new Shadow fills on Testnet; off unless its flag is true."""
     if not testnet_mirror.mirror_flag_enabled(environ):
         return None
@@ -133,7 +133,7 @@ def mirror_testnet(engine, owner: str, *, environ=None, clock=None,
     mirrored = testnet_mirror.mirror_pass(
         engine, owner_id=owner, clock=now, environ=environ,
         info_transport=info_transport, exchange_transport=exchange_transport,
-        trader_info=trader_info)
+        trader_info=trader_info, health_provider=health_provider)
     if mirrored.submitted or mirrored.skipped or mirrored.refused:
         LOG.info("Testnet mirror submitted=%d skipped=%d refused=%d",
                  mirrored.submitted, mirrored.skipped, mirrored.refused)

@@ -44,7 +44,9 @@ client order id). Results go to `testnet_reconciliations`:
   WATCH, Shadow keeps running) and closes at the next MATCH;
 - `UNVERIFIED`: the account could not be read, or an order is in flight.
 
-New Testnet entries are sent only while the latest result is a MATCH less than
+New Testnet entries are sent only while Global Health is HEALTHY (read again
+just before the order: SAFE_MODE, REQUIRES_REVIEW, DEGRADED or WATCH skip the
+entry as `global_health_<state>`) and while the latest result is a MATCH less than
 5 minutes old; otherwise they are SKIPPED (`reconciliation_not_current`,
 `reconciliation_mismatch`, `reconciliation_unverified`). Exits always go.
 
@@ -54,6 +56,7 @@ Service-token routes under `/service/testnet/accounts/{account_id}`:
 
 | Route | Effect |
 | --- | --- |
+| `GET /evidence?hours=24` | what happened over the window (B6): mirrored fills, orders by event type and status, unknown results, reconciliations, incidents, emergency controls, and the copy actions still without a filled Testnet order |
 | `GET /safety` | latest reconciliation, STOP NEW RISK, stopped traders |
 | `POST /stop-new-risk` `{"stopped": true}` | no new entry is mirrored (`new_risk_stopped`); `false` lifts it |
 | `POST /traders/close-and-stop` `{"wallet_address": ...}` | the trader's entries are skipped (`trader_stopped`) and the Testnet size its copies opened is closed |

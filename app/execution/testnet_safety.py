@@ -55,6 +55,7 @@ from app.services.service_incidents import (
 logger = logging.getLogger(__name__)
 
 RECONCILIATION_MAX_AGE = timedelta(minutes=5)
+OPEN_GATE = "OPEN_EVIDENCE_ONLY"  # the Shadow new-risk gate value when HEALTHY
 RECONCILE_EVERY = timedelta(seconds=60)
 FILLS_LOOKBACK = timedelta(minutes=5)
 TOLERANCE = Decimal("0.00000001")
@@ -248,9 +249,21 @@ def reconcile_due(connection, account_id: UUID, now: datetime) -> bool:
 # --- gates for new risk -----------------------------------------------------
 
 
+def default_health(connection, now: datetime) -> dict:
+    """Global Health as the Shadow Decision Engine reads it."""
+    from app.decision.pipeline import default_health as shadow_health
+
+    return shadow_health(connection, now)
+
+
 def entry_block_reason(connection, account_id: UUID, trader_wallet: str | None,
-                       now: datetime) -> str | None:
-    """Why a new Testnet entry must not be sent now; None when it may."""
+                       now: datetime, *, health_provider=None) -> str | None:
+    """Why a new Testnet entry must not be sent now; None when it may.
+
+    Global Health is read again here, not only by the Shadow decision a few
+    seconds earlier: SAFE_MODE or REQUIRES_REVIEW blocks new Testnet risk
+    (Prompt 4 Safe Mode row). Exits never call this.
+    """
     stopped = connection.execute(text(
         "SELECT stop_new_risk FROM testnet_risk_controls WHERE account_id = :a"),
         {"a": account_id}).scalar_one_or_none()
@@ -266,6 +279,9 @@ def entry_block_reason(connection, account_id: UUID, trader_wallet: str | None,
         return "reconciliation_not_current"
     if latest["status"] != "MATCH":
         return f"reconciliation_{latest['status'].lower()}"
+    health = (health_provider or default_health)(connection, now)
+    if health.get("new_risk_gate") != OPEN_GATE:
+        return f"global_health_{str(health.get('state') or 'unknown').lower()}"
     return None
 
 

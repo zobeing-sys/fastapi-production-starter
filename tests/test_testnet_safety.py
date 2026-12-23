@@ -203,7 +203,8 @@ def test_worker_reconciles_before_mirroring(world):  # noqa: F811
     result = shadow_decision_worker.mirror_testnet(
         world.engine, world.owner, environ=MIRROR_ENV, clock=now,
         info_transport=info(world), exchange_transport=exchange,
-        trader_info=TraderInfo(coin=world.coin))
+        trader_info=TraderInfo(coin=world.coin),
+        health_provider=lambda connection, at: world.health)
     assert result.submitted == 1  # the flat account matched the empty ledger
     with world.engine.connect() as db:
         assert db.execute(text(
@@ -216,6 +217,34 @@ def test_worker_reconciles_at_most_once_a_minute(world):  # noqa: F811
         assert not testnet_safety.reconcile_due(db, world.account, now())
         assert testnet_safety.reconcile_due(
             db, world.account, now() + testnet_safety.RECONCILE_EVERY)
+
+
+@pytest.mark.parametrize("state", ["SAFE_MODE", "REQUIRES_REVIEW", "DEGRADED"])
+def test_entry_is_skipped_while_global_health_is_not_healthy(world, state):  # noqa: F811
+    executed(world)
+    world.health = {"state": state, "new_risk_gate": "BLOCKED"}
+    exchange = filled()
+    assert mirror(world, exchange, info(world)).skipped == 1
+    assert records(world)[-1].reason == f"global_health_{state.lower()}"
+    assert exchange.calls == []
+
+
+def test_exit_goes_through_in_safe_mode(world):  # noqa: F811
+    _opened(world)
+    world.health = {"state": "SAFE_MODE", "new_risk_gate": "BLOCKED"}
+    world.event(world.wallet, world.coin, "FULL_CLOSE")
+    world.run()
+    exchange = filled()
+    assert mirror(world, exchange,
+                  info(world, position="0.00099")).submitted == 1
+    assert order_body(exchange)["r"] is True
+
+
+def test_unknown_health_blocks_entries(world):  # noqa: F811
+    with world.engine.connect() as db:
+        assert testnet_safety.entry_block_reason(
+            db, world.account, world.wallet, now(),
+            health_provider=lambda connection, at: {}) == "global_health_unknown"
 
 
 # --- emergency controls (B5) ------------------------------------------------
@@ -305,7 +334,8 @@ def test_stopped_trader_entries_are_skipped_and_can_resume(world):  # noqa: F811
         assert testnet_safety.resume_trader(db, world.account, world.wallet,
                                             actor="t")
         assert testnet_safety.entry_block_reason(
-            db, world.account, world.wallet, now()) is None
+            db, world.account, world.wallet, now(),
+            health_provider=lambda connection, at: world.health) is None
 
 
 def test_emergency_close_allows_only_full_close():
@@ -354,3 +384,39 @@ def test_safety_routes(migrated_postgres, world):  # noqa: F811
         unknown = "/service/testnet/accounts/" + \
             "00000000-0000-0000-0000-000000000000/safety"
         assert client.get(unknown, headers=token).status_code == 404
+
+
+# --- evidence (B6) --------------------------------------------------------------
+
+
+def test_evidence_counts_only_what_happened(world):  # noqa: F811
+    from app.execution import testnet_evidence
+
+    _opened(world)
+    with world.engine.begin() as db:
+        testnet_safety.set_stop_new_risk(db, world.account, stopped=True,
+                                         actor="test", reason="drill")
+    with world.engine.connect() as db:
+        report = testnet_evidence.evidence(db, world.account, now=now())
+    assert report["mirrored_fills"] == {"OPEN": {"SUBMITTED": 1}}
+    assert report["orders"] == {"OPEN": {"FILLED": 1}}
+    assert report["reconciliations"]["MATCH"]["count"] == 1
+    assert report["emergency_controls"] == {"TESTNET_STOP_NEW_RISK_ON": 1}
+    assert report["actions_with_filled_order"] == ["OPEN"]
+    assert report["actions_missing_evidence"] == [
+        "INCREASE", "REDUCE", "FULL_CLOSE"]
+    assert report["unknown_results"] == {"became_unknown": 0, "still_unknown": 0}
+
+
+def test_evidence_route(migrated_postgres, world):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    app = create_app(migrated_postgres)
+    token = {"X-Service-Token": migrated_postgres.backend_service_token}
+    with TestClient(app) as client:
+        base = f"/service/testnet/accounts/{world.account}/evidence"
+        assert client.get(base).status_code == 401
+        body = client.get(base, headers=token).json()
+        assert body["environment"] == "TESTNET"
+        assert body["actions_missing_evidence"] == [
+            "OPEN", "INCREASE", "REDUCE", "FULL_CLOSE"]

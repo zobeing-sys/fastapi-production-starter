@@ -29,8 +29,9 @@ position another trader opened, the entry is skipped or refused, never sent
 with another setting. Exits never change it.
 
 New risk (blockers B3, B5): an entry is skipped while STOP NEW RISK is on,
-while its trader is stopped (CLOSE & STOP TRADER), or while the latest
-Testnet reconciliation is not a current MATCH (``testnet_safety``). Exits
+while its trader is stopped (CLOSE & STOP TRADER), while the latest
+Testnet reconciliation is not a current MATCH, or while Global Health is
+not HEALTHY (SAFE_MODE, REQUIRES_REVIEW...) (``testnet_safety``). Exits
 are never blocked by these.
 """
 
@@ -205,7 +206,8 @@ def _trader_setting(fill: ShadowFill, trader_info):
 
 def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
                 environ=None, info_transport: InfoTransport | None = None,
-                exchange_transport=None, trader_info=None) -> MirrorResult:
+                exchange_transport=None, trader_info=None,
+                health_provider=None) -> MirrorResult:
     """Mirror the owner's new Shadow fills on Testnet, oldest first."""
     result = MirrorResult()
     if not mirror_flag_enabled(environ):
@@ -230,7 +232,8 @@ def mirror_pass(engine, *, owner_id: str, clock: Callable[[], datetime],
         if is_entry:
             with engine.connect() as connection:
                 blocked = testnet_safety.entry_block_reason(
-                    connection, account, fill.trader_wallet, clock())
+                    connection, account, fill.trader_wallet, clock(),
+                    health_provider=health_provider)
             if blocked is not None:
                 # New risk is closed (emergency control, reconciliation):
                 # the entry is skipped, later exits still go through.
