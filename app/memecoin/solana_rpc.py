@@ -58,14 +58,15 @@ def http_transport(environ=None, *, pause=time.sleep) -> Transport:
 
 
 def signatures(rpc: Transport, wallet: str, *, until: str | None,
-               limit: int) -> list[dict]:
-    options: dict = {"limit": limit, "commitment": "finalized"}
+               limit: int, commitment: str = "finalized") -> list[dict]:
+    options: dict = {"limit": limit, "commitment": commitment}
     if until:
         options["until"] = until
     return rpc("getSignaturesForAddress", [wallet, options]) or []
 
 
-def transaction(rpc: Transport, signature: str) -> dict | None:
+def transaction(rpc: Transport, signature: str,
+                commitment: str = "finalized") -> dict | None:
     return rpc("getTransaction", [signature, {
-        "encoding": "jsonParsed", "commitment": "finalized",
+        "encoding": "jsonParsed", "commitment": commitment,
         "maxSupportedTransactionVersion": TX_VERSION}])

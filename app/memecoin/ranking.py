@@ -22,6 +22,8 @@ from statistics import median
 
 from sqlalchemy import text
 
+from app.memecoin.parse import convert, quote_value
+
 COPY_FRICTION = Decimal("0.02")
 KEEP = 1 - COPY_FRICTION  # what is left after one side's friction
 MIN_CLOSED_ENTRIES = 10
@@ -32,28 +34,10 @@ EPS = Decimal("1e-12")
 
 
 def _value(row) -> tuple[Decimal, str] | None:
-    """What the trade was worth, in the asset it was quoted in.
-
-    A trade paid only in SOL is valued in SOL and one paid only in USDC in
-    USD, so neither needs a price. A trade paid in both is valued in USD
-    with the SOL price stored with it, or not at all.
-    """
-    if row["usdc_amount"] == 0:
-        return row["sol_amount"], "SOL"
-    if row["sol_amount"] == 0:
-        return row["usdc_amount"], "USD"
-    if not row["sol_usd"]:
-        return None
-    return row["usdc_amount"] + row["sol_amount"] * row["sol_usd"], "USD"
+    return quote_value(row["sol_amount"], row["usdc_amount"], row["sol_usd"])
 
 
-def _convert(amount: Decimal, unit: str, to: str,
-             sol_usd: Decimal | None) -> Decimal | None:
-    if unit == to:
-        return amount
-    if not sol_usd:
-        return None
-    return amount * sol_usd if to == "USD" else amount / sol_usd
+_convert = convert
 
 
 def wallet_report(rows: list) -> dict:
@@ -124,8 +108,14 @@ def wallet_report(rows: list) -> dict:
 
 
 def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
+    from app.memecoin import paper_report
     from app.memecoin.ingest import DORMANT_AFTER, is_dormant
+    from app.memecoin.paper import MAX_CHASE, MAX_DETECTION_LAG
     now = now or datetime.now(UTC)
+    entries, _ = paper_report.load(connection, owner_id)
+    by_wallet: dict[str, list[dict]] = defaultdict(list)
+    for entry in entries:
+        by_wallet[entry["wallet_address"]].append(entry)
     wallets = connection.execute(text("""
         SELECT wallet_address, label, source, active, last_read_at, last_error
         FROM memecoin_wallets WHERE owner_id = :o ORDER BY added_at
@@ -141,8 +131,14 @@ def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
         last = rows[-1]["block_time"] if rows else None
         reports.append({**dict(w), "last_trade_at": last,
                         "dormant": is_dormant(w["last_read_at"], last, now),
-                        **wallet_report(list(rows))})
-    reports.sort(key=lambda r: (r["dormant"], not r["enough_evidence"],
+                        **wallet_report(list(rows)),
+                        "paper": paper_report.wallet_paper(
+                            by_wallet[w["wallet_address"]])})
+    # Measured paper evidence first, then the trader's own trades.
+    reports.sort(key=lambda r: (r["dormant"],
+                                not r["paper"]["enough_evidence"],
+                                -Decimal(r["paper"]["avg_copy_return"] or "-1"),
+                                not r["enough_evidence"],
                                 bool(r["too_fast_to_copy"]),
                                 -Decimal(r["avg_copy_return"] or "-1")))
     return {
@@ -152,5 +148,11 @@ def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
         "min_closed_entries": MIN_CLOSED_ENTRIES,
         "min_copyable_hold_minutes": MIN_COPYABLE_HOLD_MINUTES,
         "dormant_after_days": DORMANT_AFTER.days,
+        "paper_notice": ("PAPER COPY - SIMULATED - bought and sold at the "
+                         "market price read when each swap was seen"),
+        "paper_max_chase": str(MAX_CHASE),
+        "paper_max_detection_lag_minutes": int(
+            MAX_DETECTION_LAG.total_seconds() // 60),
+        "paper_portfolio": paper_report.portfolio(entries),
         "wallets": reports,
     }

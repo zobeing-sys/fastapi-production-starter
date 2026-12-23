@@ -247,7 +247,8 @@ class FakeRpc:
 def db(migrated_postgres):
     engine = create_engine_from_settings(migrated_postgres)
     with engine.begin() as c:
-        c.execute(text("TRUNCATE memecoin_wallets, memecoin_trades"))
+        c.execute(text("TRUNCATE memecoin_paper_exits, memecoin_paper_entries,"
+                       " memecoin_wallets, memecoin_trades"))
         c.execute(text("INSERT INTO memecoin_wallets (owner_id, wallet_address,"
                        " source, actor) VALUES (:o, :w, 'FOMO', 'test')"),
                   {"o": OWNER, "w": WALLET})
