@@ -454,4 +454,4 @@ def test_0018_downgrade_maps_high_to_critical_and_upgrade_restores(
     with engine.connect() as connection:
         version = connection.execute(text(
             "SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0036_withdrawal_foundation"
+    assert version == "0037_mainnet_foundation"

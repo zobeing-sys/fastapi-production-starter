@@ -214,6 +214,9 @@ jobs:
           python -m ruff check app/withdrawal app/api/routes/withdrawal.py
           python -m ruff check alembic/versions/0036_withdrawal_foundation.py
           python -m ruff check tests/test_withdrawal_foundation.py
+          python -m ruff check app/mainnet app/api/routes/mainnet.py
+          python -m ruff check alembic/versions/0037_mainnet_foundation.py
+          python -m ruff check tests/test_mainnet_foundation.py
 
       - name: Apply migrations
         run: |
