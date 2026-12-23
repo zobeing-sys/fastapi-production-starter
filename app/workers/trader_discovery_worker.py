@@ -20,6 +20,10 @@ See app/services/trader_selection.py.
 
 Each tick then reads new Solana swaps of the owner's followed memecoin
 wallets (``app.memecoin``), only while ``MEMECOIN_SHADOW_ENABLED=true``.
+Each swap seen is also followed on paper (``app.memecoin.paper``) at the
+market price readable when it was seen. With ``MEMECOIN_STREAM_ENABLED=true``
+two background threads also watch the wallets live (``app.memecoin.stream``)
+so swaps are seen within seconds; the poll stays as the safety net.
 That is observation only: no Solana key, no transaction.
 
 Start with: python -m app.workers.trader_discovery_worker
@@ -32,6 +36,7 @@ from __future__ import annotations
 import logging
 import os
 import signal
+import threading
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -40,7 +45,10 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
+from app.memecoin import ingest as memecoin_ingest
+from app.memecoin import paper, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
+from app.memecoin.market import market_quote
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
 from app.services.trader_selection import selection_tick
@@ -113,13 +121,54 @@ def hyperliquid_sol_price() -> Decimal | None:
     return Decimal(str(value)) if value else None
 
 
+class CachedPrice:
+    """The SOL price, read again at most once a minute; None if unavailable."""
+
+    def __init__(self, read=hyperliquid_sol_price, ttl: float = 60.0,
+                 clock=time.monotonic):
+        self.read, self.ttl, self.clock = read, ttl, clock
+        self.value: Decimal | None = None
+        self.at: float | None = None
+        self.lock = threading.Lock()
+
+    def __call__(self) -> Decimal | None:
+        with self.lock:
+            if self.at is None or self.clock() - self.at >= self.ttl:
+                self.at = self.clock()
+                try:
+                    self.value = self.read()
+                except Exception:  # noqa: BLE001 - USD left empty, not wrong
+                    LOG.warning("SOL price unavailable")
+                    self.value = None
+            return self.value
+
+
+def paper_hook(engine, owner_id: str, rpc, sol_price):
+    """Follow each swap seen on paper, at the market price read then."""
+    def hook(swap, detected_at, via):
+        sol_usd = sol_price()
+
+        def quote(mint, at):
+            return market_quote(rpc, mint, at, sol_usd=sol_usd)
+
+        paper.on_swap(engine, owner_id, swap, detected_at=detected_at,
+                      via=via, quote=quote, sol_usd=sol_usd)
+    return hook
+
+
+SOL_PRICE = CachedPrice()
+
+
 def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
     """Read new memecoin swaps of followed Solana wallets. Never raises."""
     try:
+        sol_price = kwargs.pop("sol_price", SOL_PRICE)
+        if "rpc" not in kwargs and "on_swap" not in kwargs:
+            kwargs["rpc"] = solana_rpc.http_transport()
+            kwargs["on_swap"] = paper_hook(engine, owner_id, kwargs["rpc"],
+                                           sol_price)
         result = ingest_pass(engine, owner_id, now=datetime.now(UTC),
-                             sol_price=kwargs.pop("sol_price",
-                                                  hyperliquid_sol_price),
-                             **kwargs)
+                             sol_price=sol_price, **kwargs)
     except Exception as exc:  # noqa: BLE001 - the scheduler must keep running
         LOG.exception("Memecoin Shadow tick failed")
         return {"result": "TICK_FAILED", "error": type(exc).__name__}
@@ -146,6 +195,34 @@ def memecoin_due(last_run: float | None, now: float, interval: int) -> bool:
     return last_run is None or now - last_run >= interval
 
 
+def start_memecoin_stream(engine, owner_id: str,
+                          stop: threading.Event) -> list[threading.Thread]:
+    """Watch the followed wallets live, in two daemon threads."""
+    if not (owner_id and memecoin_ingest.enabled() and stream.enabled()):
+        return []
+    rpc = solana_rpc.http_transport()
+    hook = paper_hook(engine, owner_id, rpc, SOL_PRICE)
+
+    def handle(wallet, signature, seen_at):
+        memecoin_ingest.read_notice(engine, wallet, signature, seen_at,
+                                    rpc=rpc, sol_usd=SOL_PRICE(), on_swap=hook)
+
+    notices = stream.NoticeQueue(handle)
+    watcher = stream.WalletStream(
+        stream.ws_url(),
+        lambda: memecoin_ingest.live_wallets(engine, owner_id,
+                                             datetime.now(UTC)),
+        notices.notice)
+    threads = [threading.Thread(target=watcher.run, args=(stop,),
+                                name="memecoin-stream", daemon=True),
+               threading.Thread(target=notices.run, args=(stop,),
+                                name="memecoin-notices", daemon=True)]
+    for thread in threads:
+        thread.start()
+    LOG.info("Memecoin live stream started")
+    return threads
+
+
 def run() -> None:
     global STOP
     logging.basicConfig(
@@ -159,6 +236,9 @@ def run() -> None:
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     memecoin_interval = memecoin_interval_seconds()
     memecoin_last: float | None = None
+    stream_stop = threading.Event()
+    start_memecoin_stream(engine, settings.shadow_primary_owner_id,
+                          stream_stop)
     try:
         while not STOP:
             run_scheduler_tick(engine, session_factory)
@@ -171,6 +251,7 @@ def run() -> None:
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
     finally:
+        stream_stop.set()
         engine.dispose()
         STOP = False
 

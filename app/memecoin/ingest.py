@@ -19,7 +19,7 @@ from decimal import Decimal
 from sqlalchemy import text
 
 from app.memecoin import solana_rpc
-from app.memecoin.parse import parse_transaction
+from app.memecoin.parse import Swap, parse_transaction
 
 LOG = logging.getLogger(__name__)
 
@@ -80,9 +80,23 @@ def is_dormant(last_read_at: datetime | None,
     return last_trade_at is None or now - last_trade_at > DORMANT_AFTER
 
 
+SwapHook = Callable[[Swap, datetime, str], None]
+
+
+def _follow(on_swap: SwapHook | None, swap: Swap, detected_at: datetime,
+            via: str) -> None:
+    if on_swap is None:
+        return
+    try:
+        on_swap(swap, detected_at, via)
+    except Exception as exc:  # noqa: BLE001 - paper copy never blocks reading
+        LOG.warning("Memecoin paper copy failed: %s", type(exc).__name__)
+
+
 def ingest_wallet(engine, owner_id: str, wallet: str, last: str | None, *,
                   rpc, sol_usd: Decimal | None, now: datetime,
-                  result: IngestResult, pause=time.sleep) -> None:
+                  result: IngestResult, pause=time.sleep,
+                  on_swap: SwapHook | None = None) -> None:
     entries = solana_rpc.signatures(rpc, wallet, until=last,
                                     limit=SIGNATURE_LIMIT)
     newest = entries[0]["signature"] if entries else last
@@ -99,6 +113,8 @@ def ingest_wallet(engine, owner_id: str, wallet: str, last: str | None, *,
             with engine.begin() as connection:
                 for swap in swaps:
                     result.swaps += _record(connection, swap, sol_usd, now)
+            for swap in swaps:
+                _follow(on_swap, swap, now, "POLL")
     with engine.begin() as connection:
         connection.execute(text("""
             UPDATE memecoin_wallets SET last_signature = :s,
@@ -109,7 +125,8 @@ def ingest_wallet(engine, owner_id: str, wallet: str, last: str | None, *,
 
 def ingest_pass(engine, owner_id: str, *, now: datetime, rpc=None,
                 sol_price: Callable[[], Decimal | None] | None = None,
-                environ=None, pause=time.sleep) -> IngestResult | None:
+                environ=None, pause=time.sleep,
+                on_swap: SwapHook | None = None) -> IngestResult | None:
     if not enabled(environ) or not owner_id:
         return None
     result = IngestResult()
@@ -138,7 +155,8 @@ def ingest_pass(engine, owner_id: str, *, now: datetime, rpc=None,
         result.wallets += 1
         try:
             ingest_wallet(engine, owner_id, wallet, last, rpc=rpc,
-                          sol_usd=price, now=now, result=result, pause=pause)
+                          sol_usd=price, now=now, result=result, pause=pause,
+                          on_swap=on_swap)
         except Exception as exc:  # noqa: BLE001 - one wallet never stops the rest
             LOG.warning("Memecoin wallet read failed: %s", type(exc).__name__)
             result.failed_wallets.append(wallet)
@@ -148,3 +166,43 @@ def ingest_pass(engine, owner_id: str, *, now: datetime, rpc=None,
                     WHERE owner_id = :o AND wallet_address = :w
                 """), {"e": type(exc).__name__, "o": owner_id, "w": wallet})
     return result
+
+
+LIVE_TX_ATTEMPTS = 4  # a just-confirmed transaction may not be readable yet
+LIVE_TX_RETRY_SECONDS = 1.0
+
+
+def read_notice(engine, wallet: str, signature: str, detected_at: datetime,
+                *, rpc, sol_usd: Decimal | None, pause=time.sleep,
+                on_swap: SwapHook | None = None) -> int:
+    """Read the transaction a live notice named and record its swaps."""
+    tx = None
+    for attempt in range(LIVE_TX_ATTEMPTS):
+        if attempt:
+            pause(LIVE_TX_RETRY_SECONDS)
+        tx = solana_rpc.transaction(rpc, signature, commitment="confirmed")
+        if tx:
+            break
+    swaps = parse_transaction(tx, wallet, signature)
+    recorded = 0
+    if swaps:
+        with engine.begin() as connection:
+            for swap in swaps:
+                recorded += _record(connection, swap, sol_usd, detected_at)
+        for swap in swaps:
+            _follow(on_swap, swap, detected_at, "STREAM")
+    return recorded
+
+
+def live_wallets(engine, owner_id: str, now: datetime) -> list[str]:
+    """Active wallets not dormant: the ones worth watching live."""
+    with engine.connect() as connection:
+        rows = connection.execute(text("""
+            SELECT w.wallet_address, w.last_read_at,
+                   (SELECT max(t.block_time) FROM memecoin_trades t
+                    WHERE t.wallet_address = w.wallet_address)
+            FROM memecoin_wallets w
+            WHERE w.owner_id = :o AND w.active ORDER BY w.added_at
+        """), {"o": owner_id}).all()
+    return [w for w, read_at, traded_at in rows
+            if not is_dormant(read_at, traded_at, now)]
