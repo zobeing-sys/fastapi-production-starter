@@ -108,7 +108,7 @@ def wallet_report(rows: list) -> dict:
 
 
 def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
-    from app.memecoin import paper_report
+    from app.memecoin import paper_report, strategy_lab
     from app.memecoin.ingest import DORMANT_AFTER, is_dormant
     from app.memecoin.paper import MAX_CHASE, MAX_DETECTION_LAG
     now = now or datetime.now(UTC)
@@ -154,5 +154,6 @@ def ranking(connection, owner_id: str, *, now: datetime | None = None) -> dict:
         "paper_max_detection_lag_minutes": int(
             MAX_DETECTION_LAG.total_seconds() // 60),
         "paper_portfolio": paper_report.portfolio(entries),
+        "strategy_lab": strategy_lab.report(connection, owner_id, entries),
         "wallets": reports,
     }
