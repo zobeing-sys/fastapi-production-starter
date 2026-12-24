@@ -35,6 +35,19 @@ class CopyRules:
 
 RULES = CopyRules()
 
+# A paper entry is set aside as suspect, out of every result, when its entry
+# price looks like a bad quote rather than the market: far below what the
+# trader paid, or a copy return no realistic copy would make. Prudent: a rare
+# genuine 50x is set aside too, so results can only be understated.
+MIN_PLAUSIBLE_CHASE = Decimal("-0.5")
+MAX_PLAUSIBLE_RETURN = Decimal("49")     # 50x
+
+
+def is_suspect(entry: dict) -> bool:
+    chase, result = entry.get("chase"), entry.get("raw_result")
+    return bool((chase is not None and chase < MIN_PLAUSIBLE_CHASE)
+                or (result and result["copy_return"] > MAX_PLAUSIBLE_RETURN))
+
 
 def entry_result(entry: dict, exits: list[dict]) -> dict | None:
     """Return and closing time of a CLOSED entry; None when unpriced."""
@@ -71,9 +84,25 @@ def load(connection, owner_id: str) -> tuple[list[dict], dict]:
     """), {"o": owner_id}).mappings():
         exits[r["entry_id"]].append(dict(r))
     for entry in entries:
-        entry["result"] = (entry_result(entry, exits[entry["id"]])
-                           if entry["status"] == "CLOSED" else None)
+        entry["raw_result"] = (entry_result(entry, exits[entry["id"]])
+                               if entry["status"] == "CLOSED" else None)
+        entry["suspect"] = is_suspect(entry)
+        entry["result"] = None if entry["suspect"] else entry["raw_result"]
+        if entry["suspect"] and entry["status"] == "OPEN":
+            entry["status"] = "SUSPECT"
     return entries, exits
+
+
+def suspect_examples(entries: list[dict], limit: int = 5) -> str:
+    """The suspect entries with the largest returns, for the hourly log."""
+    rows = sorted((e for e in entries if e["suspect"]),
+                  key=lambda e: (e["raw_result"] or {}).get(
+                      "copy_return", Decimal(-1)), reverse=True)[:limit]
+    return ",".join(
+        f"{e['wallet_address'][:6]}:{e['mint'][:6]}:{e['trader_signature'][:8]}"
+        f":chase={round(e['chase'], 3) if e['chase'] is not None else '-'}"
+        f":ret={round(e['raw_result']['copy_return'], 2) if e['raw_result'] else '-'}"
+        for e in rows) or "-"
 
 
 def wallet_paper(entries: list[dict]) -> dict:
@@ -85,14 +114,15 @@ def wallet_paper(entries: list[dict]) -> dict:
     count = defaultdict(int)
     for e in entries:
         count[e["status"]] += 1
-    unpriced = sum(1 for e in entries
-                   if e["status"] == "CLOSED" and not e["result"])
+    unpriced = sum(1 for e in entries if e["status"] == "CLOSED"
+                   and not e["result"] and not e.get("suspect"))
     return {
         "entries": len(entries),
         "closed": len(closed),
         "open": count["OPEN"],
         "skipped_chase": count["SKIPPED_CHASE"],
         "no_price": count["NO_PRICE"] + unpriced,
+        "suspect": sum(1 for e in entries if e.get("suspect")),
         "avg_copy_return": (str(round(sum(returns) / len(returns), 4))
                             if returns else None),
         "win_rate": (round(sum(1 for r in returns if r > 0) / len(returns), 4)
@@ -185,5 +215,7 @@ def evidence(connection, owner_id: str) -> dict:
         "portfolio_taken": book["entries_taken"],
         "portfolio_closed": book["closed"],
         "portfolio_pnl_usd": book["realized_pnl_usd"],
+        "suspect": sum(1 for e in entries if e["suspect"]),
         **strategy_lab.evidence(connection, owner_id, entries),
+        "suspect_top": suspect_examples(entries),
     }

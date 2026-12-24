@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Memecoin strategy lab (simulation): the same paper entries compared under six copy filters, each using only what was known when the entry was taken: copy everything, only a wallet's first buy of a token, only buys three times its usual size, only a token another followed wallet bought within the hour, only wallets the copy usually reaches in time (median chase at most 10 %), and first buy plus another wallet. Each is given before and after a fixed 0.15 $ fee per side on a 10 $ stake. Shown as `strategy_lab` in the memecoin ranking and as `lab_<key>=closed/pnl` on the hourly evidence line. No chain read is added.
+- Memecoin paper copy: an entry whose market price read is more than 50 % below what the trader paid, or whose copy return is above 50x, is set aside as `suspect` and left out of every result (per wallet, portfolio, strategy lab). The hourly evidence line gives their count and the largest ones (`suspect_top`). The first strategy-lab line showed one such entry turning 253 copies into +13 072 $.
 
 ### Changed
 - Memecoin Shadow: a followed wallet with no memecoin trade in the last 7 days is dormant. It is read every 6 hours instead of every pass, the ranking marks it `dormant` and ranks it last, and it is active again once a new trade of it is read.
