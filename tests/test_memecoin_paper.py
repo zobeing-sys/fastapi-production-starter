@@ -497,3 +497,30 @@ def test_a_return_no_realistic_copy_makes_is_suspect():
     fine = {"chase": D("0.1"), "raw_result": {"copy_return": D("3")}}
     assert paper_report.is_suspect(big)
     assert not paper_report.is_suspect(fine)
+
+
+def test_lab_compares_the_traders_own_return_with_the_copy(db):
+    # trader buys 1000 for 1 SOL (0.001), sells all for 3 SOL (0.003): +200 %
+    with db.begin() as c:
+        for sig, side, sol in (("t1", "BUY", 1), ("t2", "SELL", 3)):
+            c.execute(text(
+                "INSERT INTO memecoin_trades (signature, wallet_address, mint,"
+                " side, token_amount, sol_amount, usdc_amount, fee_sol, slot,"
+                " block_time) VALUES (:s, :w, :m, :side, 1000, :sol, 0, 0, 1,"
+                " :t)"), {"s": sig, "w": WALLET, "m": MINT, "side": side,
+                          "sol": sol, "t": T0})
+    follow(db, swap("BUY", "1000", "1"))             # copy enters at 0.0011
+    later = T0 + timedelta(minutes=5)
+    follow(db, swap("SELL", "1000", "3", sig="t2", at=later),
+           seen=later + timedelta(seconds=20), q=quote_at("0.0022"))
+    with db.connect() as c:
+        loaded, _ = paper_report.load(c, OWNER)
+        report = ranking.ranking(c, OWNER)
+        line = paper_report.evidence(c, OWNER)
+    assert loaded[0]["trader_return"] == D("2")
+    s = {x["key"]: x for x in report["strategy_lab"]["strategies"]}["ALL"]
+    assert s["compared"] == 1 and s["trader_avg_return"] == "2.0000"
+    # copy: 0.0011 -> 0.0022 minus 2 % each side = 0.9208
+    assert s["copy_avg_return_same_trades"] == "0.9208"
+    assert s["copy_gap"] == "-1.0792" and s["trader_win_rate"] == 1
+    assert line["vs_all"] == "1/2.0000/0.9208"
