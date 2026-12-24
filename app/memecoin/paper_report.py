@@ -19,6 +19,7 @@ from statistics import median
 
 from sqlalchemy import text
 
+from app.memecoin import strategy_lab
 from app.memecoin.parse import convert
 from app.memecoin.ranking import COPY_FRICTION, KEEP, MIN_CLOSED_ENTRIES
 
@@ -54,7 +55,8 @@ def entry_result(entry: dict, exits: list[dict]) -> dict | None:
 
 def load(connection, owner_id: str) -> tuple[list[dict], dict]:
     entries = [dict(r) for r in connection.execute(text("""
-        SELECT id, wallet_address, mint, trader_block_time, detected_at,
+        SELECT id, wallet_address, mint, trader_signature, trader_block_time,
+               detected_at,
                detected_via, status, entry_price, entry_unit, chase
         FROM memecoin_paper_entries WHERE owner_id = :o
         ORDER BY detected_at, id
@@ -183,4 +185,5 @@ def evidence(connection, owner_id: str) -> dict:
         "portfolio_taken": book["entries_taken"],
         "portfolio_closed": book["closed"],
         "portfolio_pnl_usd": book["realized_pnl_usd"],
+        **strategy_lab.evidence(connection, owner_id, entries),
     }

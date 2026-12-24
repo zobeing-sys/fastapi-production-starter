@@ -460,3 +460,20 @@ def test_a_pool_trade_inside_a_bot_transaction_gives_the_market_price():
     q = market.market_quote(rpc, MINT, T0, sol_usd=None, pause=lambda s: 0)
     # the pool sold 1000 tokens for 3 SOL
     assert q == Quote(D("0.003"), "SOL", "arb", T0)
+
+
+def test_ranking_and_hourly_line_carry_the_strategy_lab(db, monkeypatch):
+    with db.begin() as c:
+        c.execute(text(
+            "INSERT INTO memecoin_trades (signature, wallet_address, mint,"
+            " side, token_amount, sol_amount, usdc_amount, fee_sol, slot,"
+            " block_time) VALUES ('t1', :w, :m, 'BUY', 1000, 1, 0, 0, 1, :t)"),
+            {"w": WALLET, "m": MINT, "t": T0})
+    follow(db, swap("BUY", "1000", "1"))
+    with db.connect() as c:
+        report = ranking.ranking(c, OWNER)
+        summary = paper_report.evidence(c, OWNER)
+    first = {s["key"]: s for s in report["strategy_lab"]["strategies"]}
+    assert first["FIRST_BUY"]["open"] == 1 and first["ALL"]["open"] == 1
+    assert first["CLUSTER"]["entries"] == 0
+    assert summary["lab_first_buy"] == "0/0.00"
