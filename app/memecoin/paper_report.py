@@ -162,3 +162,25 @@ def portfolio(entries: list[dict], rules: CopyRules = RULES) -> dict:
         "win_rate": (round(sum(1 for r in done if r["copy_return"] > 0)
                            / len(done), 4) if done else None),
     }
+
+
+def evidence(connection, owner_id: str) -> dict:
+    """How far the paper evidence has come, for the worker's hourly log."""
+    entries, _ = load(connection, owner_id)
+    by_wallet: dict[str, list[dict]] = defaultdict(list)
+    for entry in entries:
+        by_wallet[entry["wallet_address"]].append(entry)
+    reports = [wallet_paper(rows) for rows in by_wallet.values()]
+    proven = [r for r in reports if r["enough_evidence"]]
+    book = portfolio(entries)
+    return {
+        "entries": len(entries),
+        "closed": sum(r["closed"] for r in reports),
+        "wallets_with_entries": len(reports),
+        "wallets_enough": len(proven),
+        "wallets_enough_positive": sum(
+            1 for r in proven if Decimal(r["avg_copy_return"]) > 0),
+        "portfolio_taken": book["entries_taken"],
+        "portfolio_closed": book["closed"],
+        "portfolio_pnl_usd": book["realized_pnl_usd"],
+    }

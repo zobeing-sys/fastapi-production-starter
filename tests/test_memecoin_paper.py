@@ -372,6 +372,22 @@ def test_ranking_reports_paper_results_and_the_rule_bound_portfolio(db):
     assert report["mode"] == "SHADOW_ONLY"
 
 
+def test_hourly_evidence_line_counts_entries_and_proven_wallets(
+        db, monkeypatch):
+    follow(db, swap("BUY", "1000", "1"))
+    monkeypatch.setenv("MEMECOIN_SHADOW_ENABLED", "true")
+    lines = []
+    monkeypatch.setattr(worker.LOG, "info",
+                        lambda msg, *a: lines.append(msg % a))
+    summary = worker.log_paper_evidence(db, OWNER)
+    assert summary["entries"] == 1 and summary["wallets_with_entries"] == 1
+    assert summary["closed"] == 0 and summary["wallets_enough"] == 0
+    assert summary["portfolio_taken"] == 0
+    assert lines[-1].startswith("Memecoin paper evidence entries=1 ")
+    monkeypatch.setenv("MEMECOIN_SHADOW_ENABLED", "false")
+    assert worker.log_paper_evidence(db, OWNER) is None
+
+
 def test_live_wallets_skip_dormant_ones(db):
     with db.begin() as c:
         c.execute(text("UPDATE memecoin_wallets SET last_read_at = :t"),

@@ -46,7 +46,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
 from app.memecoin import ingest as memecoin_ingest
-from app.memecoin import paper, solana_rpc, stream
+from app.memecoin import paper, paper_report, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
 from app.memecoin.market import market_quote
 from app.services.rate_limit_priority import configure_rate_limit_store
@@ -181,6 +181,24 @@ def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
     return {"result": "OK", "swaps": result.swaps}
 
 
+PAPER_SUMMARY_SECONDS = 3600
+
+
+def log_paper_evidence(engine, owner_id: str) -> dict | None:
+    """One line an hour on how far the paper evidence has come. Never raises."""
+    if not (owner_id and memecoin_ingest.enabled()):
+        return None
+    try:
+        with engine.connect() as connection:
+            summary = paper_report.evidence(connection, owner_id)
+    except Exception:  # noqa: BLE001 - a summary must never stop the worker
+        LOG.warning("Memecoin paper evidence unavailable")
+        return None
+    LOG.info("Memecoin paper evidence %s",
+             " ".join(f"{k}={v}" for k, v in summary.items()))
+    return summary
+
+
 def memecoin_interval_seconds(environ=None) -> int:
     raw = (environ if environ is not None else os.environ).get(
         MEMECOIN_INTERVAL_ENV)
@@ -236,6 +254,7 @@ def run() -> None:
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     memecoin_interval = memecoin_interval_seconds()
     memecoin_last: float | None = None
+    summary_last: float | None = None
     stream_stop = threading.Event()
     start_memecoin_stream(engine, settings.shadow_primary_owner_id,
                           stream_stop)
@@ -247,6 +266,10 @@ def run() -> None:
             if memecoin_due(memecoin_last, time.monotonic(), memecoin_interval):
                 memecoin_last = time.monotonic()
                 run_memecoin_tick(engine, settings.shadow_primary_owner_id)
+            if memecoin_due(summary_last, time.monotonic(),
+                            PAPER_SUMMARY_SECONDS):
+                summary_last = time.monotonic()
+                log_paper_evidence(engine, settings.shadow_primary_owner_id)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
