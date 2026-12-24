@@ -20,7 +20,7 @@ from statistics import median
 from sqlalchemy import text
 
 from app.memecoin import strategy_lab
-from app.memecoin.parse import convert
+from app.memecoin.parse import convert, quote_value
 from app.memecoin.ranking import COPY_FRICTION, KEEP, MIN_CLOSED_ENTRIES
 
 
@@ -66,20 +66,49 @@ def entry_result(entry: dict, exits: list[dict]) -> dict | None:
                              - entry["detected_at"]).total_seconds()}
 
 
+def trader_return(entry: dict, exits: list[dict]) -> Decimal | None:
+    """What the trader made on the same trade: his own buy and sell prices.
+
+    No friction: the trader's own fees are already in the amounts he paid
+    and received. None when a sell is not recorded or cannot be priced.
+    """
+    if not entry.get("trader_price"):
+        return None
+    ratio = Decimal(0)
+    for x in exits:
+        if not x.get("t_tokens"):
+            return None
+        valued = quote_value(x["t_sol"], x["t_usdc"], x["t_sol_usd"])
+        if valued is None:
+            return None
+        price = convert(valued[0] / x["t_tokens"], valued[1],
+                        entry["trader_unit"], x["t_sol_usd"])
+        if price is None:
+            return None
+        ratio += x["fraction"] * price / entry["trader_price"]
+    return ratio - 1
+
+
 def load(connection, owner_id: str) -> tuple[list[dict], dict]:
     entries = [dict(r) for r in connection.execute(text("""
         SELECT id, wallet_address, mint, trader_signature, trader_block_time,
                detected_at,
-               detected_via, status, entry_price, entry_unit, chase
+               detected_via, status, entry_price, entry_unit, chase,
+               trader_price, trader_unit
         FROM memecoin_paper_entries WHERE owner_id = :o
         ORDER BY detected_at, id
     """), {"o": owner_id}).mappings()]
     exits: dict[int, list[dict]] = defaultdict(list)
     for r in connection.execute(text("""
         SELECT x.entry_id, x.fraction, x.detected_at, x.exit_price,
-               x.exit_unit, x.exit_sol_usd
+               x.exit_unit, x.exit_sol_usd,
+               t.sol_amount AS t_sol, t.usdc_amount AS t_usdc,
+               t.token_amount AS t_tokens, t.sol_usd AS t_sol_usd
         FROM memecoin_paper_exits x
         JOIN memecoin_paper_entries e ON e.id = x.entry_id
+        LEFT JOIN memecoin_trades t
+          ON t.signature = x.trader_signature
+         AND t.wallet_address = e.wallet_address AND t.mint = e.mint
         WHERE e.owner_id = :o
     """), {"o": owner_id}).mappings():
         exits[r["entry_id"]].append(dict(r))
@@ -88,6 +117,9 @@ def load(connection, owner_id: str) -> tuple[list[dict], dict]:
                                if entry["status"] == "CLOSED" else None)
         entry["suspect"] = is_suspect(entry)
         entry["result"] = None if entry["suspect"] else entry["raw_result"]
+        entry["trader_return"] = (
+            trader_return(entry, exits[entry["id"]])
+            if entry["result"] else None)
         if entry["suspect"] and entry["status"] == "OPEN":
             entry["status"] = "SUSPECT"
     return entries, exits

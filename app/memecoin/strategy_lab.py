@@ -115,6 +115,10 @@ def _summary(selected: list[dict]) -> dict:
     taken = [e for e in selected if e["status"] in ("OPEN", "CLOSED")]
     returns = [e["result"]["copy_return"] for e in taken if e["result"]]
     fee = 2 * FIXED_FEE_USD / STAKE_USD
+    pairs = [(e["trader_return"], e["result"]["copy_return"]) for e in taken
+             if e["result"] and e.get("trader_return") is not None]
+    trader_avg = sum(t for t, _ in pairs) / len(pairs) if pairs else None
+    copy_avg = sum(c for _, c in pairs) / len(pairs) if pairs else None
     pnl = sum((r * STAKE_USD for r in returns), Decimal(0))
     return {
         "entries": len(taken),
@@ -136,6 +140,16 @@ def _summary(selected: list[dict]) -> dict:
         "pnl_usd_after_fixed_fees": str(round(pnl - fee * STAKE_USD
                                               * len(returns), 2)),
         "enough_evidence": len(returns) >= MIN_CLOSED_FOR_VERDICT,
+        # the same closed trades, as the trader made them and as copied
+        "compared": len(pairs),
+        "trader_avg_return": (str(round(trader_avg, 4))
+                              if pairs else None),
+        "copy_avg_return_same_trades": (str(round(copy_avg, 4))
+                                        if pairs else None),
+        "copy_gap": (str(round(copy_avg - trader_avg, 4))
+                     if pairs else None),
+        "trader_win_rate": (round(sum(1 for t, _ in pairs if t > 0)
+                                  / len(pairs), 4) if pairs else None),
     }
 
 
@@ -161,7 +175,12 @@ def report(connection, owner_id: str, entries: list[dict]) -> dict:
 
 
 def evidence(connection, owner_id: str, entries: list[dict]) -> dict:
-    """``lab_<key>=closed/pnl_after_fees`` per strategy, for the hourly log."""
-    return {f"lab_{s['key'].lower()}":
-            f"{s['closed']}/{s['pnl_usd_after_fixed_fees']}"
-            for s in report(connection, owner_id, entries)["strategies"]}
+    """Per strategy for the hourly log: ``lab_<key>=closed/pnl_after_fees``
+    and ``vs_<key>=compared/trader_avg/copy_avg`` on the same trades."""
+    line = {}
+    for s in report(connection, owner_id, entries)["strategies"]:
+        key = s["key"].lower()
+        line[f"lab_{key}"] = f"{s['closed']}/{s['pnl_usd_after_fixed_fees']}"
+        line[f"vs_{key}"] = (f"{s['compared']}/{s['trader_avg_return']}"
+                             f"/{s['copy_avg_return_same_trades']}")
+    return line
