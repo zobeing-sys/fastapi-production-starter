@@ -38,7 +38,7 @@ import os
 import signal
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy.orm import sessionmaker
@@ -49,6 +49,7 @@ from app.memecoin import ingest as memecoin_ingest
 from app.memecoin import paper, paper_report, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
 from app.memecoin.market import market_quote
+from app.paper_strategy import trend as trend_paper
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
 from app.services.trader_selection import selection_tick
@@ -199,6 +200,33 @@ def log_paper_evidence(engine, owner_id: str) -> dict | None:
     return summary
 
 
+def log_trend_paper(now: datetime | None = None, info=None) -> dict | None:
+    """Daily forward paper result of the trend strategy. Never raises."""
+    trend = trend_paper
+
+    if os.environ.get("TREND_PAPER_ENABLED", "true").lower() != "true":
+        return None
+    now = now or datetime.now(UTC)
+    if info is None:
+        from app.services.hyperliquid_account_state import post_info_request
+        from app.services.rate_limit_priority import CHARTS_ANALYTICS, request_priority
+
+        def info(body):
+            with request_priority(CHARTS_ANALYTICS):
+                return post_info_request(body)
+    try:
+        result = trend.evaluate(info, now)
+    except Exception as exc:  # noqa: BLE001 - must never stop the worker
+        LOG.warning("Trend paper unavailable: %s", type(exc).__name__)
+        return None
+    positions = ",".join(f"{k}:{v}" for k, v in result["positions"].items())
+    LOG.info("Trend paper start=%s days=%s return=%s max_drawdown=%s "
+             "buy_and_hold=%s trades=%s positions=%s", result["start"],
+             result["days"], result["return"], result["max_drawdown"],
+             result["buy_and_hold_return"], result["trades"], positions or "-")
+    return result
+
+
 def memecoin_interval_seconds(environ=None) -> int:
     raw = (environ if environ is not None else os.environ).get(
         MEMECOIN_INTERVAL_ENV)
@@ -255,6 +283,7 @@ def run() -> None:
     memecoin_interval = memecoin_interval_seconds()
     memecoin_last: float | None = None
     summary_last: float | None = None
+    trend_last_day = None
     stream_stop = threading.Event()
     start_memecoin_stream(engine, settings.shadow_primary_owner_id,
                           stream_stop)
@@ -270,6 +299,10 @@ def run() -> None:
                             PAPER_SUMMARY_SECONDS):
                 summary_last = time.monotonic()
                 log_paper_evidence(engine, settings.shadow_primary_owner_id)
+            now_utc = datetime.now(UTC)
+            if trend_paper.due(now_utc, trend_last_day):
+                trend_last_day = (now_utc - timedelta(minutes=10)).date()
+                log_trend_paper(now_utc)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

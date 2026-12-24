@@ -226,6 +226,7 @@ jobs:
           python -m ruff check alembic/versions/0040_memecoin_paper_copy.py
           python -m ruff check tests/test_memecoin_paper.py
           python -m ruff check tests/test_memecoin_strategy_lab.py
+          python -m ruff check app/paper_strategy tests/test_trend_paper.py
 
       - name: Apply migrations
         run: |
