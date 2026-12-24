@@ -477,3 +477,23 @@ def test_ranking_and_hourly_line_carry_the_strategy_lab(db, monkeypatch):
     assert first["FIRST_BUY"]["open"] == 1 and first["ALL"]["open"] == 1
     assert first["CLUSTER"]["entries"] == 0
     assert summary["lab_first_buy"] == "0/0.00"
+
+
+def test_an_entry_far_below_the_traders_price_is_set_aside_as_suspect(db):
+    # trader paid 0.001 SOL a token; the "market" quote read 0.0001 (-90 %)
+    follow(db, swap("BUY", "1000", "1"), q=quote_at("0.0001"))
+    with db.connect() as c:
+        loaded, _ = paper_report.load(c, OWNER)
+        summary = paper_report.evidence(c, OWNER)
+    (e,) = loaded
+    assert e["suspect"] and e["status"] == "SUSPECT" and e["result"] is None
+    assert summary["suspect"] == 1 and summary["portfolio_taken"] == 0
+    assert ":chase=-0.9" in summary["suspect_top"]
+    assert summary["suspect_top"].endswith(":ret=-")
+
+
+def test_a_return_no_realistic_copy_makes_is_suspect():
+    big = {"chase": D("0"), "raw_result": {"copy_return": D("1300")}}
+    fine = {"chase": D("0.1"), "raw_result": {"copy_return": D("3")}}
+    assert paper_report.is_suspect(big)
+    assert not paper_report.is_suspect(fine)

@@ -122,6 +122,7 @@ def _summary(selected: list[dict]) -> dict:
         "open": sum(1 for e in taken if e["status"] == "OPEN"),
         "skipped_chase": sum(1 for e in selected
                              if e["status"] == "SKIPPED_CHASE"),
+        "suspect": sum(1 for e in selected if e.get("suspect")),
         "avg_copy_return": (str(round(sum(returns) / len(returns), 4))
                             if returns else None),
         "avg_copy_return_after_fixed_fees": (
