@@ -76,3 +76,28 @@ def test_worker_logs_the_paper_line_and_never_raises(monkeypatch):
     monkeypatch.setenv("TREND_PAPER_ENABLED", "false")
     assert worker.log_trend_paper(now, info=info, pause=lambda s: None) is None
     assert datetime.now(UTC) > trend.START - timedelta(days=365)
+
+
+def test_a_refused_read_waits_and_is_tried_again(monkeypatch):
+    from app.services import hyperliquid_account_state as state
+    from app.services.rate_limit_priority import RateLimitDenied
+
+    calls, waits = [], []
+
+    def post(body):
+        calls.append(body)
+        if len(calls) < 3:
+            raise RateLimitDenied("hyperliquid_info", "MARKET_DATA",
+                                  "priority_ceiling_reached", 4.0)
+        return ["ok"]
+
+    monkeypatch.setattr(state, "post_info_request", post)
+    assert worker.trend_info({"type": "x"}, wait=waits.append) == ["ok"]
+    assert waits == [4.0, 4.0] and len(calls) == 3
+    calls.clear()
+    try:
+        worker.trend_info({"type": "x"}, attempts=2, wait=waits.append)
+    except RateLimitDenied:
+        pass
+    else:
+        raise AssertionError("the last refusal must be raised")
