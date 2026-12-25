@@ -359,9 +359,11 @@ HYPERLIQUID_ITEM_WEIGHTED["candleSnapshot"] = 60
 # Largest response the code accepts per item-weighted request type. The
 # reservation charges this worst case BEFORE the request is sent, so a
 # large response can never push the window over budget. Types without a
-# known bound are refused (fail closed); this codebase only calls
-# userFillsByTime (at most 2000 fills per response).
-HYPERLIQUID_MAX_ITEMS = {"userFillsByTime": 2000}
+# known bound are refused (fail closed). Bounds are Hyperliquid's documented
+# page sizes: userFillsByTime 2000 fills, candleSnapshot 5000 candles,
+# fundingHistory 500 rates per response.
+HYPERLIQUID_MAX_ITEMS = {"userFillsByTime": 2000, "candleSnapshot": 5000,
+                         "fundingHistory": 500}
 
 
 @dataclass(frozen=True)
@@ -656,6 +658,8 @@ def admit_hyperliquid_info(request_body: dict) -> HyperliquidReservation:
     try:
         weight = hyperliquid_request_weight(request_body)
     except ValueError as exc:
+        LOG.warning("Rate limit denied provider=%s class=%s reason=%s",
+                    HYPERLIQUID_INFO, work_class, f"unknown_weight:{exc}")
         raise RateLimitDenied(HYPERLIQUID_INFO, work_class,
                               f"unknown_weight_fail_closed:{exc}") from exc
     admission = limiter.try_acquire(work_class, weight.reserve_weight,

@@ -223,7 +223,9 @@ def test_documented_info_weights():
     assert fills.items_per_batch == 20
     assert fills.reserve_weight == 20 + 2000 // 20  # worst case reserved first
     with pytest.raises(ValueError):
-        hyperliquid_request_weight({"type": "candleSnapshot"})  # no bound
+        hyperliquid_request_weight({"type": "recentTrades"})  # no bound
+    candles = hyperliquid_request_weight({"type": "candleSnapshot"})
+    assert candles.reserve_weight == 20 + -(-5000 // 60)
     with pytest.raises(ValueError):
         hyperliquid_request_weight({})
 
@@ -328,7 +330,7 @@ def test_fail_closed_without_store_budget_or_database(engine, provider, monkeypa
     with pytest.raises(RateLimitDenied, match="limit_unknown"):
         hl.post_info_request({"type": "clearinghouseState", "user": WALLET})
     with pytest.raises(RateLimitDenied, match="unknown_weight"):
-        hl.post_info_request({"type": "candleSnapshot"})
+        hl.post_info_request({"type": "recentTrades"})
 
 
 # ---------------------------------------------------------------------------
