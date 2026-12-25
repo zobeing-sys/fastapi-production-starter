@@ -49,6 +49,7 @@ from app.memecoin import ingest as memecoin_ingest
 from app.memecoin import paper, paper_report, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
 from app.memecoin.market import market_quote
+from app.paper_strategy import candidates as candidate_paper
 from app.paper_strategy import trend as trend_paper
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
@@ -252,6 +253,32 @@ def log_trend_paper(now: datetime | None = None, info=None,
     return result
 
 
+def log_candidate_paper(now: datetime | None = None, info=None,
+                        pause=None) -> dict | None:
+    """Daily forward paper result of the two candidate strategies (ensemble
+    with volatility target, funding carry). Never raises."""
+    if os.environ.get("TREND_PAPER_ENABLED", "true").lower() != "true":
+        return None
+    now = now or datetime.now(UTC)
+    if info is None:
+        info = trend_info
+    try:
+        result = (candidate_paper.evaluate(info, now, pause) if pause
+                  else candidate_paper.evaluate(info, now))
+    except Exception as exc:  # noqa: BLE001 - must never stop the worker
+        LOG.warning("Candidate paper unavailable: %s", type(exc).__name__)
+        return None
+    ens, carry = result["ensemble"], result["carry"]
+    weights = ",".join(f"{k}:{v}" for k, v in ens["weights"].items())
+    LOG.info("Candidate paper start=%s ensemble_days=%s ensemble_return=%s "
+             "ensemble_max_drawdown=%s ensemble_changes=%s weights=%s "
+             "carry_days=%s carry_return=%s carry_max_drawdown=%s",
+             result["start"], ens["days"], ens["return"], ens["max_drawdown"],
+             ens["changes"], weights or "-", carry["days"], carry["return"],
+             carry["max_drawdown"])
+    return result
+
+
 def record_trend_trial_signals(engine, result: dict, now: datetime):
     """Store BTC/ETH sides for the trend trial; an alert is raised when a
     side changes. Never raises."""
@@ -351,6 +378,7 @@ def run() -> None:
                 if trend is not None:
                     trend_last_day = (now_utc - timedelta(minutes=10)).date()
                     record_trend_trial_signals(engine, trend, now_utc)
+                    log_candidate_paper(now_utc)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Candidate paper test (`app/paper_strategy/candidates.py`): beside the real
+  trend trial, trader-discovery logs once a day the forward paper result of
+  two strategies found by backtest on 2026-12-25, judged from that day only:
+  BTC/ETH weighted by 20/60/120/250-day momentum and scaled to 40 % yearly
+  volatility (at most 2x), and BTC/ETH funding carry (spot long, perp short).
+  No order and nothing stored.
+
 - Trend trial (migration 0041, `/service/trend-trial`): the owner's real-money
   trial of the daily trend strategy, decided on 2026-12-25. Each day the BTC
   and ETH sides are stored and an alert is raised when one changes; an order
