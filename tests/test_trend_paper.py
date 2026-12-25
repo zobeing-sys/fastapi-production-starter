@@ -64,7 +64,7 @@ def test_worker_logs_the_paper_line_and_never_raises(monkeypatch):
         return series if body["type"] == "candleSnapshot" else []
 
     now = trend.START + timedelta(days=2, minutes=15)
-    result = worker.log_trend_paper(now, info=info)
+    result = worker.log_trend_paper(now, info=info, pause=lambda s: None)
     assert result["coins"] == len(trend.COINS) and result["days"] == 2
     assert lines[-1].startswith("Trend paper start=2026-12-25 days=2 ")
     assert "BTC:LONG" in lines[-1]
@@ -72,7 +72,7 @@ def test_worker_logs_the_paper_line_and_never_raises(monkeypatch):
     def broken(body):
         raise TimeoutError
 
-    assert worker.log_trend_paper(now, info=broken) is None
+    assert worker.log_trend_paper(now, info=broken, pause=lambda s: None) is None
     monkeypatch.setenv("TREND_PAPER_ENABLED", "false")
-    assert worker.log_trend_paper(now, info=info) is None
+    assert worker.log_trend_paper(now, info=info, pause=lambda s: None) is None
     assert datetime.now(UTC) > trend.START - timedelta(days=365)

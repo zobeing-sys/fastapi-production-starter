@@ -183,6 +183,9 @@ def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
 
 
 PAPER_SUMMARY_SECONDS = 3600
+# The trend paper test reads at the lowest priority; when that share of the
+# Hyperliquid budget is taken it is tried again 30 minutes later, the same day.
+TREND_RETRY_SECONDS = 1800
 
 
 def log_paper_evidence(engine, owner_id: str) -> dict | None:
@@ -200,7 +203,8 @@ def log_paper_evidence(engine, owner_id: str) -> dict | None:
     return summary
 
 
-def log_trend_paper(now: datetime | None = None, info=None) -> dict | None:
+def log_trend_paper(now: datetime | None = None, info=None,
+                    pause=None) -> dict | None:
     """Daily forward paper result of the trend strategy. Never raises."""
     trend = trend_paper
 
@@ -215,7 +219,8 @@ def log_trend_paper(now: datetime | None = None, info=None) -> dict | None:
             with request_priority(CHARTS_ANALYTICS):
                 return post_info_request(body)
     try:
-        result = trend.evaluate(info, now)
+        result = (trend.evaluate(info, now, pause) if pause
+                  else trend.evaluate(info, now))
     except Exception as exc:  # noqa: BLE001 - must never stop the worker
         LOG.warning("Trend paper unavailable: %s", type(exc).__name__)
         return None
@@ -284,6 +289,7 @@ def run() -> None:
     memecoin_last: float | None = None
     summary_last: float | None = None
     trend_last_day = None
+    trend_last_try: float | None = None
     stream_stop = threading.Event()
     start_memecoin_stream(engine, settings.shadow_primary_owner_id,
                           stream_stop)
@@ -300,9 +306,12 @@ def run() -> None:
                 summary_last = time.monotonic()
                 log_paper_evidence(engine, settings.shadow_primary_owner_id)
             now_utc = datetime.now(UTC)
-            if trend_paper.due(now_utc, trend_last_day):
-                trend_last_day = (now_utc - timedelta(minutes=10)).date()
-                log_trend_paper(now_utc)
+            if (trend_paper.due(now_utc, trend_last_day)
+                    and memecoin_due(trend_last_try, time.monotonic(),
+                                     TREND_RETRY_SECONDS)):
+                trend_last_try = time.monotonic()
+                if log_trend_paper(now_utc) is not None:
+                    trend_last_day = (now_utc - timedelta(minutes=10)).date()
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

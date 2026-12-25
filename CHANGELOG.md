@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Followed memecoin wallets are read every 5 minutes instead of every minute (`MEMECOIN_INTERVAL_SECONDS`, minimum 60), to keep Solana RPC usage within a free plan.
 
 ### Fixed
+- Trend paper test: its first two runs on 2026-12-25 were refused (`RateLimitDenied`, the lowest-priority share of the Hyperliquid budget was taken by trader selection) and the day was then counted as done. A refused run is now tried again every 30 minutes the same day, and the reads are spread 2 s apart.
 - Memecoin ranking: a lot bought and sold in USDC (how traders on Fomo pay) is measured in USD without needing a SOL price; before, every such trade read more than 5 minutes after it happened was excluded as unpriced. `trader_realized_pnl_usd` is added beside `trader_realized_pnl_sol`.
 
 - Owner wallet verification always answered 503 `arbitrum_unreachable`: the public Arbitrum RPC refuses the default Python user agent (HTTP 403). Requests now send a named user agent, and a refused or failed RPC call is logged with its HTTP status or error type.
