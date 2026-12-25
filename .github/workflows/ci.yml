@@ -227,6 +227,7 @@ jobs:
           python -m ruff check tests/test_memecoin_paper.py
           python -m ruff check tests/test_memecoin_strategy_lab.py
           python -m ruff check app/paper_strategy tests/test_trend_paper.py
+          python -m ruff check app/trend_trial app/api/routes/trend_trial.py alembic/versions/0041_trend_trial.py tests/test_trend_trial.py
 
       - name: Apply migrations
         run: |

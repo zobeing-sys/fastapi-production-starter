@@ -20,6 +20,7 @@ from app.api.routes.service import router as service_router
 from app.api.routes.shadow import router as shadow_router
 from app.api.routes.testnet import router as testnet_router
 from app.api.routes.traders import router as traders_router
+from app.api.routes.trend_trial import router as trend_trial_router
 from app.api.routes.watchlist import router as watchlist_router
 from app.api.routes.withdrawal import router as withdrawal_router
 from app.api.routes.withdrawal_wallet import router as withdrawal_wallet_router
@@ -52,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(auto_selection_router)
     application.include_router(withdrawal_router)
     application.include_router(withdrawal_wallet_router)
+    application.include_router(trend_trial_router)
     application.include_router(mainnet_router)
     application.include_router(memecoin_router)
     if current_settings.shadow_api_enabled:

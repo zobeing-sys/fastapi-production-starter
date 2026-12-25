@@ -480,6 +480,15 @@ def test_order_path_is_confined_to_the_testnet_modules():
     app = EXECUTION.parent
     for path in app.rglob("*.py"):
         source = path.read_text()
+        if path.parent == app / "trend_trial":
+            # The owner's real-money trend trial: its own signer, never the
+            # Testnet order path.
+            for needle in ("testnet_exchange", "testnet_signer",
+                           "submit_testnet_order"):
+                assert needle not in source, (path, needle)
+            if path.name != "signer.py":
+                assert "eth_account" not in source, path.name
+            continue
         if path.parent != EXECUTION:
             for needle in ("testnet_exchange", "testnet_signer",
                            "submit_testnet_order", "eth_account"):

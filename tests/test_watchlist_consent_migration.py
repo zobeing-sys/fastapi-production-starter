@@ -50,7 +50,7 @@ def test_consent_migration_is_single_head_after_service_incidents():
     # 0036 (withdrawal foundation), 0037 (Mainnet foundation), 0038
     # (memecoin Shadow), 0039 (owner withdrawal wallet), 0040 (memecoin
     # paper copy); one head only.
-    assert script.get_heads() == ["0040_memecoin_paper_copy"]
+    assert script.get_heads() == ["0041_trend_trial"]
     assert script.get_revision("0040_memecoin_paper_copy").down_revision == (
         "0039_owner_wallet_registration"
     )

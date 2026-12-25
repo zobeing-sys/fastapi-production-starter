@@ -33,6 +33,9 @@ def _python_files(base: Path):
 # Prompt 4 batch 3: the Testnet signer is the only module that may import a
 # signing library, and only eth_account (it signs with the Testnet key).
 TESTNET_SIGNER = APP / "execution" / "testnet_signer.py"
+# The owner's real-money trend trial (2026-12-25), sent only on their click.
+TREND_SIGNER = APP / "trend_trial" / "signer.py"
+TREND_EXCHANGE = APP / "trend_trial" / "exchange.py"
 
 
 def test_no_exchange_or_signing_imports_in_app() -> None:
@@ -40,7 +43,7 @@ def test_no_exchange_or_signing_imports_in_app() -> None:
         tree = ast.parse(path.read_text())
         forbidden_modules = (
             tuple(m for m in FORBIDDEN_MODULES if m != "eth_account")
-            if path == TESTNET_SIGNER else FORBIDDEN_MODULES
+            if path in (TESTNET_SIGNER, TREND_SIGNER) else FORBIDDEN_MODULES
         )
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -74,9 +77,13 @@ def test_only_hyperliquid_info_url_in_app() -> None:
     url = re.compile(r"(?:https|wss)://api\.hyperliquid(?:-testnet)?\.xyz[^\s\"']*")
     for path in _python_files(APP):
         source = path.read_text()
-        if path not in (TESTNET_ENVIRONMENT, TESTNET_EXCHANGE_CLIENT):
+        if path not in (TESTNET_ENVIRONMENT, TESTNET_EXCHANGE_CLIENT,
+                        TREND_EXCHANGE):
             assert "/exchange" not in source, path
         for found in url.findall(source):
+            if path == TREND_EXCHANGE:
+                assert found == "https://api.hyperliquid.xyz/exchange", found
+                continue
             assert found in (
                 "https://api.hyperliquid.xyz/info",
                 "wss://api.hyperliquid.xyz/ws",

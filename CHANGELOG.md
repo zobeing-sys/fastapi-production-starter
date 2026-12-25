@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+- Trend trial (migration 0041, `/service/trend-trial`): the owner's real-money
+  trial of the daily trend strategy, decided on 2026-12-25. Each day the BTC
+  and ETH sides are stored and an alert is raised when one changes; an order
+  is sent only when the owner clicks Execute in the app. Hard caps in code
+  and database: BTC and ETH only, 25 USD per opening order (27 USD with
+  slippage), 1x isolated, IOC only, no new risk below 35 USD of account value
+  (the trial pauses), an emergency close-all that only reduces. Signed with an
+  Agent Wallet that cannot withdraw (`HL_TREND_MAINNET_AGENT_KEY`); sending is
+  off until `TREND_TRIAL_MAINNET_ENABLED=true`, and a preflight signs without
+  sending. The signer matches hyperliquid-python-sdk 0.24.1 on a fixed vector.
+  Copy trading on Mainnet stays locked.
 - Forward paper test of a daily trend strategy on Hyperliquid perps (`app/paper_strategy/trend.py`): 20/50-day moving averages, long or short, ten coins, equal weight, no leverage, chosen by backtest on 2026-12-24 and judged only on days from 2026-12-25. Once a day after the daily close, trader-discovery recomputes it from public candles and funding (lowest-priority work class, 20 requests) and logs `Trend paper start=... days=... return=... max_drawdown=... buy_and_hold=... trades=... positions=...`. Nothing is stored and no order exists. `TREND_PAPER_ENABLED=false` turns it off.
 - Memecoin strategy lab: each strategy compares, on the same closed trades, what the trader made himself (his own buy and sell prices from the recorded trades) with what the copy made (`compared`, `trader_avg_return`, `copy_avg_return_same_trades`, `copy_gap`, `trader_win_rate`). The hourly line adds `vs_<key>=compared/trader_avg/copy_avg`.
 - Memecoin strategy lab (simulation): the same paper entries compared under six copy filters, each using only what was known when the entry was taken: copy everything, only a wallet's first buy of a token, only buys three times its usual size, only a token another followed wallet bought within the hour, only wallets the copy usually reaches in time (median chase at most 10 %), and first buy plus another wallet. Each is given before and after a fixed 0.15 $ fee per side on a 10 $ stake. Shown as `strategy_lab` in the memecoin ranking and as `lab_<key>=closed/pnl` on the hourly evidence line. No chain read is added.
