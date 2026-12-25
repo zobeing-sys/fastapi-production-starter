@@ -203,6 +203,31 @@ def log_paper_evidence(engine, owner_id: str) -> dict | None:
     return summary
 
 
+def trend_info(body, attempts: int = 5, wait=time.sleep):
+    """One public market-data read for the trend paper test.
+
+    Candles and funding are market data (P2): the lowest share of the
+    Hyperliquid budget is held by trader selection most of the day. A read
+    refused by the shared limiter waits and is tried again, a few times.
+    """
+    from app.services.hyperliquid_account_state import post_info_request
+    from app.services.rate_limit_priority import (
+        MARKET_DATA,
+        RateLimitDenied,
+        request_priority,
+    )
+
+    for attempt in range(attempts):
+        try:
+            with request_priority(MARKET_DATA):
+                return post_info_request(body)
+        except RateLimitDenied as exc:
+            if attempt == attempts - 1:
+                raise
+            wait(min(60.0, exc.retry_after_seconds or 15.0))
+    return None
+
+
 def log_trend_paper(now: datetime | None = None, info=None,
                     pause=None) -> dict | None:
     """Daily forward paper result of the trend strategy. Never raises."""
@@ -212,12 +237,7 @@ def log_trend_paper(now: datetime | None = None, info=None,
         return None
     now = now or datetime.now(UTC)
     if info is None:
-        from app.services.hyperliquid_account_state import post_info_request
-        from app.services.rate_limit_priority import CHARTS_ANALYTICS, request_priority
-
-        def info(body):
-            with request_priority(CHARTS_ANALYTICS):
-                return post_info_request(body)
+        info = trend_info
     try:
         result = (trend.evaluate(info, now, pause) if pause
                   else trend.evaluate(info, now))
