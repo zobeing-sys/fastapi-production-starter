@@ -13,6 +13,7 @@ hourly funding paid or received on the position.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta
 
 START = datetime(2026, 12, 25, tzinfo=UTC)
@@ -22,6 +23,7 @@ FAST, SLOW = 20, 50
 COST = 0.00045 + 0.0005
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
+PAUSE_SECONDS = 2.0     # between coins, to spread the low-priority reads
 
 
 def _sma(values: list[float], n: int, i: int) -> float:
@@ -81,7 +83,7 @@ def portfolio(results: dict[str, dict | None]) -> dict:
     }
 
 
-def evaluate(info, now: datetime) -> dict:
+def evaluate(info, now: datetime, pause=time.sleep) -> dict:
     """Read public candles and funding with ``info`` (one Hyperliquid /info
     request per call) and return the paper result so far."""
     start_ms = int(START.timestamp() * 1000)
@@ -97,6 +99,7 @@ def evaluate(info, now: datetime) -> dict:
         funding = {int(x["time"]) // HOUR_MS: float(x["fundingRate"])
                    for x in rates}
         results[coin] = coin_result(candles, funding, start_ms)
+        pause(PAUSE_SECONDS)
     return portfolio(results)
 
 
