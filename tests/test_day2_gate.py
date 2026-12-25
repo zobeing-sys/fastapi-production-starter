@@ -320,5 +320,6 @@ def test_full_lifecycle_opens_no_outbound_connection(world, monkeypatch):
     assert labels == ["SIMULATED"]
     # Prompt 4 batch 1: the Testnet order ledger exists but the Shadow
     # lifecycle never writes it; no signing or key storage exists.
-    assert tables == ["execution_orders"]
+    # The owner's real-money trend trial keeps its own order record.
+    assert sorted(tables) == ["execution_orders", "trend_trial_orders"]
     assert testnet_orders == 0

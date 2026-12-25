@@ -1342,8 +1342,20 @@ def test_no_trading_execution_paths_exist():
         "order_wire.py": re.compile(r"\"type\":\s*\"order\"", re.IGNORECASE),
     }
 
+    # The owner authorised on 2026-12-25 a real-money trend trial sent only
+    # on their click (app/trend_trial): its signer is the one Mainnet
+    # signer and its exchange client the one Mainnet exchange caller.
+    trial = root / "trend_trial"
+    trial_allowed = {
+        "signer.py": re.compile(r"eth_account", re.IGNORECASE),
+        "exchange.py": re.compile(r"api\.hyperliquid\.xyz/exchange",
+                                  re.IGNORECASE),
+    }
+
     def scanned(path: pathlib.Path) -> str:
         source = path.read_text()
+        if path.parent == trial and path.name in trial_allowed:
+            return trial_allowed[path.name].sub("", source)
         if execution not in path.parents:
             return source
         source = source.replace("HL_TESTNET_AGENT_PRIVATE_KEY", "")

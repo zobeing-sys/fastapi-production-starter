@@ -252,6 +252,23 @@ def log_trend_paper(now: datetime | None = None, info=None,
     return result
 
 
+def record_trend_trial_signals(engine, result: dict, now: datetime):
+    """Store BTC/ETH sides for the trend trial; an alert is raised when a
+    side changes. Never raises."""
+    from app.trend_trial import service as trend_trial
+
+    try:
+        raised = trend_trial.record_signals(
+            engine, trend_trial.signal_day(now), result.get("positions") or {})
+    except Exception as exc:  # noqa: BLE001 - must never stop the worker
+        LOG.warning("Trend trial signals unavailable: %s", type(exc).__name__)
+        return None
+    LOG.info("Trend trial signals positions=%s alerts_raised=%s",
+             ",".join(f"{k}:{v}" for k, v in (result.get("positions") or {})
+                      .items() if k in trend_trial.COINS), len(raised))
+    return raised
+
+
 def memecoin_interval_seconds(environ=None) -> int:
     raw = (environ if environ is not None else os.environ).get(
         MEMECOIN_INTERVAL_ENV)
@@ -330,8 +347,10 @@ def run() -> None:
                     and memecoin_due(trend_last_try, time.monotonic(),
                                      TREND_RETRY_SECONDS)):
                 trend_last_try = time.monotonic()
-                if log_trend_paper(now_utc) is not None:
+                trend = log_trend_paper(now_utc)
+                if trend is not None:
                     trend_last_day = (now_utc - timedelta(minutes=10)).date()
+                    record_trend_trial_signals(engine, trend, now_utc)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
