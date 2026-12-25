@@ -23,6 +23,7 @@ FAST, SLOW = 20, 50
 COST = 0.00045 + 0.0005
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
+FUNDING_PAGE = 500
 PAUSE_SECONDS = 2.0     # between coins, to spread the low-priority reads
 
 
@@ -94,8 +95,14 @@ def evaluate(info, now: datetime, pause=time.sleep) -> dict:
         candles = info({"type": "candleSnapshot", "req": {
             "coin": coin, "interval": "1d", "startTime": since,
             "endTime": end}}) or []
-        rates = info({"type": "fundingHistory", "coin": coin,
-                      "startTime": start_ms}) or []
+        rates, since_rate = [], start_ms
+        while True:                      # 500 rates per page at most
+            page = info({"type": "fundingHistory", "coin": coin,
+                         "startTime": since_rate}) or []
+            rates += page
+            if len(page) < FUNDING_PAGE:
+                break
+            since_rate = int(page[-1]["time"]) + 1
         funding = {int(x["time"]) // HOUR_MS: float(x["fundingRate"])
                    for x in rates}
         results[coin] = coin_result(candles, funding, start_ms)

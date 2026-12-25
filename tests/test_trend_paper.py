@@ -101,3 +101,30 @@ def test_a_refused_read_waits_and_is_tried_again(monkeypatch):
         pass
     else:
         raise AssertionError("the last refusal must be raised")
+
+
+def test_the_limiter_knows_the_size_of_the_reads_it_must_admit():
+    from app.services.rate_limit_priority import hyperliquid_request_weight
+
+    candles_w = hyperliquid_request_weight(
+        {"type": "candleSnapshot", "req": {"coin": "BTC"}}, environ={})
+    funding_w = hyperliquid_request_weight(
+        {"type": "fundingHistory", "coin": "BTC"}, environ={})
+    assert candles_w.max_items == 5000 and funding_w.max_items == 500
+    assert candles_w.reserve_weight > candles_w.base_weight
+
+
+def test_funding_is_read_page_after_page():
+    pages = []
+
+    def info(body):
+        if body["type"] == "candleSnapshot":
+            return []
+        pages.append(body["startTime"])
+        n = 500 if len(pages) == 1 else 3
+        return [{"time": body["startTime"] + i * 3_600_000,
+                 "fundingRate": "0"} for i in range(n)]
+
+    trend.evaluate(lambda b: info(b) if b.get("coin") == "BTC" else [],
+                   trend.START + timedelta(days=30), pause=lambda s: None)
+    assert len(pages) == 2 and pages[1] == START_MS + 499 * 3_600_000 + 1
