@@ -19,7 +19,7 @@ from statistics import median
 
 from sqlalchemy import text
 
-from app.memecoin import strategy_lab
+from app.memecoin import exit_lab, strategy_lab
 from app.memecoin.parse import convert, quote_value
 from app.memecoin.ranking import COPY_FRICTION, KEEP, MIN_CLOSED_ENTRIES
 
@@ -230,7 +230,7 @@ def portfolio(entries: list[dict], rules: CopyRules = RULES) -> dict:
 
 def evidence(connection, owner_id: str) -> dict:
     """How far the paper evidence has come, for the worker's hourly log."""
-    entries, _ = load(connection, owner_id)
+    entries, exits = load(connection, owner_id)
     by_wallet: dict[str, list[dict]] = defaultdict(list)
     for entry in entries:
         by_wallet[entry["wallet_address"]].append(entry)
@@ -249,5 +249,6 @@ def evidence(connection, owner_id: str) -> dict:
         "portfolio_pnl_usd": book["realized_pnl_usd"],
         "suspect": sum(1 for e in entries if e["suspect"]),
         **strategy_lab.evidence(connection, owner_id, entries),
+        **exit_lab.evidence(connection, owner_id, entries, exits),
         "suspect_top": suspect_examples(entries),
     }

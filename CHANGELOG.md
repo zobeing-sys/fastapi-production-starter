@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Memecoin exit lab (`app/memecoin/exit_lab.py`): the closed paper entries
+  replayed with take-profit (+50 %, +100 %) and stop-loss (-30 %) rules
+  instead of selling when the wallet sells, using the swaps of every followed
+  wallet on the same token as the prices seen. Logged hourly in the paper
+  evidence line (`exit_*`, with coverage). Simulated only.
+
 - Candidate paper test (`app/paper_strategy/candidates.py`): beside the real
   trend trial, trader-discovery logs once a day the forward paper result of
   two strategies found by backtest on 2026-12-25, judged from that day only:
