@@ -50,6 +50,7 @@ from app.memecoin import paper, paper_report, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
 from app.memecoin.market import market_quote
 from app.paper_strategy import candidates as candidate_paper
+from app.paper_strategy import leader_copy as leader_copy_paper
 from app.paper_strategy import trend as trend_paper
 from app.services.rate_limit_priority import configure_rate_limit_store
 from app.services.trader_discovery import run_discovery_once
@@ -279,6 +280,32 @@ def log_candidate_paper(now: datetime | None = None, info=None,
     return result
 
 
+def log_leader_copy_paper(now: datetime | None = None, info=None,
+                          pause=None) -> dict | None:
+    """Daily forward paper copy of the eight Hyperliquid leaders: the
+    leaders' own return beside a copier's (2 min late, fees, funding).
+    Never raises."""
+    if os.environ.get("TREND_PAPER_ENABLED", "true").lower() != "true":
+        return None
+    now = now or datetime.now(UTC)
+    if info is None:
+        info = trend_info
+    try:
+        result = (leader_copy_paper.evaluate(info, now, pause) if pause
+                  else leader_copy_paper.evaluate(info, now))
+    except Exception as exc:  # noqa: BLE001 - must never stop the worker
+        LOG.warning("Leader copy paper unavailable: %s", type(exc).__name__)
+        return None
+    detail = ",".join(
+        f"{k}:{round(v['trader'], 4)}/{round(v['copy'], 4)}/{v['trades']}"
+        for k, v in result["detail"].items())
+    LOG.info("Leader copy paper start=%s days=%s leaders=%s trader=%s "
+             "copy=%s copy_positive=%s detail=%s", result["start"],
+             result["days"], result["leaders"], result["trader"],
+             result["copy"], result["copy_positive"], detail or "-")
+    return result
+
+
 def record_trend_trial_signals(engine, result: dict, now: datetime):
     """Store BTC/ETH sides for the trend trial; an alert is raised when a
     side changes. Never raises."""
@@ -379,6 +406,7 @@ def run() -> None:
                     trend_last_day = (now_utc - timedelta(minutes=10)).date()
                     record_trend_trial_signals(engine, trend, now_utc)
                     log_candidate_paper(now_utc)
+                    log_leader_copy_paper(now_utc)
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Leader copy paper (`app/paper_strategy/leader_copy.py`): eight Hyperliquid
+  leaders picked on 2026-12-28 from the public leaderboard (positive month
+  and all-time, 4+ months, 60 %+ winning months, worst drop under 35 %) are
+  copied on paper from 2026-12-29: their fills replayed 2 minutes late at the
+  5-minute close, with fees and funding, beside the leaders' own return.
+  Logged once a day by trader-discovery as `Leader copy paper`. Read-only
+  public data, no order.
 - Memecoin exit lab (`app/memecoin/exit_lab.py`): the closed paper entries
   replayed with take-profit (+50 %, +100 %) and stop-loss (-30 %) rules
   instead of selling when the wallet sells, using the swaps of every followed
