@@ -100,3 +100,10 @@ def test_worker_never_raises(monkeypatch):
     assert worker.log_leader_copy_paper(None, broken,
                                         pause=lambda s: None) is None
     assert warned == ["Leader copy paper unavailable: RuntimeError"]
+
+
+def test_every_request_type_has_a_known_weight():
+    from app.services.rate_limit_priority import hyperliquid_request_weight
+    for kind in ("allMids", "portfolio", "userFillsByTime", "userFunding",
+                 "candleSnapshot"):
+        assert hyperliquid_request_weight({"type": kind}).reserve_weight > 0

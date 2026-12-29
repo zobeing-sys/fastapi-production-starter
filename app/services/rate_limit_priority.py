@@ -361,9 +361,9 @@ HYPERLIQUID_ITEM_WEIGHTED["candleSnapshot"] = 60
 # large response can never push the window over budget. Types without a
 # known bound are refused (fail closed). Bounds are Hyperliquid's documented
 # page sizes: userFillsByTime 2000 fills, candleSnapshot 5000 candles,
-# fundingHistory 500 rates per response.
+# fundingHistory and userFunding 500 rows per response.
 HYPERLIQUID_MAX_ITEMS = {"userFillsByTime": 2000, "candleSnapshot": 5000,
-                         "fundingHistory": 500}
+                         "fundingHistory": 500, "userFunding": 500}
 
 
 @dataclass(frozen=True)
