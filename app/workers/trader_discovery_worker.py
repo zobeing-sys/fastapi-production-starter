@@ -381,6 +381,8 @@ def run() -> None:
     summary_last: float | None = None
     trend_last_day = None
     trend_last_try: float | None = None
+    leader_last_day = None
+    leader_last_try: float | None = None
     stream_stop = threading.Event()
     start_memecoin_stream(engine, settings.shadow_primary_owner_id,
                           stream_stop)
@@ -406,7 +408,12 @@ def run() -> None:
                     trend_last_day = (now_utc - timedelta(minutes=10)).date()
                     record_trend_trial_signals(engine, trend, now_utc)
                     log_candidate_paper(now_utc)
-                    log_leader_copy_paper(now_utc)
+            if (trend_last_day is not None and leader_last_day != trend_last_day
+                    and memecoin_due(leader_last_try, time.monotonic(),
+                                     TREND_RETRY_SECONDS)):
+                leader_last_try = time.monotonic()
+                if log_leader_copy_paper(now_utc) is not None:
+                    leader_last_day = trend_last_day
             deadline = time.monotonic() + TICK_SECONDS
             while not STOP and time.monotonic() < deadline:
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
