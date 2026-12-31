@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Leader copy paper, second group (`LARGE_LEADERS`): @volatoms (Invo) and ten
+  large Hyperliquid accounts picked on 2026-12-31 for regular gains (7+
+  winning months of 12, best month at most 35 % of the profit), copied on
+  paper from 2027-01-01 with the same rules. Logged once a day as `Leader copy
+  paper large`. Read-only public data, no order.
 - Leader copy paper (`app/paper_strategy/leader_copy.py`): eight Hyperliquid
   leaders picked on 2026-12-28 from the public leaderboard (positive month
   and all-time, 4+ months, 60 %+ winning months, worst drop under 35 %) are

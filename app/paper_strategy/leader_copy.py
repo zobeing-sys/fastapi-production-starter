@@ -1,10 +1,19 @@
-"""Forward paper copy of eight Hyperliquid leaders, judged from ``START``.
+"""Forward paper copy of Hyperliquid leaders, each group judged from its start.
 
 The leaders were picked on 2026-12-28 from the public leaderboard (account
 between $10k and $5M, positive month and all-time, at most 100x the account
 traded in a month, 4+ months of history, 60 %+ winning months, worst drop
 under 35 %). Nothing is stored and no order exists: every run recomputes the
 result from public data, like the other paper tests.
+
+A second group (``LARGE_LEADERS``, from ``LARGE_START``) was picked on
+2026-12-31: the wallet the owner asked for (@volatoms on Invo), then the ten
+best others of the same kind by perp profit over worst perp drop. Filter:
+account over $1M, over $3M won all-time, positive month, monthly volume at
+most 25x the account, 120+ days of perp history with over $2M won, 7+ winning
+months out of the last 12, best month at most 35 % of the perp profit, at most
+60 orders a day, a trade in the last 7 days, no vault. It starts after the choice, so
+the gains that got a leader picked never count.
 
 For each leader the copier is sized to the leader's account at ``START``, so
 returns compare directly:
@@ -37,6 +46,25 @@ LEADERS = (
     "0x6c00ba1a0840b99dfb4f6d1bc7a68cd462a21261",
     "0x4c926934f5d1b42e2226c2fe3b516890886c4f17",
     "0x169ba96d963e77a87dbe58922ecdcdd0f0cf3315",
+)
+LARGE_START = datetime(2027, 1, 1, tzinfo=UTC)
+LARGE_LEADERS = (
+    "0xca4903c207a0df58bf37d4bc8bbc5210726f53c8",  # @volatoms, owner's choice
+    "0x8bae3527e5a33fa0cf184f37bc112d071463ab6d",
+    "0x015354106478dda69c4aae3c0cf801290b738052",
+    "0x8e096995c3e4a3f0bc5b3ea1cba94de2aa4d70c9",
+    "0x5f94a51948d2376ad34a6fadfa2544e651b74b96",
+    "0x7a6d5fc57f6906f337c48fe2763c3a501304f79c",
+    "0x2fcb6898d5a0623de19c3691904927685014c4d8",
+    "0x67fcc46ed2a63971697dad2fc7bb0091fe89e51d",
+    "0x6859da14835424957a1e6b397d8026b1d9ff7e1e",
+    "0xaf0fdd39e5d92499b0ed9f68693da99c0ec1e92e",
+    "0x2d99fe0f36c1aebd28a1a2c0e82e8ca13c2ea351",
+)
+# (name in the log line, leaders, start)
+GROUPS = (
+    ("Leader copy paper", LEADERS, START),
+    ("Leader copy paper large", LARGE_LEADERS, LARGE_START),
 )
 DELAY_MS = 120_000
 CANDLE_MS = 300_000
@@ -160,19 +188,21 @@ def leader_result(info, user: str, start_ms: int, now_ms: int,
             "trades": copy["trades"], "open": copy["open"]}
 
 
-def evaluate(info, now: datetime, pause=time.sleep) -> dict:
-    start_ms = int(START.timestamp() * 1000)
+def evaluate(info, now: datetime, pause=time.sleep,
+             users: tuple[str, ...] = LEADERS,
+             start: datetime = START) -> dict:
+    start_ms = int(start.timestamp() * 1000)
     now_ms = int(now.timestamp() * 1000)
     mids = {k: float(v) for k, v in (info({"type": "allMids"}) or {}).items()}
     leaders = {}
-    for user in LEADERS:
+    for user in users:
         leaders[user] = leader_result(info, user, start_ms, now_ms, mids)
         pause(PAUSE_SECONDS)
     ready = [v for v in leaders.values() if v]
     def avg(k):
         return (round(sum(v[k] for v in ready) / len(ready), 4)
                if ready else None)
-    return {"mode": "PAPER", "start": START.date().isoformat(),
+    return {"mode": "PAPER", "start": start.date().isoformat(),
             "days": max(0, (now_ms - start_ms) // 86_400_000),
             "leaders": len(ready), "trader": avg("trader"), "copy": avg("copy"),
             "copy_positive": sum(1 for v in ready if v["copy"] > 0),

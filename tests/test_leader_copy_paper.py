@@ -90,6 +90,33 @@ def test_evaluate_and_worker_line(monkeypatch):
     assert lines[0].startswith("Leader copy paper start=2026-12-29 days=2")
 
 
+def test_large_group_is_logged_only_from_its_own_start(monkeypatch):
+    lines = []
+    monkeypatch.setattr(worker.LOG, "info", lambda m, *a: lines.append(m % a))
+
+    def info(body):
+        return {} if body["type"] == "allMids" else []
+
+    # portfolio is empty, so no result, but each group logs its own line
+    def run(now):
+        lines.clear()
+        assert worker.log_leader_copy_paper(now, info, pause=lambda s: None)
+
+    run(lc.LARGE_START - timedelta(seconds=1))
+    assert len(lines) == 1
+    run(lc.LARGE_START + timedelta(days=1))
+    assert len(lines) == 2
+    assert lines[1].startswith(
+        "Leader copy paper large start=2027-01-01 days=1 leaders=0")
+
+
+def test_groups_hold_distinct_valid_addresses():
+    users = lc.LEADERS + lc.LARGE_LEADERS
+    assert len(lc.LARGE_LEADERS) == 11
+    assert all(len(u) == 42 and u == u.lower() and int(u, 16) for u in users)
+    assert len({u[:6] for u in users}) == len(users)   # keys of the log line
+
+
 def test_worker_never_raises(monkeypatch):
     warned = []
     monkeypatch.setattr(worker.LOG, "warning",
