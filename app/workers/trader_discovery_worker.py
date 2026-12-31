@@ -282,28 +282,34 @@ def log_candidate_paper(now: datetime | None = None, info=None,
 
 def log_leader_copy_paper(now: datetime | None = None, info=None,
                           pause=None) -> dict | None:
-    """Daily forward paper copy of the eight Hyperliquid leaders: the
+    """Daily forward paper copy of each group of Hyperliquid leaders: the
     leaders' own return beside a copier's (2 min late, fees, funding).
-    Never raises."""
+    One line per group already started. Never raises; None means retry."""
     if os.environ.get("TREND_PAPER_ENABLED", "true").lower() != "true":
         return None
     now = now or datetime.now(UTC)
     if info is None:
         info = trend_info
-    try:
-        result = (leader_copy_paper.evaluate(info, now, pause) if pause
-                  else leader_copy_paper.evaluate(info, now))
-    except Exception as exc:  # noqa: BLE001 - must never stop the worker
-        LOG.warning("Leader copy paper unavailable: %s", type(exc).__name__)
-        return None
-    detail = ",".join(
-        f"{k}:{round(v['trader'], 4)}/{round(v['copy'], 4)}/{v['trades']}"
-        for k, v in result["detail"].items())
-    LOG.info("Leader copy paper start=%s days=%s leaders=%s trader=%s "
-             "copy=%s copy_positive=%s detail=%s", result["start"],
-             result["days"], result["leaders"], result["trader"],
-             result["copy"], result["copy_positive"], detail or "-")
-    return result
+    kwargs = {"pause": pause} if pause else {}
+    results = {}
+    for name, users, start in leader_copy_paper.GROUPS:
+        if now < start:
+            continue
+        try:
+            result = leader_copy_paper.evaluate(info, now, users=users,
+                                                start=start, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - must never stop the worker
+            LOG.warning("%s unavailable: %s", name, type(exc).__name__)
+            return None
+        detail = ",".join(
+            f"{k}:{round(v['trader'], 4)}/{round(v['copy'], 4)}/{v['trades']}"
+            for k, v in result["detail"].items())
+        LOG.info("%s start=%s days=%s leaders=%s trader=%s "
+                 "copy=%s copy_positive=%s detail=%s", name, result["start"],
+                 result["days"], result["leaders"], result["trader"],
+                 result["copy"], result["copy_positive"], detail or "-")
+        results[name] = result
+    return results
 
 
 def record_trend_trial_signals(engine, result: dict, now: datetime):
