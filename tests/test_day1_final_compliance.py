@@ -454,4 +454,4 @@ def test_0018_downgrade_maps_high_to_critical_and_upgrade_restores(
     with engine.connect() as connection:
         version = connection.execute(text(
             "SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0041_trend_trial"
+    assert version == "0042_memecoin_rug_check"

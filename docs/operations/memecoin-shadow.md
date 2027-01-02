@@ -45,3 +45,11 @@ This module only **watches** them and computes what a copy would have returned. 
 - A trader active enough to make more than 50 transactions within one minute can leave a gap: only the newest 50 are read.
 - The cost of a first buy includes the token account rent (about 0.002 SOL) and any platform fee, because that is what the wallet really paid.
 - The public RPC is rate limited. Use a private RPC via `SOLANA_RPC_URL` if there are many wallets.
+
+## Rug check and decision journal
+
+- **Rug check.** Each paper entry opened is checked once, in a separate thread: mint and freeze authority, Token-2022 rules that can block, tax or take tokens, and the share of the ten largest holders (30% at most, pools and other program-held accounts left out). It uses `getAccountInfo`, `getTokenLargestAccounts` and `getMultipleAccounts`.
+- **It blocks nothing.** The verdict is stored with the entry, and the strategy lab compares `RUG_PASS` with `RUG_BLOCK`. A check made more than 5 minutes after the entry is ignored.
+- **Not checked:** locked liquidity, the creator's past tokens, multisig holders. A PASS is not a proof of safety.
+- **Journal.** `GET /service/memecoin/journal?owner_id=…&limit=100` lists each simulated buy, skip and sell, newest first, with its reason.
+- `MEMECOIN_RUG_CHECK_ENABLED=false` turns the check off. Everything else works before migration 0042 is applied.

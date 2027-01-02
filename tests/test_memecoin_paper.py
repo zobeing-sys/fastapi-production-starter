@@ -101,7 +101,8 @@ def test_no_swap_found_gives_no_price_and_reads_are_capped():
 def db(migrated_postgres):
     engine = create_engine_from_settings(migrated_postgres)
     with engine.begin() as c:
-        c.execute(text("TRUNCATE memecoin_paper_exits, memecoin_paper_entries,"
+        c.execute(text("TRUNCATE memecoin_entry_checks, memecoin_paper_exits,"
+                       " memecoin_paper_entries,"
                        " memecoin_wallets, memecoin_trades"))
         c.execute(text("INSERT INTO memecoin_wallets (owner_id, wallet_address,"
                        " source, actor) VALUES (:o, :w, 'FOMO', 'test')"),

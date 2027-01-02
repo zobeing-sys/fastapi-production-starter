@@ -14,6 +14,9 @@ taken, so a strategy could really have been followed live. Simulated only.
 - LOW_CHASE: only wallets that the copy did not usually reach too late:
   median price chased over their earlier entries at most ``MAX_USUAL_CHASE``.
 - FIRST_AND_CLUSTER: a first buy that is also a cluster buy.
+- RUG_PASS / RUG_BLOCK: tokens the rug check accepted / refused when the entry
+  was taken (``app.memecoin.rug_check``). Compare the two with each other:
+  entries older than the check are in neither.
 
 Each result is also given after ``FIXED_FEE_USD`` per side on a
 ``STAKE_USD`` stake: network and priority fees, which weigh on small stakes.
@@ -47,6 +50,8 @@ STRATEGIES = {
     "CLUSTER": "Seulement si un autre trader suivi a acheté le token dans l'heure",
     "LOW_CHASE": "Seulement les traders où l'on n'arrive pas trop tard",
     "FIRST_AND_CLUSTER": "Premier achat ET un autre trader dans l'heure",
+    "RUG_PASS": "Seulement les tokens acceptés par le Rug Check",
+    "RUG_BLOCK": "Tokens refusés par le Rug Check (pour comparer)",
 }
 
 
@@ -107,6 +112,8 @@ def tags(entries: list[dict], buys: list[dict]) -> dict[int, set[str]]:
             found.add("LOW_CHASE")
         if {"FIRST_BUY", "CLUSTER"} <= found:
             found.add("FIRST_AND_CLUSTER")
+        if e.get("rug_verdict") in ("PASS", "BLOCK"):
+            found.add(f"RUG_{e['rug_verdict']}")
         result[e["id"]] = found
     return result
 

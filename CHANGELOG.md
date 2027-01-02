@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Memecoin rug check (migration 0042, `app/memecoin/rug_check.py`): each paper
+  entry is given a PASS, BLOCK or UNKNOWN verdict from the chain (mint and
+  freeze authority, Token-2022 rules, share of the ten largest holders). It
+  blocks nothing: the strategy lab compares `RUG_PASS` with `RUG_BLOCK`. Pool
+  liquidity locks are not checked. `MEMECOIN_RUG_CHECK_ENABLED=false` turns it
+  off. Read-only, simulated.
+- Memecoin decision journal (`GET /service/memecoin/journal`): each simulated
+  buy, skip and sell with its reason and rug check.
 - Leader copy paper, second group (`LARGE_LEADERS`): @volatoms (Invo) and ten
   large Hyperliquid accounts picked on 2026-12-31 for regular gains (7+
   winning months of 12, best month at most 35 % of the profit), copied on

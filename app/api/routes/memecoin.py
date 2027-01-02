@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from app.core.dependencies import verify_backend_service_token
+from app.memecoin.journal import MAX_LIMIT, journal
 from app.memecoin.ranking import ranking
 from app.services.audit_journal import record_audit
 
@@ -103,3 +104,14 @@ def wallet_ranking(
 ) -> dict:
     with request.app.state.engine.connect() as connection:
         return ranking(connection, owner_id)
+
+
+@router.get("/journal")
+def decision_journal(
+    request: Request,
+    _: Annotated[None, Depends(verify_backend_service_token)],
+    owner_id: Owner,
+    limit: Annotated[int, Query(ge=1, le=MAX_LIMIT)] = 100,
+) -> dict:
+    with request.app.state.engine.connect() as connection:
+        return journal(connection, owner_id, limit)

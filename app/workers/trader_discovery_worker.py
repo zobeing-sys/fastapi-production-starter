@@ -46,7 +46,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import get_settings
 from app.db.session import create_engine_from_settings
 from app.memecoin import ingest as memecoin_ingest
-from app.memecoin import paper, paper_report, solana_rpc, stream
+from app.memecoin import paper, paper_report, rug_check, solana_rpc, stream
 from app.memecoin.ingest import ingest_pass
 from app.memecoin.market import market_quote
 from app.paper_strategy import candidates as candidate_paper
@@ -146,30 +146,33 @@ class CachedPrice:
             return self.value
 
 
-def paper_hook(engine, owner_id: str, rpc, sol_price):
-    """Follow each swap seen on paper, at the market price read then."""
+def paper_hook(engine, owner_id: str, rpc, sol_price, checker=None):
+    """Follow each swap seen on paper, at the market price read then; each
+    entry opened is then given to the rug check, which never delays it."""
     def hook(swap, detected_at, via):
         sol_usd = sol_price()
 
         def quote(mint, at):
             return market_quote(rpc, mint, at, sol_usd=sol_usd)
 
-        paper.on_swap(engine, owner_id, swap, detected_at=detected_at,
-                      via=via, quote=quote, sol_usd=sol_usd)
+        done = paper.on_swap(engine, owner_id, swap, detected_at=detected_at,
+                             via=via, quote=quote, sol_usd=sol_usd)
+        if checker is not None and done == "OPEN":
+            checker.submit(swap.wallet, swap.signature, swap.mint)
     return hook
 
 
 SOL_PRICE = CachedPrice()
 
 
-def run_memecoin_tick(engine, owner_id: str, **kwargs) -> dict:
+def run_memecoin_tick(engine, owner_id: str, checker=None, **kwargs) -> dict:
     """Read new memecoin swaps of followed Solana wallets. Never raises."""
     try:
         sol_price = kwargs.pop("sol_price", SOL_PRICE)
         if "rpc" not in kwargs and "on_swap" not in kwargs:
             kwargs["rpc"] = solana_rpc.http_transport()
             kwargs["on_swap"] = paper_hook(engine, owner_id, kwargs["rpc"],
-                                           sol_price)
+                                           sol_price, checker)
         result = ingest_pass(engine, owner_id, now=datetime.now(UTC),
                              sol_price=sol_price, **kwargs)
     except Exception as exc:  # noqa: BLE001 - the scheduler must keep running
@@ -344,12 +347,13 @@ def memecoin_due(last_run: float | None, now: float, interval: int) -> bool:
 
 
 def start_memecoin_stream(engine, owner_id: str,
-                          stop: threading.Event) -> list[threading.Thread]:
+                          stop: threading.Event,
+                          checker=None) -> list[threading.Thread]:
     """Watch the followed wallets live, in two daemon threads."""
     if not (owner_id and memecoin_ingest.enabled() and stream.enabled()):
         return []
     rpc = solana_rpc.http_transport()
-    hook = paper_hook(engine, owner_id, rpc, SOL_PRICE)
+    hook = paper_hook(engine, owner_id, rpc, SOL_PRICE, checker)
 
     def handle(wallet, signature, seen_at):
         memecoin_ingest.read_notice(engine, wallet, signature, seen_at,
@@ -390,8 +394,12 @@ def run() -> None:
     leader_last_day = None
     leader_last_try: float | None = None
     stream_stop = threading.Event()
+    checker = None
+    if settings.shadow_primary_owner_id and memecoin_ingest.enabled():
+        checker = rug_check.start(engine, settings.shadow_primary_owner_id,
+                                  stream_stop)
     start_memecoin_stream(engine, settings.shadow_primary_owner_id,
-                          stream_stop)
+                          stream_stop, checker)
     try:
         while not STOP:
             run_scheduler_tick(engine, session_factory)
@@ -399,7 +407,8 @@ def run() -> None:
                                settings.shadow_primary_owner_id)
             if memecoin_due(memecoin_last, time.monotonic(), memecoin_interval):
                 memecoin_last = time.monotonic()
-                run_memecoin_tick(engine, settings.shadow_primary_owner_id)
+                run_memecoin_tick(engine, settings.shadow_primary_owner_id,
+                                  checker)
             if memecoin_due(summary_last, time.monotonic(),
                             PAPER_SUMMARY_SECONDS):
                 summary_last = time.monotonic()
