@@ -213,8 +213,9 @@ def test_memecoin_package_cannot_sign_or_send():
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.ImportFrom):
                 assert not (node.module or "").startswith("app.execution"), path
-    assert solana_rpc.READ_METHODS == {"getSignaturesForAddress",
-                                       "getTransaction"}
+    assert solana_rpc.READ_METHODS == {
+        "getSignaturesForAddress", "getTransaction", "getAccountInfo",
+        "getTokenLargestAccounts", "getMultipleAccounts"}
 
 
 def test_rpc_refuses_any_other_method():
@@ -247,7 +248,8 @@ class FakeRpc:
 def db(migrated_postgres):
     engine = create_engine_from_settings(migrated_postgres)
     with engine.begin() as c:
-        c.execute(text("TRUNCATE memecoin_paper_exits, memecoin_paper_entries,"
+        c.execute(text("TRUNCATE memecoin_entry_checks, memecoin_paper_exits,"
+                       " memecoin_paper_entries,"
                        " memecoin_wallets, memecoin_trades"))
         c.execute(text("INSERT INTO memecoin_wallets (owner_id, wallet_address,"
                        " source, actor) VALUES (:o, :w, 'FOMO', 'test')"),

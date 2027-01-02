@@ -19,7 +19,7 @@ from statistics import median
 
 from sqlalchemy import text
 
-from app.memecoin import exit_lab, strategy_lab
+from app.memecoin import exit_lab, rug_check, strategy_lab
 from app.memecoin.parse import convert, quote_value
 from app.memecoin.ranking import COPY_FRICTION, KEEP, MIN_CLOSED_ENTRIES
 
@@ -112,7 +112,21 @@ def load(connection, owner_id: str) -> tuple[list[dict], dict]:
         WHERE e.owner_id = :o
     """), {"o": owner_id}).mappings():
         exits[r["entry_id"]].append(dict(r))
+    checks = {}
+    if rug_check.table_ready(connection):
+        checks = {r["entry_id"]: dict(r) for r in connection.execute(text("""
+            SELECT c.entry_id, c.verdict, c.reasons, c.top10_share,
+                   c.checked_at
+            FROM memecoin_entry_checks c
+            JOIN memecoin_paper_entries e ON e.id = c.entry_id
+            WHERE e.owner_id = :o
+        """), {"o": owner_id}).mappings()}
     for entry in entries:
+        check = checks.get(entry["id"], {})
+        entry["top10_share"] = check.get("top10_share")
+        entry["rug_verdict"], entry["rug_reasons"] = (
+            rug_check.verdict_at_entry(
+                {**check, "detected_at": entry["detected_at"]}))
         entry["raw_result"] = (entry_result(entry, exits[entry["id"]])
                                if entry["status"] == "CLOSED" else None)
         entry["suspect"] = is_suspect(entry)
@@ -250,5 +264,8 @@ def evidence(connection, owner_id: str) -> dict:
         "suspect": sum(1 for e in entries if e["suspect"]),
         **strategy_lab.evidence(connection, owner_id, entries),
         **exit_lab.evidence(connection, owner_id, entries, exits),
+        # entries accepted / refused / unreadable by the rug check
+        "rug": "/".join(str(sum(1 for e in entries if e["rug_verdict"] == v))
+                        for v in ("PASS", "BLOCK", "UNKNOWN")),
         "suspect_top": suspect_examples(entries),
     }

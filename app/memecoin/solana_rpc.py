@@ -1,6 +1,6 @@
-"""Read-only Solana JSON-RPC: signatures of an address and one transaction.
+"""Read-only Solana JSON-RPC: signatures, transactions and token accounts.
 
-Only two read methods are ever called. There is no send method here.
+Only the read methods below are ever called. There is no send method here.
 """
 
 from __future__ import annotations
@@ -14,7 +14,10 @@ from urllib.request import Request, urlopen
 
 RPC_URL_ENV = "SOLANA_RPC_URL"
 DEFAULT_RPC_URL = "https://api.mainnet-beta.solana.com"
-READ_METHODS = frozenset({"getSignaturesForAddress", "getTransaction"})
+READ_METHODS = frozenset({
+    "getSignaturesForAddress", "getTransaction",
+    # the rug check (app.memecoin.rug_check)
+    "getAccountInfo", "getTokenLargestAccounts", "getMultipleAccounts"})
 MAX_RESPONSE_BYTES = 4_000_000
 # Newest transaction format the reader accepts (legacy, v0 and v1 are read).
 TX_VERSION = 1
